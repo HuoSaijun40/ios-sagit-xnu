@@ -1,0 +1,38 @@
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+index 57da95b..42061ab 100644
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -1447,6 +1447,33 @@ bsd_utaskbootstrap(void)
+ 
+ 	task_clear_return_wait(get_threadtask(thread), TCRW_CLEAR_ALL_WAIT);
+ 	printf("SAGIT CL U8: task_clear_return_wait done\n");
++
++#if defined(SAGIT)
++	{
++		task_t wt = get_threadtask(thread);
++
++		printf("SAGIT WK 1: thread %p state 0x%x susp %d started %d "
++		    "ev 0x%llx rwf 0x%x\n", (void *)thread, thread->state,
++		    thread->suspend_count, thread->started,
++		    (unsigned long long)thread->wait_event,
++		    wt->t_returnwaitflags);
++
++		if (thread->suspend_count > 0) {
++			printf("SAGIT WK 2: thread was held, resuming\n");
++			thread_resume(thread);
++		}
++
++		if (thread->state & TH_WAIT) {
++			kern_return_t wr = clear_wait(thread, THREAD_AWAKENED);
++
++			printf("SAGIT WK 3: clear_wait -> %d, state 0x%x now\n",
++			    wr, thread->state);
++		} else {
++			printf("SAGIT WK 3: not in TH_WAIT (state 0x%x)\n",
++			    thread->state);
++		}
++	}
++#endif
+ }
+ 
+ static void
