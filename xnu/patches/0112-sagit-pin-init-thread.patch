@@ -1,0 +1,68 @@
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+index 5fee1d2..ab68411 100644
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -1445,6 +1445,13 @@ bsd_utaskbootstrap(void)
+ 	ipc_task_enable(get_threadtask(thread));
+ 	printf("SAGIT CL U7: ipc_task_enable done\n");
+ 
++#if defined(SAGIT)
++	{
++		extern void sagit_thread_pin_to_boot(thread_t);
++
++		sagit_thread_pin_to_boot(thread);
++	}
++#endif
+ 	task_clear_return_wait(get_threadtask(thread), TCRW_CLEAR_ALL_WAIT);
+ 	printf("SAGIT CL U8: task_clear_return_wait done\n");
+ 
+diff --git a/osfmk/kern/thread.c b/osfmk/kern/thread.c
+index 9ac9844..7429bc1 100644
+--- a/osfmk/kern/thread.c
++++ b/osfmk/kern/thread.c
+@@ -1773,6 +1773,32 @@ main_thread_create_waiting(
+  * cannot see struct thread (or TH_WAIT), so the work happens here.
+  */
+ extern kern_return_t thread_resume(thread_t thread);
++extern processor_t thread_bind_internal(thread_t thread, processor_t processor);
++
++/*
++ * SAGIT: put the process-1 main thread on the boot processor while it is still
++ * waiting (runq == PROCESSOR_NULL), which is the only moment thread_bind_internal
++ * accepts a rebind. See the note in sagit_thread_report().
++ */
++void
++sagit_thread_pin_to_boot(thread_t thread)
++{
++	processor_t prev;
++	spl_t spl = splsched();
++
++	thread_lock(thread);
++	if (thread->runq == PROCESSOR_NULL) {
++		prev = thread_bind_internal(thread, master_processor);
++		printf("SAGIT PIN: bound to master %p (was %p), sched_pri %d\n",
++		    (void *)thread->bound_processor, (void *)prev,
++		    thread->sched_pri);
++	} else {
++		printf("SAGIT PIN: already queued on runq %p, left alone\n",
++		    (void *)thread->runq);
++	}
++	thread_unlock(thread);
++	splx(spl);
++}
+ 
+ void
+ sagit_thread_report(thread_t thread, const char *where)
+@@ -1782,6 +1808,12 @@ sagit_thread_report(thread_t thread, const char *where)
+ 	printf("SAGIT %s: thread %p state 0x%x susp %d started %d ev 0x%llx\n",
+ 	    where, (void *)thread, thread->state, thread->suspend_count,
+ 	    thread->started, (unsigned long long)thread->wait_event);
++	printf("SAGIT %s: runq %p last_cpu %p bound %p sched_pri %d base_pri %d\n",
++	    where, (void *)thread->runq, (void *)thread->last_processor,
++	    (void *)thread->bound_processor, thread->sched_pri,
++	    thread->base_pri);
++	printf("SAGIT %s: cpus %u avail %u\n", where, processor_count,
++	    processor_avail_count);
+ 
+ 	if (thread->suspend_count > 0) {
+ 		printf("SAGIT %s: thread was held, resuming\n", where);
