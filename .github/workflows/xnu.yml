@@ -5,9 +5,11 @@ on:
     inputs:
       runner:
         description: >-
-          runner label. macos-latest = macOS 26 (short queue), macos-15 = the
-          macOS 15 image that is known to build this xnu with Xcode 16
-        default: macos-latest
+          runner label. macos-15 = the macOS 15 image that is known to build
+          this xnu with Xcode 16 (the default). macos-latest is macOS 26 now and
+          only ships Xcode 26, which cannot build xnu-8796: that run fails in
+          osfmk bootstrap with the macOS 26 SDK.
+        default: macos-15
       macos_version:
         description: macOS release whose xnu to build (13.5 = xnu-8796, iOS 16 era)
         default: "13.5"
@@ -48,10 +50,11 @@ jobs:
   build:
     # macos-14 (and -large/-xlarge) were retired 2026-11-02; the supported
     # arm64 labels are macos-15 / macos-26 / macos-latest (= macos-26).
-    # macos-15 builds this xnu today (macOS 15.8 + Xcode 16.0) but queues badly;
-    # macos-latest is the short-queue fallback. Override per run with the
-    # "runner" input instead of editing this file.
-    runs-on: ${{ inputs.runner || 'macos-latest' }}
+    # macos-15 builds this xnu (macOS 15.8 + Xcode 16.0); macos-26 only ships
+    # Xcode 26 and fails in osfmk bootstrap with the macOS 26 SDK, so it is not
+    # a usable fallback -- the Deps step below stops early if no Xcode 15/16 is
+    # present. Override per run with the "runner" input.
+    runs-on: ${{ inputs.runner || 'macos-15' }}
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
@@ -190,17 +193,18 @@ jobs:
           # Prefer the toolchains this xnu is known to build with, in order:
           #   15.x  what sweet/ios-sweet used (iig matches the 8796 IORPC ABI)
           #   16.x  what actually produced our working sagit kernel
-          # then whatever the image has, and let the build show us what breaks.
+          # There is deliberately no fallback: the only other images are macOS
+          # 26 with Xcode 26, and xnu-8796 does not compile against the macOS 26
+          # SDK (it dies in osfmk bootstrap with errors that the -k filter
+          # buries). Failing here costs a minute; failing there cost ten.
           pick() { ls -d /Applications/Xcode_$1*.app 2>/dev/null | sort -V | head -1; }
           XC=$(pick 15)
           [ -n "$XC" ] || XC=$(pick 16)
-          if [ -n "$XC" ]; then
-            echo "selected Xcode: $XC"
-          else
-            XC=$(ls -d /Applications/Xcode_*.app 2>/dev/null | sort -V | head -1)
-            [ -n "$XC" ] || XC=/Applications/Xcode.app
-            echo "::warning title=no Xcode 15/16 on this image::using $XC -- iig/SDK may not match xnu-8796"
+          if [ -z "$XC" ]; then
+            echo "::error title=no Xcode 15/16 on this runner::available: $(ls -d /Applications/Xcode*.app | xargs -n1 basename | tr '\n' ' '). xnu-8796 needs Xcode 15 or 16; re-run with runner=macos-15."
+            exit 1
           fi
+          echo "selected Xcode: $XC"
           echo "DEVELOPER_DIR=$XC/Contents/Developer" >> "$GITHUB_ENV"
           sudo xcode-select -s "$XC"
           xcodebuild -version
@@ -246,7 +250,11 @@ jobs:
             MAKEFLAGS=-j1 bash build.sh >"$SLOG" 2>&1 || rc2=$?
             echo "serial rebuild exit: $rc2 ($(wc -l < "$SLOG") lines)" | tee -a "$LOG"
             echo "=== serial: first 5 errors with context ===" | tee -a "$LOG"
+            # "Skipping patch ... patch does not apply" lines are expected on a
+            # re-run over an already-patched tree; if they are not filtered they
+            # consume all five -m5 slots and the real compiler error never shows.
             sed -e 's/\x1b\[[0-9;]*m//g' "$SLOG" \
+              | grep -v -E 'Skipping patch|patch does not apply|already exists in working directory' \
               | grep -n -B4 -A15 -m5 -E ' error: |fatal error|Error [0-9]+' \
               | head -200 | tee -a "$LOG" || true
           fi
@@ -262,11 +270,13 @@ jobs:
             if grep -qE 'XNU Build Done' "$LOG"; then echo "RESULT: SUCCESS"; else echo "RESULT: FAILURE"; fi
             echo
             echo "## error index"
-            IDX=$(grep -nE 'error:|fatal error|Error [0-9]+|\*\*\* \[|undefined (symbol|reference)|static assertion|Unsupported|No space left|Killed' "$LOG" | head -80 || true)
+            IDX=$(grep -v -E 'Skipping patch|patch does not apply|already exists in working directory' "$LOG" \
+              | grep -nE 'error:|fatal error|Error [0-9]+|\*\*\* \[|undefined (symbol|reference)|static assertion|Unsupported|No space left|Killed' | head -80 || true)
             if [ -n "$IDX" ]; then echo "$IDX"; else echo "(no error-like lines in the build output)"; fi
             echo
             echo "## error context (first few, with source lines)"
-            grep -B6 -A12 -m6 -E 'error:|fatal error|\*\*\* \[|undefined (symbol|reference)|static assertion|Unsupported' "$LOG" \
+            grep -v -E 'Skipping patch|patch does not apply|already exists in working directory' "$LOG" \
+              | grep -B6 -A12 -m6 -E 'error:|fatal error|\*\*\* \[|undefined (symbol|reference)|static assertion|Unsupported' \
               | head -200 || true
             echo
             echo "## last 200 lines"
