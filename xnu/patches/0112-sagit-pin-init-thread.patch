@@ -16,20 +16,20 @@ index 5fee1d2..ab68411 100644
  	task_clear_return_wait(get_threadtask(thread), TCRW_CLEAR_ALL_WAIT);
  	printf("SAGIT CL U8: task_clear_return_wait done\n");
  
-diff --git a/osfmk/kern/thread.c b/osfmk/kern/thread.c
-index 9ac9844..7429bc1 100644
---- a/osfmk/kern/thread.c
-+++ b/osfmk/kern/thread.c
-@@ -1773,6 +1773,32 @@ main_thread_create_waiting(
-  * cannot see struct thread (or TH_WAIT), so the work happens here.
-  */
- extern kern_return_t thread_resume(thread_t thread);
-+extern processor_t thread_bind_internal(thread_t thread, processor_t processor);
-+
+diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
+index 8e29586..86d1e58 100644
+--- a/osfmk/kern/sched_prim.c
++++ b/osfmk/kern/sched_prim.c
+@@ -1884,6 +1884,34 @@ thread_bind_internal(
+ 	return prev;
+ }
+ 
++#if defined(SAGIT)
 +/*
-+ * SAGIT: put the process-1 main thread on the boot processor while it is still
-+ * waiting (runq == PROCESSOR_NULL), which is the only moment thread_bind_internal
-+ * accepts a rebind. See the note in sagit_thread_report().
++ * SAGIT: process 1's main thread ends up TH_RUN but never dispatched, so pin
++ * it to the boot processor while it is still waiting. thread_bind_internal()
++ * asserts runq == PROCESSOR_NULL, which is only true before the wakeup; it is
++ * also static to this file, hence the helper lives here.
 + */
 +void
 +sagit_thread_pin_to_boot(thread_t thread)
@@ -50,10 +50,16 @@ index 9ac9844..7429bc1 100644
 +	thread_unlock(thread);
 +	splx(spl);
 +}
- 
- void
- sagit_thread_report(thread_t thread, const char *where)
-@@ -1782,6 +1808,12 @@ sagit_thread_report(thread_t thread, const char *where)
++#endif /* SAGIT */
++
+ /*
+  * thread_vm_bind_group_add:
+  *
+diff --git a/osfmk/kern/thread.c b/osfmk/kern/thread.c
+index 9ac9844..44f555d 100644
+--- a/osfmk/kern/thread.c
++++ b/osfmk/kern/thread.c
+@@ -1782,6 +1782,12 @@ sagit_thread_report(thread_t thread, const char *where)
  	printf("SAGIT %s: thread %p state 0x%x susp %d started %d ev 0x%llx\n",
  	    where, (void *)thread, thread->state, thread->suspend_count,
  	    thread->started, (unsigned long long)thread->wait_event);
