@@ -17,10 +17,10 @@ index 5fee1d2..ab68411 100644
  	printf("SAGIT CL U8: task_clear_return_wait done\n");
  
 diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
-index 8e29586..86d1e58 100644
+index 8e29586..3b963fa 100644
 --- a/osfmk/kern/sched_prim.c
 +++ b/osfmk/kern/sched_prim.c
-@@ -1884,6 +1884,34 @@ thread_bind_internal(
+@@ -1884,6 +1884,47 @@ thread_bind_internal(
  	return prev;
  }
  
@@ -34,21 +34,34 @@ index 8e29586..86d1e58 100644
 +void
 +sagit_thread_pin_to_boot(thread_t thread)
 +{
-+	processor_t prev;
-+	spl_t spl = splsched();
++	processor_t prev = PROCESSOR_NULL;
++	processor_t now = PROCESSOR_NULL;
++	boolean_t bound = FALSE;
++	int pri = 0;
++	spl_t spl;
 +
++	spl = splsched();
 +	thread_lock(thread);
++	pri = thread->sched_pri;
 +	if (thread->runq == PROCESSOR_NULL) {
 +		prev = thread_bind_internal(thread, master_processor);
-+		printf("SAGIT PIN: bound to master %p (was %p), sched_pri %d\n",
-+		    (void *)thread->bound_processor, (void *)prev,
-+		    thread->sched_pri);
-+	} else {
-+		printf("SAGIT PIN: already queued on runq %p, left alone\n",
-+		    (void *)thread->runq);
++		now = thread->bound_processor;
++		bound = TRUE;
 +	}
 +	thread_unlock(thread);
 +	splx(spl);
++
++	/*
++	 * Console I/O is refused while interrupts are disabled:
++	 * osfmk/console/serial_console.c console_io_allowed() panics, so the
++	 * report is emitted after splx(), never inside the scheduling window.
++	 */
++	if (bound) {
++		printf("SAGIT PIN: bound to master %p (was %p), sched_pri %d\n",
++		    (void *)now, (void *)prev, pri);
++	} else {
++		printf("SAGIT PIN: already queued, left alone, sched_pri %d\n", pri);
++	}
 +}
 +#endif /* SAGIT */
 +
