@@ -1,0 +1,59 @@
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index 1d71c66..73e1825 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -7404,7 +7404,16 @@ process_signature(proc_t p, struct image_params *imgp)
+ 		goto done;
+ 	}
+ 
+-#if XNU_TARGET_OS_OSX
++/*
++ * SAGIT: this port builds the macOS target (MASTER.arm64.MacOSX) but boots an
++ * iOS userspace.  The gate below only accepts an iOS binary when the spawn
++ * attributes carry PLATFORM_IOS or the binary holds the no-sandbox
++ * entitlement, and the entitlement lookup cannot succeed here either.  launchd
++ * is exec'd with plain execve (no spawn attributes), so it was killed with
++ * EXEC_EXIT_REASON_WRONG_PLATFORM -- "unexpected SIGKILL of launchd
++ * (CS_KILLED), namespace 9 code 0xe" -- and the boot panicked.
++ */
++#if XNU_TARGET_OS_OSX && !defined(SAGIT)
+ 	/* Check for platform passed in spawn attr if iOS binary is being spawned */
+ 	if (proc_platform(p) == PLATFORM_IOS) {
+ 		struct _posix_spawnattr *psa = (struct _posix_spawnattr *) imgp->ip_px_sa;
+diff --git a/iokit/bsddev/IOKitBSDInit.cpp b/iokit/bsddev/IOKitBSDInit.cpp
+index 5275afb..670887c 100644
+--- a/iokit/bsddev/IOKitBSDInit.cpp
++++ b/iokit/bsddev/IOKitBSDInit.cpp
+@@ -1508,6 +1508,10 @@ IOTaskHasStringEntitlement(task_t task, const char *entitlement, const char *val
+ 	if (task == kernel_task || entitlement == NULL || value == NULL) {
+ 		return false;
+ 	}
++	/* SAGIT: no AMFI kext is loaded, so the entitlement bridge is NULL. */
++	if (amfi == NULL) {
++		return false;
++	}
+ 	proc_t proc = (proc_t)get_bsdtask_info(task);
+ 
+ 	kern_return_t ret = amfi->OSEntitlements.queryEntitlementStringWithProc(
+@@ -1539,6 +1543,10 @@ IOTaskHasEntitlement(task_t task, const char *entitlement)
+ 	if (task == kernel_task || entitlement == NULL) {
+ 		return false;
+ 	}
++	/* SAGIT: no AMFI kext is loaded, so the entitlement bridge is NULL. */
++	if (amfi == NULL) {
++		return false;
++	}
+ 	proc_t proc = (proc_t)get_bsdtask_info(task);
+ 
+ 	kern_return_t ret = amfi->OSEntitlements.queryEntitlementBooleanWithProc(
+@@ -1572,6 +1580,10 @@ IOTaskGetEntitlement(task_t task, const char *entitlement)
+ 	if (task == kernel_task || entitlement == NULL) {
+ 		return NULL;
+ 	}
++	/* SAGIT: no AMFI kext is loaded, so the entitlement bridge is NULL. */
++	if (amfi == NULL) {
++		return NULL;
++	}
+ 	proc_t proc = (proc_t)get_bsdtask_info(task);
+ 
+ 	kern_return_t ret = amfi->OSEntitlements.copyEntitlementAsOSObjectWithProc(
