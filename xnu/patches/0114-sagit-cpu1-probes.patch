@@ -18,10 +18,10 @@ index ab68411..19102c8 100644
  	{
  		extern void sagit_thread_report(thread_t, const char *);
 diff --git a/iokit/Kernel/arm/SweetCPU.cpp b/iokit/Kernel/arm/SweetCPU.cpp
-index a84b202..d0a7d20 100644
+index a84b202..e7a31ca 100644
 --- a/iokit/Kernel/arm/SweetCPU.cpp
 +++ b/iokit/Kernel/arm/SweetCPU.cpp
-@@ -24,6 +24,57 @@
+@@ -24,6 +24,60 @@
   */
  extern unsigned int LowResetVectorBase;
  extern vm_offset_t ml_static_vtop(vm_offset_t);
@@ -51,6 +51,9 @@ index a84b202..d0a7d20 100644
 +/* osfmk/arm64/start.s: written by the released core while the MMU is off. */
 +extern volatile uint32_t sagit_secondary_stage;
 +
++/* kern/processor.h hides the scheduler counters behind MACH_KERNEL_PRIVATE. */
++extern uint32_t processor_avail_count;
++
 +static struct sagit_cpu_status *
 +sagit_cpu_slot(unsigned int cpu)
 +{
@@ -79,7 +82,7 @@ index a84b202..d0a7d20 100644
  #endif
  
  class SweetCPU : public IOCPU {
-@@ -51,6 +102,16 @@ SweetCPU::start(IOService *provider)
+@@ -51,6 +105,16 @@ SweetCPU::start(IOService *provider)
  	OSNumber *logical = OSDynamicCast(OSNumber, provider->getProperty("logical-cpu-id"));
  	OSData *reg = OSDynamicCast(OSData, provider->getProperty("reg"));
  	const ml_topology_cpu_t *cpu = NULL;
@@ -96,7 +99,7 @@ index a84b202..d0a7d20 100644
  
  	if (logical == NULL || reg == NULL || reg->getLength() != sizeof(uint32_t)) {
  		return false;
-@@ -68,6 +129,9 @@ SweetCPU::start(IOService *provider)
+@@ -68,6 +132,9 @@ SweetCPU::start(IOService *provider)
  	if (cpu == NULL) {
  		return false;
  	}
@@ -106,7 +109,7 @@ index a84b202..d0a7d20 100644
  
  #if defined(SAGIT)
  	/*
-@@ -110,6 +174,9 @@ SweetCPU::start(IOService *provider)
+@@ -110,6 +177,9 @@ SweetCPU::start(IOService *provider)
  	info.l3_cache_size = cpu->l3_cache_size;
  	perfmon_interrupt_handler_func pmi_handler = NULL;
  	kern_return_t result = ml_processor_register(&info, &machProcessor, &ipi_handler, &pmi_handler);
@@ -116,7 +119,7 @@ index a84b202..d0a7d20 100644
  	if (result != KERN_SUCCESS) {
  		panic("SAGIT CPU: ml_processor_register failed: %d", result);
  	}
-@@ -127,6 +194,10 @@ SweetCPU::start(IOService *provider)
+@@ -127,6 +197,10 @@ SweetCPU::start(IOService *provider)
  		IOLog("SAGIT CPU: starting secondary cpu %u (mpidr 0x%x)\n",
  		    cpu->cpu_id, cpu->phys_id);
  		result = processor_start(machProcessor);
@@ -127,7 +130,7 @@ index a84b202..d0a7d20 100644
  		IOLog("SAGIT CPU: secondary cpu %u processor_start -> %d state %d\n",
  		    cpu->cpu_id, result, (int)getCPUState());
  		registerService();
-@@ -160,8 +231,20 @@ SweetCPU::free(void)
+@@ -160,8 +234,20 @@ SweetCPU::free(void)
  void
  SweetCPU::initCPU(bool boot)
  {
@@ -149,7 +152,7 @@ index a84b202..d0a7d20 100644
  	}
  	assert(cpu_number() == (int)getCPUNumber());
  	assert(ml_get_interrupts_enabled());
-@@ -262,6 +345,7 @@ SweetCPU::startCPU(vm_offset_t start_paddr __unused, vm_offset_t arg_paddr)
+@@ -262,6 +348,7 @@ SweetCPU::startCPU(vm_offset_t start_paddr __unused, vm_offset_t arg_paddr)
  {
  	/* Enter at the reset vector, not at start_cpu: it builds x20/x21 itself. */
  	uint64_t entry = (uint64_t)ml_static_vtop((vm_offset_t)&LowResetVectorBase);
@@ -157,7 +160,7 @@ index a84b202..d0a7d20 100644
  	uint64_t rc;
  
  	rc = sagit_psci_smc(SAGIT_PSCI_CPU_ON_64, physId, entry,
-@@ -276,6 +360,11 @@ SweetCPU::startCPU(vm_offset_t start_paddr __unused, vm_offset_t arg_paddr)
+@@ -276,6 +363,11 @@ SweetCPU::startCPU(vm_offset_t start_paddr __unused, vm_offset_t arg_paddr)
  		IOLog("SAGIT CPU: PSCI CPU_ON(32) cpu %u -> 0x%llx\n",
  		    getCPUNumber(), rc);
  	}
