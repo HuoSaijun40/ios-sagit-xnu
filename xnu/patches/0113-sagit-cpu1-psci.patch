@@ -1,5 +1,5 @@
 diff --git a/iokit/Kernel/arm/SweetCPU.cpp b/iokit/Kernel/arm/SweetCPU.cpp
-index 2908024..f515541 100644
+index 2908024..a84b202 100644
 --- a/iokit/Kernel/arm/SweetCPU.cpp
 +++ b/iokit/Kernel/arm/SweetCPU.cpp
 @@ -16,9 +16,20 @@
@@ -134,7 +134,7 @@ index 2908024..f515541 100644
  	unsigned int aff0 = mpidr & 0xff;
  	if (aff0 >= 16) {
  		panic("SAGIT CPU: SGI target requires unsupported range selector");
-@@ -168,10 +230,63 @@ SweetCPU::signalCPU(IOCPU *target)
+@@ -168,10 +230,61 @@ SweetCPU::signalCPU(IOCPU *target)
  	__builtin_arm_isb(ISB_SY);
  }
  
@@ -176,16 +176,14 @@ index 2908024..f515541 100644
 +
 +	rc = sagit_psci_smc(SAGIT_PSCI_CPU_ON_64, physId, entry,
 +	    (uint64_t)arg_paddr);
-+	IOLog("SAGIT CPU: PSCI CPU_ON(64) cpu %u mpidr 0x%llx entry 0x%llx -> 0x%llx
-+",
++	IOLog("SAGIT CPU: PSCI CPU_ON(64) cpu %u mpidr 0x%llx entry 0x%llx -> 0x%llx\n",
 +	    getCPUNumber(), physId, entry, rc);
 +
 +	if (rc == SAGIT_PSCI_NOT_SUPPORTED) {
 +		/* Firmware predates PSCI 1.0: retry with the 32-bit function id. */
 +		rc = sagit_psci_smc(SAGIT_PSCI_CPU_ON_32, physId, entry,
 +		    (uint64_t)arg_paddr);
-+		IOLog("SAGIT CPU: PSCI CPU_ON(32) cpu %u -> 0x%llx
-+",
++		IOLog("SAGIT CPU: PSCI CPU_ON(32) cpu %u -> 0x%llx\n",
 +		    getCPUNumber(), rc);
 +	}
 +	if (rc == SAGIT_PSCI_ALREADY_ON) {
