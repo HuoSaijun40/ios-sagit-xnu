@@ -1,5 +1,5 @@
 diff --git a/iokit/Kernel/arm/SweetCPU.cpp b/iokit/Kernel/arm/SweetCPU.cpp
-index 2908024..e33a023 100644
+index 2908024..f515541 100644
 --- a/iokit/Kernel/arm/SweetCPU.cpp
 +++ b/iokit/Kernel/arm/SweetCPU.cpp
 @@ -16,9 +16,20 @@
@@ -13,7 +13,7 @@ index 2908024..e33a023 100644
 + * then jumps to cpu_data->cpu_reset_handler (start_cpu_paddr).
 + */
 +extern unsigned int LowResetVectorBase;
-+extern vm_offset_t ml_vtophys(vm_offset_t);
++extern vm_offset_t ml_static_vtop(vm_offset_t);
 +#endif
 +
  class SweetCPU : public IOCPU {
@@ -134,7 +134,7 @@ index 2908024..e33a023 100644
  	unsigned int aff0 = mpidr & 0xff;
  	if (aff0 >= 16) {
  		panic("SAGIT CPU: SGI target requires unsupported range selector");
-@@ -168,10 +230,46 @@ SweetCPU::signalCPU(IOCPU *target)
+@@ -168,10 +230,63 @@ SweetCPU::signalCPU(IOCPU *target)
  	__builtin_arm_isb(ISB_SY);
  }
  
@@ -144,7 +144,10 @@ index 2908024..e33a023 100644
 + *   x0 = 0xC4000003, x1 = target MPIDR, x2 = entry pa, x3 = context id
 + *   returns 0 on success (already-on is PSCI_ALREADY_ON, also fine to log).
 + */
-+#define SAGIT_PSCI_CPU_ON_64    0xC4000003ULL
++#define SAGIT_PSCI_CPU_ON_64     0xC4000003ULL
++#define SAGIT_PSCI_CPU_ON_32     0x84000003ULL
++#define SAGIT_PSCI_NOT_SUPPORTED 0xFFFFFFFFULL
++#define SAGIT_PSCI_ALREADY_ON    0xFFFFFFFCULL
 +
 +static uint64_t
 +sagit_psci_smc(uint64_t fn, uint64_t a1, uint64_t a2, uint64_t a3)
@@ -154,7 +157,7 @@ index 2908024..e33a023 100644
 +	register uint64_t x2 __asm("x2") = a2;
 +	register uint64_t x3 __asm("x3") = a3;
 +
-+	__asm__ volatile("smc #0"
++	__asm__ volatile(".inst 0xd4000003"   /* smc #0 */
 +	    : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3)
 +	    :
 +	    : "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13",
@@ -168,15 +171,29 @@ index 2908024..e33a023 100644
  {
 -	return KERN_NOT_SUPPORTED;
 +	/* Enter at the reset vector, not at start_cpu: it builds x20/x21 itself. */
-+	uint64_t entry = (uint64_t)ml_vtophys((vm_offset_t)&LowResetVectorBase);
++	uint64_t entry = (uint64_t)ml_static_vtop((vm_offset_t)&LowResetVectorBase);
 +	uint64_t rc;
 +
 +	rc = sagit_psci_smc(SAGIT_PSCI_CPU_ON_64, physId, entry,
 +	    (uint64_t)arg_paddr);
-+	IOLog("SAGIT CPU: PSCI CPU_ON cpu %u mpidr 0x%llx entry 0x%llx -> %llu\n",
++	IOLog("SAGIT CPU: PSCI CPU_ON(64) cpu %u mpidr 0x%llx entry 0x%llx -> 0x%llx
++",
 +	    getCPUNumber(), physId, entry, rc);
++
++	if (rc == SAGIT_PSCI_NOT_SUPPORTED) {
++		/* Firmware predates PSCI 1.0: retry with the 32-bit function id. */
++		rc = sagit_psci_smc(SAGIT_PSCI_CPU_ON_32, physId, entry,
++		    (uint64_t)arg_paddr);
++		IOLog("SAGIT CPU: PSCI CPU_ON(32) cpu %u -> 0x%llx
++",
++		    getCPUNumber(), rc);
++	}
++	if (rc == SAGIT_PSCI_ALREADY_ON) {
++		panic("SAGIT CPU: cpu %u already on, cannot redirect it",
++		    getCPUNumber());
++	}
 +	if (rc != 0) {
-+		panic("SAGIT CPU: PSCI CPU_ON cpu %u failed: %llu",
++		panic("SAGIT CPU: PSCI CPU_ON cpu %u failed: 0x%llx",
 +		    getCPUNumber(), rc);
 +	}
 +	return KERN_SUCCESS;
