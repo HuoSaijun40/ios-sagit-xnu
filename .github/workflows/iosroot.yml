@@ -45,6 +45,13 @@ on:
       parts_base:
         description: Release URL prefix holding the parts
         default: https://github.com/HuoSaijun40/ios-sweet/releases/download/iOS-RootFS
+      cache_url:
+        description: >-
+          Release URL for dyld-cache.tar.zst.  iOS 16 keeps the dyld shared
+          cache in the SystemCryptex volume, so it is not part of the rootfs
+          tarball; without it dyld cannot load /usr/lib/libSystem.B.dylib and
+          launchd dies with "initproc failed to start".
+        default: https://github.com/HuoSaijun40/ios-sweet/releases/download/iOS-RootFS/dyld-cache.tar.zst
 
 concurrency:
   group: iosroot-${{ github.ref }}
@@ -58,6 +65,7 @@ jobs:
 
     env:
       PARTS_BASE: ${{ inputs.parts_base || 'https://github.com/HuoSaijun40/ios-sweet/releases/download/iOS-RootFS' }}
+      CACHE_URL: ${{ inputs.cache_url || 'https://github.com/HuoSaijun40/ios-sweet/releases/download/iOS-RootFS/dyld-cache.tar.zst' }}
       VOLUME_SIZE: ${{ inputs.volume_size || '12g' }}
       VOLUME_NAME: iOSRoot
       FS_TYPE: ${{ inputs.fs || 'Case-sensitive HFS+' }}
@@ -126,6 +134,38 @@ jobs:
             if sudo test -e "root/$f"; then echo "ok   $f"; else echo "MISS $f"; fi
           done
 
+      - name: Install the dyld shared cache
+        # iOS 16 moved dyld_shared_cache_arm64 out of the rootfs and into the
+        # SystemCryptex volume, so the tarball above does not contain it.  On
+        # the device that shows up as:
+        #   Library not loaded: /usr/lib/libSystem.B.dylib
+        #   Reason: tried: ... (no such file, no dylib cache)
+        # because iOS keeps libSystem only inside the cache, never on disk.
+        run: |
+          set -euo pipefail
+          cd work
+          curl -fL --retry 5 --retry-delay 5 --retry-all-errors \
+            -o dyld-cache.tar.zst "$CACHE_URL"
+          ls -l dyld-cache.tar.zst
+          # --numeric-owner: the archive was packed with owner 0:0, and the
+          # volume needs root/wheel, not the runner user.
+          sudo tar --numeric-owner -xpf dyld-cache.tar.zst -C root
+          CACHE=root/System/Library/Caches/com.apple.dyld
+          sudo test -f "$CACHE/dyld_shared_cache_arm64" \
+            || { echo "::error::dyld_shared_cache_arm64 missing after extract"; exit 1; }
+          # 384 KiB index + 42 subfiles + symbols + dyldlinkedit = 44 entries.
+          n=$(sudo ls -1 "$CACHE" | wc -l | tr -d ' ')
+          echo "cache entries: $n"
+          [ "$n" -ge 44 ] || { echo "::error::cache looks truncated ($n entries)"; exit 1; }
+          sudo ls -l "$CACHE" | head -6
+          sudo du -sh "$CACHE"
+          # The tree came from the rootfs volume alone, so System/Cryptexes/{OS,App}
+          # arrived as zero-byte files (the extractor refused the "dangerous"
+          # ../../private/preboot symlinks).  dyld looks the cache up by its
+          # absolute /System/Library/... path so they are not needed, but a file
+          # where a directory is expected only confuses later lookups.
+          sudo rm -f root/System/Cryptexes/OS root/System/Cryptexes/App
+
       - name: Create and mount the HFS+ volume
         run: |
           set -euo pipefail
@@ -158,7 +198,8 @@ jobs:
           dst=$(sudo find "$MOUNT" -type f 2>/dev/null | wc -l | tr -d ' ')
           echo "source=$src target=$dst"
           [ "$src" = "$dst" ] || echo "::warning::file counts differ"
-          for f in usr/lib/dyld sbin/launchd private/var private/etc; do
+          for f in usr/lib/dyld sbin/launchd private/var private/etc \
+                   System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64; do
             if sudo test -e "$MOUNT/$f"; then echo "ok   $f"; else echo "MISS $f"; fi
           done
           echo "=== ownership (must be numeric, not the runner user) ==="
