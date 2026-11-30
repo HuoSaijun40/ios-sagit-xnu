@@ -1,23 +1,23 @@
 diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
-index cbf3b05..5fbb60c 100644
+index 9336578..1072ee3 100644
 --- a/bsd/kern/bsd_init.c
 +++ b/bsd/kern/bsd_init.c
-@@ -1077,6 +1077,73 @@ bsdinit_task(void)
+@@ -1339,6 +1339,73 @@ bsdinit_task(void)
+ 	bsd_init_kprintf("bsd_do_post - done");
  
- #if defined(SAGIT)
  	printf("SAGIT BI 8/8: calling load_init_program\n");
 +	{
 +		/*
 +		 * SAGIT: launchd dies with "Library not loaded:
 +		 * /usr/lib/libSystem.B.dylib ... (no such file, no dyld cache)"
-+		 * even though the flashed userdata image carries the full
-+		 * dyld shared cache at /System/Library/Caches/com.apple.dyld.
++		 * even though the flashed userdata image carries the full dyld
++		 * shared cache at /System/Library/Caches/com.apple.dyld.
 +		 * Ask namei the same questions dyld asks, so one boot tells us
 +		 * whether the failure is in the kernel/HFS lookup or inside dyld
 +		 * (cryptex graft / shared region / mmap).
 +		 *
-+		 * mode is printed raw (octal): 100755 = regular file,
-+		 * 40755 = directory, 120755 = symlink.
++		 * mode is printed raw octal: 100755 regular file, 40755 directory,
++		 * 120755 symlink.
 +		 */
 +		static const char * const sagit_pf_paths[] = {
 +			"/System",
@@ -73,6 +73,6 @@ index cbf3b05..5fbb60c 100644
 +			vnode_put(pf_vp);
 +		}
 +	}
- #endif
  	load_init_program(p);
  	lock_trace = 1;
+ }

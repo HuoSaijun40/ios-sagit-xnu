@@ -1,0 +1,4 @@
+SAGIT BI 8/8
+SAGIT CPU: boot thread starting cpu %u
+bootb %u
+SAGIT PF:
