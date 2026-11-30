@@ -1,0 +1,69 @@
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+index cbf3b05..1b06c94 100644
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -1077,6 +1077,64 @@ bsdinit_task(void)
+ 
+ #if defined(SAGIT)
+ 	printf("SAGIT BI 8/8: calling load_init_program\n");
++	{
++		/*
++		 * SAGIT: launchd dies with "Library not loaded:
++		 * /usr/lib/libSystem.B.dylib ... (no such file, no dyld cache)"
++		 * even though the flashed userdata image carries the full
++		 * dyld shared cache at /System/Library/Caches/com.apple.dyld.
++		 * Ask namei the same question dyld asks.  An "ok" here means the
++		 * file is reachable and the failure is dyld-side (mmap/shared
++		 * region); an errno means the kernel/HFS lookup is at fault.
++		 */
++		static const char * const sagit_pf_paths[] = {
++			"/System",
++			"/System/Library",
++			"/System/Library/Caches",
++			"/System/Library/Caches/com.apple.dyld",
++			"/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64",
++			"/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64.01",
++			"/usr/lib/dyld",
++			"/sbin/launchd",
++		};
++		vfs_context_t pf_ctx = vfs_context_kernel();
++		unsigned int pf_i;
++
++		if (rootvnode != NULLVP && rootvnode->v_mount != NULL) {
++			struct vfsstatfs *pf_sfs = vfs_statfs(rootvnode->v_mount);
++
++			if (pf_sfs != NULL) {
++				printf("SAGIT PF: root fs=%s from=%s blocks=%llu free=%llu bsize=%u\n",
++				    pf_sfs->f_fstypename, pf_sfs->f_mntfromname,
++				    (unsigned long long)pf_sfs->f_blocks,
++				    (unsigned long long)pf_sfs->f_bfree,
++				    (unsigned int)pf_sfs->f_bsize);
++			}
++		}
++		for (pf_i = 0; pf_i < sizeof(sagit_pf_paths) / sizeof(sagit_pf_paths[0]); pf_i++) {
++			struct vnode_attr pf_va;
++			vnode_t pf_vp = NULLVP;
++			int pf_err;
++
++			pf_err = vnode_lookup(sagit_pf_paths[pf_i], 0, &pf_vp, pf_ctx);
++			if (pf_err != 0) {
++				printf("SAGIT PF: %s -> err %d\n", sagit_pf_paths[pf_i], pf_err);
++				continue;
++			}
++			VATTR_INIT(&pf_va);
++			VATTR_WANTED(&pf_va, va_data_size);
++			VATTR_WANTED(&pf_va, va_mode);
++			pf_err = vnode_getattr(pf_vp, &pf_va, pf_ctx);
++			if (pf_err == 0) {
++				printf("SAGIT PF: %s -> ok size=%lld mode=0%o\n",
++				    sagit_pf_paths[pf_i], (long long)pf_va.va_data_size,
++				    (unsigned int)pf_va.va_mode);
++			} else {
++				printf("SAGIT PF: %s -> getattr err %d\n", sagit_pf_paths[pf_i], pf_err);
++			}
++			vnode_put(pf_vp);
++		}
++	}
+ #endif
+ 	load_init_program(p);
+ 	lock_trace = 1;
