@@ -165,6 +165,27 @@ jobs:
           # absolute /System/Library/... path so they are not needed, but a file
           # where a directory is expected only confuses later lookups.
           sudo rm -f root/System/Cryptexes/OS root/System/Cryptexes/App
+          # The tarball was packed without root ownership (everything lands as
+          # 501:20, the runner user), so the immutable system area gets the
+          # owners iOS expects.  Symlinks are not followed (-R without -L), and
+          # /private is left alone because mobile-owned paths live there.
+          for d in System usr bin sbin Library Applications Developer; do
+            if [ -d "root/$d" ]; then sudo chown -R 0:0 "root/$d"; fi
+          done
+          sudo chown 0:0 root/usr/lib/dyld root/sbin/launchd 2>/dev/null || true
+          sudo chmod 755 root/usr/lib/dyld root/sbin/launchd 2>/dev/null || true
+          # iOS 16's dyld resolves the shared cache through the "cryptex
+          # graft": it stats <graft>/System/Library/Caches/com.apple.dyld and,
+          # with no cryptex present, can end up with "no dylib cache directory"
+          # even though the rootfs carries one.  Point the graft at the rootfs
+          # so every /System/Cryptexes/OS/... lookup lands on the real file.
+          sudo ln -sfn / root/System/Cryptexes/OS
+          sudo ln -sfn / root/System/Cryptexes/App
+          # dyld also probes the macOS-style path; a symlink costs nothing.
+          sudo ln -sfn /System/Library/Caches/com.apple.dyld root/System/Library/dyld
+          sudo ls -ld root/System/Cryptexes/OS root/System/Cryptexes/App \
+                       root/System/Library/dyld root/System/Library/Caches/com.apple.dyld
+          sudo ls -ldn root/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64
 
       - name: Create and mount the HFS+ volume
         run: |
@@ -202,6 +223,16 @@ jobs:
                    System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64; do
             if sudo test -e "$MOUNT/$f"; then echo "ok   $f"; else echo "MISS $f"; fi
           done
+          # -e follows symlinks, so the graft must be checked as a link.
+          for l in System/Cryptexes/OS System/Cryptexes/App System/Library/dyld; do
+            if [ -L "$MOUNT/$l" ]; then
+              echo "link $l -> $(readlink "$MOUNT/$l")"
+            else
+              echo "::error::missing symlink $l"; exit 1
+            fi
+          done
+          sudo ls -ldn "$MOUNT/System/Library/Caches/com.apple.dyld" \
+                       "$MOUNT/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64"
           echo "=== ownership (must be numeric, not the runner user) ==="
           ls -ldn "$MOUNT" "$MOUNT/usr" "$MOUNT/private/var" 2>/dev/null || true
           sync
