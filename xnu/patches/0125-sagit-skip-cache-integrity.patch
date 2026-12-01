@@ -1,0 +1,59 @@
+diff --git a/bsd/vm/vm_unix.c b/bsd/vm/vm_unix.c
+index 336c84d..3a54b27 100644
+--- a/bsd/vm/vm_unix.c
++++ b/bsd/vm/vm_unix.c
+@@ -397,6 +397,27 @@ int vm_shared_region_unnest_log_interval = 10;
+ int shared_region_unnest_log_count_threshold = 5;
+ 
+ 
++#if defined(SAGIT)
++/*
++ * SAGIT: this port boots with no AMFI and no Apple code signing at all.  The
++ * dyld shared cache is an ordinary file on the HFS rootfs: owned by whoever
++ * packed the image, with no code signing blob, no trust cache entry and no
++ * SF_RESTRICTED flag (HFS+ cannot even store that bit).  Every integrity gate
++ * in shared_region_map_and_slide_setup() therefore returns EPERM, the cache
++ * is never mapped, dyld ends up with "no dyld cache" and launchd dies with
++ * "Library not loaded: /usr/lib/libSystem.B.dylib".
++ *
++ * The device cannot satisfy these checks and has no signing identity to
++ * protect, so skip them.  The marker string keeps the CI marker check honest:
++ * if this patch is skipped, that check fails instead of the phone.
++ */
++#define SAGIT_SKIP_CACHE_INTEGRITY 1
++__attribute__((used)) static const char sagit_cache_integrity_marker[] =
++    "SAGIT SKIP CACHE INTEGRITY";
++#else
++#define SAGIT_SKIP_CACHE_INTEGRITY 0
++#endif
++
+ #if XNU_TARGET_OS_OSX
+ 
+ #if defined (__x86_64__)
+@@ -2487,7 +2508,7 @@ root_check:
+ 				error));
+ 			goto done;
+ 		}
+-		if (va.va_uid != 0) {
++		if (!SAGIT_SKIP_CACHE_INTEGRITY && va.va_uid != 0) {
+ 			SHARED_REGION_TRACE_ERROR(
+ 				("shared_region: %p [%d(%s)] map(%p:'%s'): "
+ 				"owned by uid=%d instead of 0\n",
+@@ -2504,7 +2525,7 @@ after_root_check:
+ #endif /* XNU_TARGET_OS_OSX && defined(__arm64__) */
+ 
+ #if CONFIG_CSR
+-		if (csr_check(CSR_ALLOW_UNRESTRICTED_FS) != 0) {
++		if (!SAGIT_SKIP_CACHE_INTEGRITY && csr_check(CSR_ALLOW_UNRESTRICTED_FS) != 0) {
+ 			VATTR_INIT(&va);
+ 			VATTR_WANTED(&va, va_flags);
+ 			error = vnode_getattr(srfmp->vp, &va, vfs_context_current());
+@@ -2643,7 +2664,7 @@ scdir_ok:
+ 		}
+ 
+ 		/* check that the mappings are properly covered by code signatures */
+-		if (!cs_system_enforcement()) {
++		if (!cs_system_enforcement() || SAGIT_SKIP_CACHE_INTEGRITY) {
+ 			/* code signing is not enforced: no need to check */
+ 		} else {
+ 			for (i = 0; i < srfmp->mappings_count; i++) {

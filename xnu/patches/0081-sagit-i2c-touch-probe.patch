@@ -1,0 +1,5095 @@
+diff --git a/bsd/dev/sagit_i2c.c b/bsd/dev/sagit_i2c.c
+new file mode 100644
+--- /dev/null
++++ b/bsd/dev/sagit_i2c.c
+--- /dev/null
++++ b/bsd/dev/sagit_i2c.c
+@@ -0,0 +1,3163 @@
++/*
++ * SAGIT: minimal BLSP I2C probe for the Synaptics touch controller.
++ *
++ * Goal of this first cut is diagnosis, not input: bring up BLSP1 QUP5 I2C
++ * (i2c@c179000), read whatever the touch chip answers on address 0x20, and
++ * panic with the register state. If the read works, the whole chain (GCC
++ * clocks, TLMM pin mux, touch power) is proven; if it does not, the panic
++ * text says which stage broke.
++ *
++ * Hardware facts (from live.dtb and drivers/clk/qcom/gcc-msm8998.c):
++ *
++ *   I2C controller   /soc/i2c@c179000   reg 0xc179000, 0x600 (BLSP1 QUP5)
++ *   touch            synaptics_dsi_i2c@20, I2C address 0x20
++ *   chips            S3330 (JDI), S3331 (JDI), TD4322 (LGD) depending on panel
++ *   reset gpio       TLMM 89   (pinctrl@0x3400000)
++ *   irq gpio         TLMM 125, SPI 125
++ *
++ *   GCC clocks (gcc-msm8998.c):
++ *     blsp1_qup5_i2c_apps_clk_src  RCG   cmd_rcgr  = 0x21020
++ *     gcc_blsp1_qup5_i2c_apps_clk  CBCR  enable   = 0x21008, BIT(0)
++ *     gcc_blsp1_ahb_clk            CBCR  enable   = 0x52004, BIT(17)
++ *     GCC_BLSP1_QUP5_BCR           reset          = 0x21000
++ *
++ * Ordering matters: report the state of every register BEFORE writing it, so a
++ * single boot tells us what the bootloader already set up. On this SoC ABL
++ * leaves most peripherals running, and the earlier UFS work showed that
++ * assuming otherwise costs whole CI rounds.
++ *
++ * Everything here is polled and bounded: no interrupts, no clocks framework,
++ * no delayed calls, because those are exactly the subsystems that are not
++ * ready this early (the UFS driver hit the same wall).
++ */
++
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/errno.h>
++#include <sys/sysctl.h>
++#include <kern/thread.h>
++#include <kern/locks.h>
++#include <machine/machine_routines.h>
++#include <pexpert/pexpert.h>
++#include <pexpert/device_tree.h>
++#include <libkern/libkern.h>
++
++#include "sagit_pmic.h"
++#include "sagit_smem.h"
++#include "sagit_glink.h"
++
++/* osfmk/arm/machine_routines.h, not exported to the BSD layer (same as UFS). */
++extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++
++#if defined(SAGIT)
++
++#define SAGIT_I2C_BASE          0xc179000ULL     /* BLSP1 QUP5 */
++#define SAGIT_I2C_SIZE          0x600
++#define SAGIT_TOUCH_ADDR        0x20
++#define SAGIT_TOUCH_UB_ADDR     0x2c             /* bootloader/update mode */
++
++/* GCC */
++/*
++ * GCC base/size from this phone's ADT (/soc/qcom,gcc@100000). Used only as
++ * a fallback when the kernel-visible device tree does not carry the soc
++ * nodes, which v48 proved it does not (both lookup flavours failed).
++ */
++#define SAGIT_GCC_BASE_ADT      0x100000ULL
++#define SAGIT_GCC_SIZE_ADT      0xb0000ULL
++
++/*
++ * The GCC base is NOT a constant in this file any more. Through v46 it
++ * was 0xc000000, guessed from the mainline driver; this phone's ADT says
++ * <0x100000 0xb0000>, i.e. 0xb00000 away. Reading the wrong address hung
++ * the board at stage 8 and every clock register written before that was
++ * equally bogus. The base is now taken from /soc/qcom,gcc at probe time.
++ */
++
++#define SAGIT_QUP5_RCGR         0x21020          /* blsp1_qup5_i2c_apps_clk_src */
++#define SAGIT_QUP5_CBCR         0x21008          /* gcc_blsp1_qup5_i2c_apps_clk */
++#define SAGIT_QUP5_HALT         0x21004          /* halt status for the above, BIT(0) */
++#define SAGIT_QUP5_BCR          0x21000          /* reset */
++#define SAGIT_BLSP1_AHB_CBCR    0x52004          /* gcc_blsp1_ahb_clk, BIT(17) */
++#define SAGIT_BLSP1_AHB_HALT    0x17004          /* halt status, BIT(0) */
++#define SAGIT_AHB_ENABLE_BIT    17
++
++/* clk-rcg2 field layout, relative to cmd_rcgr */
++#define RCG_CMD_REG             0x00
++#define RCG_CFG_REG             0x04
++#define RCG_N_REG               0x0c
++#define RCG_D_REG               0x10
++/*
++ * cmd_rcgr bits, from clk-rcg2.c (the only authoritative source):
++ *   CMD_UPDATE   BIT(0)    write 1 to latch the new cfg/n/d
++ *   CMD_ROOT_EN  BIT(1)    root enable -- NOT bit 0
++ *   CMD_ROOT_OFF BIT(31)   1 = root is OFF; 0 = running. There is no
++ *                          separate "running" bit, so the check is inverted.
++ *
++ * Through v51 this file had RCG_ROOT_EN = BIT(0) (that is CMD_UPDATE, so
++ * the write did not set the enable at all) and tested BIT(13) for the root
++ * status (no such bit), so the clock could never be seen as running. v51
++ * still made progress -- rcgr went 0x0 -> 0x2, i.e. the hardware set ROOT_EN
++ * itself -- but the status read-back was against the wrong bit.
++ */
++#define RCG_CMD_UPDATE          (1u << 0)
++#define RCG_ROOT_EN             (1u << 1)
++#define RCG_ROOT_OFF            (1u << 31)
++#define RCG_UPDATE_SEL          0x3u
++#define RCG_UPDATE_SHIFT        12
++
++/*
++ * cmd_rcgr layout (clk-rcg.h / clk-rcg2.c):
++ *   bits 0..2   UP_ROOT_EN  (0x3 = update, 0x2 = root_en)
++ *   bits 8..12  UP_GHID     (same 5-bit update code as hid_width = 5 here)
++ *   bit  13     root status (read only)
++ *
++ * clk-rcg2 programs the new source with both update codes set and then
++ * raises the root enable in a second write that keeps them set; the GHID
++ * half is what tells the hardware a root change is in progress. v50 wrote
++ * only the bits 12..13 field and reused a stale snapshot of cmd (which was
++ * 0), so rcgr read back 0 and the root never started.
++ */
++#define RCG_UP_ROOT_EN_SHIFT    0
++#define RCG_UP_GHID_SHIFT       8
++#define RCG_HID_WIDTH           5
++#define RCG_UP_ROOT_EN_MASK     (0x7u << RCG_UP_ROOT_EN_SHIFT)
++#define RCG_UP_GHID_MASK        ((1u << RCG_HID_WIDTH) - 1u)
++/* GHID update code only (bits 8..12); CMD_UPDATE is added separately. */
++#define RCG_GHID_UPDATE         0x3u
++#define RCG_UPDATE_LATCH        ((0x3u << RCG_UP_ROOT_EN_SHIFT) | \
++	                         (RCG_GHID_UPDATE << RCG_UP_GHID_SHIFT))
++#define RCG_UPDATE_MASK         (RCG_UP_ROOT_EN_MASK | \
++	                         (RCG_UP_GHID_MASK << RCG_UP_GHID_SHIFT))
++#define RCG_SRC_SEL_MASK        (0x7u << 8)
++#define RCG_SRC_SEL_SHIFT       8
++#define RCG_SRC_XO              0                /* 19.2 MHz crystal, no PLL */
++
++/*
++ * QUP v2.2.1 register offsets and field positions.
++ *
++ * Taken verbatim from drivers/i2c/busses/i2c-qup.c, which is the only
++ * authoritative description of this block. An earlier revision of this file
++ * used the v1.1.1 offsets (IO_MODES 0x00c, FIFOs at 0x070/0x078, state PAUSE
++ * 4) -- those do not exist on v2.2.1 and would have produced nothing but
++ * timeouts.
++ */
++#define QUP_CONFIG              0x000
++#define QUP_STATE               0x004
++#define QUP_IO_MODE             0x008
++#define QUP_SW_RESET            0x00c
++#define QUP_OPERATIONAL         0x018
++#define QUP_ERROR_FLAGS         0x01c
++#define QUP_ERROR_FLAGS_EN      0x020
++#define QUP_OPERATIONAL_MASK    0x028
++#define QUP_HW_VERSION          0x030
++#define QUP_MX_OUTPUT_CNT       0x100
++#define QUP_OUT_FIFO_BASE       0x110
++#define QUP_MX_WRITE_CNT        0x150
++#define QUP_MX_INPUT_CNT        0x200
++#define QUP_MX_READ_CNT         0x208
++#define QUP_IN_FIFO_BASE        0x218
++#define QUP_I2C_CLK_CTL         0x400          /* SCL divider: hs_div<<8 | fs_div */
++/*
++ * Bus clock divider. The QUP divider is (hs_div << 8) | fs_div, clocked from
++ * the 19.2 MHz XO:
++ *
++ *   400 kHz: hs_div 3, fs_div 21   ->  0x315  (until v112)
++ *   100 kHz: hs_div 3, fs_div 96   ->  0x360  (v113, still NACK)
++ *    50 kHz: hs_div 3, fs_div 192  ->  0x3c0  <-- current
++ *
++ * Why this slow: QUP_OPERATIONAL bit 3 (NACK) is set at 400 kHz and still set
++ * at 100 kHz, while a GPIO bit-bang at roughly 60 kHz is ACKed. The part is an
++ * MCU that has only just left reset; keep halving until it answers.
++ */
++#define SAGIT_QUP_CLK_CTL_50K   0x3c0u
++#define QUP_I2C_STATUS          0x404
++#define QUP_I2C_MASTER_GEN      0x408
++
++/* QUP states (i2c-qup.c: QUP_RESET/RUN/PAUSE_STATE) */
++#define QUP_STATE_RESET         0
++#define QUP_STATE_RUN           1
++#define QUP_STATE_PAUSE         3
++#define QUP_STATE_MASK          3
++#define QUP_STATE_VALID         (1u << 2)
++
++/* QUP_OPERATIONAL flags */
++#define QUP_OP_NACK             (1u << 3)      /* slave did not acknowledge */
++#define QUP_OP_IN_NOT_EMPTY     (1u << 5)
++#define QUP_OP_OUT_SVC_FLAG     (1u << 8)
++#define QUP_OP_IN_SVC_FLAG      (1u << 9)
++#define QUP_OP_MAX_OUTPUT_DONE  (1u << 10)
++#define QUP_OP_MAX_INPUT_DONE   (1u << 11)
++#define QUP_OPERATIONAL_RESET   0x000ff0u
++/* Error masks from i2c-qup.c: qup_i2c_interrupt() writes these back to clear. */
++#define QUP_STATUS_ERROR_FLAGS  0x07cu
++#define I2C_STATUS_ERROR_MASK   0x38000fcu
++#define QUP_I2C_NACK_FLAG       (1u << 3)
++
++/* QUP_IO_MODE packing */
++#define QUP_IO_OUTPUT_BLK_MODE  (1u << 10)
++#define QUP_IO_INPUT_BLK_MODE   (1u << 12)
++#define QUP_IO_UNPACK_EN        (1u << 14)
++#define QUP_IO_PACK_EN          (1u << 15)
++/*
++ * i2c-qup.c always starts from QUP_REPACK_EN and ORs the block-mode bits in:
++ *     u32 io_mode = QUP_REPACK_EN;   -- = UNPACK_EN | PACK_EN
++ * Without it the FIFO does not pack/unpack 32-bit words the way the tag
++ * protocol expects.
++ */
++#define QUP_REPACK_EN           (QUP_IO_UNPACK_EN | QUP_IO_PACK_EN)
++
++/*
++ * i2c-qup.c: config_run = is_first ? 0 : QUP_I2C_MX_CONFIG_DURING_RUN.
++ * The counts of the second and later sub-transfers carry this bit.
++ */
++#define QUP_I2C_MX_CONFIG_DURING_RUN   (1u << 31)
++
++/* I2C mini core: QUP_CONFIG layout */
++#define QUP_CLOCK_AUTO_GATE     (1u << 13)
++/*
++ * v130: QUP_NO_INPUT (bit 7) does not exist in i2c-qup.c. The upstream
++ * QUP_CONFIG only carries MINI_CORE (bits 9:8) and N_VAL (bits 2:0);
++ * setting an undefined bit could latch into reserved logic. Removed.
++ */
++#define QUP_I2C_MINI_CORE       (2u << 8)
++#define QUP_I2C_N_VAL           15
++#define QUP_I2C_MAST_GEN        (1u << 4)          /* QUP_STATE bit: master */
++#define QUP_I2C_MASTER_GEN_REG  0x408          /* master-gen config reg */
++#define QUP_V2_TAGS_EN          1              /* must be written to it */
++#define QUP_I2C_N_VAL_V2        7              /* low 3 bits of QUP_CONFIG */
++
++/* QUP v2 tag bytes: these are what actually start a transfer. */
++/*
++ * QUP v2 tag bytes (i2c-qup.c). Full set for reference:
++ *   0x81 START, 0x82 DATAWR, 0x83 DATAWR_STOP,
++ *   0x85 DATARD, 0x86 DATARD_NACK, 0x87 DATARD_STOP
++ * Single-block transfers only need the *_STOP forms.
++ */
++#define QUP_TAG_V2_START        0x81
++#define QUP_TAG_V2_DATAWR       0x82    /* v138: write WITHOUT stop */
++#define QUP_TAG_V2_DATAWR_STOP  0x83
++#define QUP_TAG_V2_DATARD_STOP  0x87
++
++/*
++ * Bounded spin: no clock, no timeout subsystem (same rule as the UFS driver).
++ *
++ * 200000 was not "generous", it was dangerous. If the block being polled is
++ * not clocked, every read costs a bus timeout rather than a few nanoseconds,
++ * so 200000 iterations can take minutes -- far past the SoC watchdog, which is
++ * what the v43 freeze looked like: no panic, just a reset. 20000 keeps the
++ * margin (a real transfer needs ~235 us) while guaranteeing that a dead bus
++ * ends in a panic we can read instead of a silent reset.
++ */
++#define SAGIT_I2C_SPIN          20000u
++/*
++ * Completion wait for a data transfer. i2c-qup.c waits up to out_fifo_sz
++ * milliseconds (256 ms here) for the completion interrupt; 20000 MMIO polls
++ * is only a couple of milliseconds, which can expire before a 50 kHz transfer
++ * of six bytes (about 1.2 ms) plus state-machine ramping has finished.
++ */
++#define SAGIT_I2C_XFER_SPIN     200000u
++
++static struct {
++	volatile uint32_t *regs;        /* QUP registers */
++	volatile uint32_t *gcc;         /* GCC registers */
++	uint32_t txn;                   /* rolling diagnostic step */
++	uint32_t clk_ctl_readback;      /* QUP_I2C_CLK_CTL after programming */
++	uint32_t rst_cfg_start;         /* gpio89 ctl before the pulse */
++	uint32_t rst_cfg_low;           /* gpio89 ctl after driving low */
++	uint32_t rst_cfg_after;         /* gpio89 ctl after release */
++	uint32_t rst_io_low;            /* gpio89 IN_OUT while asserted (bit1=out) */
++	uint32_t rst_io_high;           /* gpio89 IN_OUT after release */
++	uint32_t rst_driven_high;       /* gpio89 io in_bit (live level) after high */
++	uint32_t bb_rc;                 /* bit-bang probe result */
++	uint32_t bb_id;                 /* first byte read by bit-bang, 0xffff=none */
++	uint32_t bb_ack;                /* bit0..7 = ack seen at each step */
++	uint32_t bb_page;               /* page0[0..3] packed big-endian */
++	uint32_t bb_pdt_fn;             /* first non-zero fn_number from RMI4 PDT via bit-bang */
++	uint32_t bb_pdt_pg;             /* page where bb_pdt_fn was found (0xff = none) */
++	uint32_t bb_idle;               /* SCL/SDA levels before bit-bang: bit1=SCL bit0=SDA */
++	uint32_t bb_bogus_ack;          /* ACK bits from a read of a non-existent addr 0x7f */
++	/* v140: RMI4 PDT results, everything a touch driver needs to start. */
++	uint32_t fn_n;                  /* number of PDT entries found */
++	uint8_t fn_list[8];             /* fn_number of each entry, in PDT order */
++	uint32_t f01_q, f01_c, f01_d;   /* F01 query/control/data base addresses */
++	uint32_t f11_q, f11_c, f11_d;   /* F11 query/control/data base addresses */
++	uint32_t f12_q, f12_c, f12_d;   /* v141: F12 (2D touch, this part uses F12) */
++	uint8_t f01_query[8];           /* v141: manufacturer/product/fw id */
++	/* v142: results of actually driving the part. */
++	uint32_t f01_ctrl_before, f01_ctrl_after;
++	uint32_t f01_intr_after;
++	uint32_t f12_ctrl_after;
++	uint32_t wr_rc1, wr_rc2, wr_rc3; /* v143: write() return codes */
++	uint32_t f01_status;
++	uint32_t touch_hits;            /* polls that saw a non-zero int status */
++	uint32_t f12_d0, f12_d1;        /* first F12 data word seen */
++	uint8_t f12_data[6];            /* v147: last F12 data block */
++	uint32_t finger_seen;           /* v147: polls with a finger bit set */
++	/* v148: decoded touch coordinates (F12 finger_data, vendor layout). */
++	uint32_t touch_x, touch_y;
++	uint32_t coord_seen;            /* polls that decoded a real position */
++	uint32_t bb_ub;                 /* first byte read at the 0x2c bootloader addr */
++	uint32_t bb_ub_ack;             /* ack bits for the 0x2c attempt */
++	uint32_t ub_rc;                 /* QUP read of 0x2c, 8 bytes */
++	uint8_t ub_buf[8];              /* what the ROM bootloader answered */
++	uint32_t qop_timeout;           /* QUP_OPERATIONAL when the write phase timed out */
++	uint32_t qop_first;             /* QUP_OPERATIONAL on the first poll */
++	uint32_t nack_seen;             /* set when QUP reported an address NACK */
++	uint32_t dsi_cfg_before;        /* gpio8 (mdss dsi reset) ctl, as found */
++	uint32_t dsi_io_before;         /* gpio8 io, as found */
++	uint32_t dsi_action;            /* 0 = already released, 1 = drove high */
++	uint32_t pmic_rc;               /* sagit_pmic_ldo6_on() result */
++	uint32_t labibb_rc;             /* sagit_pmic_labibb_on() result */
++	uint32_t lab_status;            /* LAB STATUS1 after enable */
++	uint32_t ibb_status;            /* IBB STATUS1 after enable */
++	uint32_t pmic_ver;              /* SPMI arbiter version word */
++	uint32_t pmic_apid;             /* resolved APID, 0xffffffff if none */
++	uint32_t pmic_st;               /* STATUS after the ENABLE write */
++	uint32_t pmic_en_rb;            /* ENABLE read back from the PMIC */
++	uint32_t pmic_md_rb;            /* MODE read back from the PMIC */
++	uint32_t pmic_owner;            /* APID ownership word */
++	uint32_t pmic_md_before;        /* MODE before the RMW */
++	uint32_t avdd_io_after;         /* gpio50 io after enabling the rail */
++	uint32_t avdd_cfg_after;        /* gpio50 ctl after enabling the rail */
++	uint32_t avdd_io_before;        /* gpio50 io before enabling the rail */
++	uint32_t avdd_cfg_before;       /* gpio50 ctl before enabling the rail */
++	uint32_t pmic_rg_rb;            /* RANGE read back */
++	uint32_t pmic_sv_rb;            /* VOLTAGE_SET read back */
++	uint32_t pmic_type_rb;          /* LDO TYPE (0x4504): proves SPMI reads work */
++	uint32_t pmic_subtype_rb;       /* LDO SUBTYPE (0x4505) */
++	/* SMEM / RPM feasibility, see sagit_smem.c */
++	uint32_t smem_rc;               /* 0 = mapped and magic matched */
++	uint32_t smem_magic;
++	uint32_t smem_entries;
++	uint32_t smem_rpm_item;
++	uint32_t rpm_ram_rc;
++	uint32_t rpm_toc_magic;         /* RPM msg RAM TOC magic ("grt0" if cached OK) */
++	uint32_t rpm_toc_count;
++	uint32_t rpm_w0, rpm_w1;        /* first words of RPM msg RAM */
++	uint32_t glink_rc;              /* sagit_glink_ldo6_on() result: 0=ok */
++	uint32_t glink_state;           /* handshake milestone bitmask */
++	uint32_t glink_ack;             /* last ack msg_id seen */
++	uint32_t glink_ack_kind;        /* 0=none 1=msg# 2=err */
++	uint32_t glink_ack_err;         /* first 4 bytes of an err string */
++	uint32_t glink_tx_off, glink_tx_sz, glink_tx_h, glink_tx_t;
++	uint32_t glink_rx_off, glink_rx_sz, glink_rx_h, glink_rx_t;
++	uint32_t phys_base;             /* gPhysBase XNU is running with */
++	uint32_t phys_size;             /* real_phys_size of the same */
++	uint32_t stop_at;               /* sagit_tstop=N: panic on entering N */
++} si2c;
++
++/*
++ * Stage gate.
++ *
++ * The board froze between two printf() calls and never reset, so "which line
++ * is last on screen" cannot distinguish "printf never ran" from "we never got
++ * there". Every stage therefore calls this first, and a boot argument turns
++ * any single stage into a panic: with sagit_tstop=N, reaching stage N prints
++ * "reached N" through panic() and stops. The run stops on the LAST stage
++ * before the freeze, so one screenshot names the frozen stage exactly.
++ */
++static void
++si2c_stage(uint32_t n)
++{
++	if (si2c.stop_at == n) {
++		panic("SAGIT I2C STOP reached stage %u (1-8 probe, 12 gcc-node) "
++		    "(the next stage is where it hangs)", n);
++	}
++	si2c.txn = n;
++}
++
++/* Called from bsd_init with the parsed sagit_tstop value (0 = never stop). */
++void
++sagit_i2c_set_stop_at(uint32_t n)
++{
++	si2c.stop_at = n;
++}
++
++static inline uint32_t
++si2c_rdq(uint32_t off)
++{
++	return si2c.regs[off / 4];
++}
++
++static inline void
++si2c_wrq(uint32_t off, uint32_t v)
++{
++	si2c.regs[off / 4] = v;
++}
++
++static inline uint32_t
++si2c_rdg(uint32_t off)
++{
++	return si2c.gcc[off / 4];
++}
++
++static inline void
++si2c_wrg(uint32_t off, uint32_t v)
++{
++	si2c.gcc[off / 4] = v;
++}
++
++/*
++ * Report-and-continue: leave a breadcrumb of the register's previous value in
++ * si2c.txn's high bits so the final panic can show "what it was" without
++ * needing separate panics per stage.
++ */
++static uint32_t
++si2c_enable_branch(uint32_t off, uint32_t bit, uint32_t *before)
++{
++	uint32_t old = si2c_rdg(off);
++
++	*before = old;
++	if (!(old & (1u << bit))) {
++		si2c_wrg(off, old | (1u << bit));
++	}
++	return si2c_rdg(off);
++}
++
++/*
++ * Defined with the pin helpers further down, but the QUP polls need it: a
++ * state transition takes real microseconds (3 AHB + 3 I2C master clock
++ * cycles, ~15 us at 400 kHz), not just another MMIO read.
++ */
++static void si2c_settle(uint32_t ticks);
++
++static void
++si2c_report(const char *what, uint32_t a, uint32_t b, uint32_t c, uint32_t d)
++{
++	panic("SAGIT I2C %s: qcfg=0x%x qstate=0x%x qstatus=0x%x qop=0x%x "
++	    "rcgr=0x%x cfg=0x%x qup5c=0x%x ahb=0x%x ahbhalt=0x%x d=%d/%d",
++	    what, a, b, c, d,
++	    si2c_rdg(SAGIT_QUP5_RCGR), si2c_rdg(SAGIT_QUP5_RCGR + RCG_CFG_REG),
++	    si2c_rdg(SAGIT_QUP5_CBCR), si2c_rdg(SAGIT_BLSP1_AHB_CBCR),
++	    si2c_rdg(SAGIT_BLSP1_AHB_HALT),
++	    (int)si2c.txn, 0);
++}
++
++/*
++ * Clock-stage report, used by the caller after si2c_clock_up() returns an
++ * error. Only GCC registers are read here, never the QUP block: the whole
++ * point of the classification is that the QUP may not be clocked, and a read
++ * of an unclocked block is what takes the bus down.
++ */
++static void
++si2c_clock_report(const char *what, uint32_t extra)
++{
++	panic("SAGIT I2C %s: rcgr=0x%x cfg=0x%x n=0x%x d=0x%x "
++	    "qup5c=0x%x ahb=0x%x ahbhalt=0x%x bcr=0x%x extra=0x%x step=%d",
++	    what,
++	    si2c_rdg(SAGIT_QUP5_RCGR + RCG_CMD_REG),
++	    si2c_rdg(SAGIT_QUP5_RCGR + RCG_CFG_REG),
++	    si2c_rdg(SAGIT_QUP5_RCGR + RCG_N_REG),
++	    si2c_rdg(SAGIT_QUP5_RCGR + RCG_D_REG),
++	    si2c_rdg(SAGIT_QUP5_CBCR),
++	    si2c_rdg(SAGIT_BLSP1_AHB_CBCR),
++	    si2c_rdg(SAGIT_BLSP1_AHB_HALT),
++	    si2c_rdg(SAGIT_QUP5_BCR),
++	    extra, (int)si2c.txn);
++}
++
++/* Poll for a condition, bounded. Returns 1 on success. */
++static int
++si2c_poll(uint32_t off, uint32_t mask, uint32_t want, uint32_t spins)
++{
++	for (uint32_t i = 0; i < spins; i++) {
++		if ((si2c_rdq(off) & mask) == want) {
++			return 1;
++		}
++		/*
++		 * Same reason as the state poll: QUP_SW_RESET self-clears after
++		 * the block finishes resetting, which takes real time.
++		 */
++		si2c_settle(1);
++	}
++	return 0;
++}
++
++/* VALID means the block finished its last transition (i2c-qup.c). */
++static int
++si2c_poll_state_valid(uint32_t spins)
++{
++	for (uint32_t i = 0; i < spins; i++) {
++		if (si2c_rdq(QUP_STATE) & QUP_STATE_VALID) {
++			return 1;
++		}
++		si2c_settle(1);
++	}
++	return 0;
++}
++
++/*
++ * Defined further down with the pin helpers, but the state poll needs it:
++ * a state transition needs real microseconds, not another MMIO read.
++ */
++/*
++ * Poll a state-machine state the way i2c-qup.c does.
++ *
++ * qup_i2c_poll_state_mask() is:
++ *
++ *     if (state & QUP_STATE_VALID && (state & req_mask) == req_state)
++ *
++ * VALID is BIT(2) of QUP_STATE and it is *not* part of QUP_STATE_MASK (3), so
++ * comparing only the low two bits accepts a state register that has not
++ * finished transitioning -- or, if the block is not clocked at all, whatever
++ * garbage the bus returns. That is exactly how v44 got here: every transition
++ * "succeeded" in a few spins, and the very next access to the block, with the
++ * state machine still wedged, is what took the interconnect down and lost the
++ * 8/9 and 9/9 lines.
++ */
++static int
++si2c_poll_state(uint32_t want, uint32_t spins)
++{
++	for (uint32_t i = 0; i < spins; i++) {
++		uint32_t st = si2c_rdq(QUP_STATE);
++
++		if ((st & QUP_STATE_VALID) &&
++		    (st & QUP_STATE_MASK) == want) {
++			return 1;
++		}
++		/*
++		 * The state machine needs real time, not just another read.
++		 *
++		 * i2c-qup.c, qup_i2c_poll_state_mask():
++		 *   "State transition takes 3 AHB clocks cycles + 3 I2C master
++		 *    clock cycles. So retry once after a 1uS delay."
++		 *   ...
++		 *   udelay(1);
++		 *
++		 * At 400 kHz the I2C half alone is ~15 us, so a tight MMIO spin
++		 * burns all its iterations long before the transition can
++		 * finish. v55 did exactly that and reported qstate = 0x1c (VALID
++		 * and MAST_GEN set, but the low two bits still 0 = RESET) every
++		 * time -- the block was fine, the poll gave up too early.
++		 *
++		 * si2c_settle(1) is a bounded spin that costs microseconds, the
++		 * same unit the clock bring-up already uses.
++		 */
++		si2c_settle(1);
++	}
++	return 0;
++}
++
++/*
++ * Bring up the QUP clocks by writing the GCC registers directly.
++ * No clock framework exists yet, so this is the "give it a running clock"
++ * step, and it deliberately leaves a breadcrumb if the root refuses to start.
++ */
++static int
++si2c_clock_up(void)
++{
++	uint32_t before_ahb = 0, before_qup = 0;
++	uint32_t cmd, cfg;
++
++	si2c.txn = 1;
++
++	/* 1. AHB first: the QUP register block needs its bus clock. */
++	si2c_enable_branch(SAGIT_BLSP1_AHB_CBCR, SAGIT_AHB_ENABLE_BIT, &before_ahb);
++
++	/*
++	 * 1b. Bring the RCG block out of reset first. bcr (GCC_..._BCR) read as
++	 * 0x0 in v50, which is the un-asserted state, but the block reset is
++	 * what actually gates writes landing in cmd_rcgr: writing ROOT_EN while
++	 * the block is still held shows up as rcgr reading back 0. Assert and
++	 * release it so the block is definitely live before configuring it.
++	 */
++	si2c_wrg(SAGIT_QUP5_BCR, 0x1);
++	si2c_wrg(SAGIT_QUP5_BCR, 0x0);
++
++	/* 2. RCG: select the XO parent (straight 19.2 MHz, no PLL involved). */
++	cmd = si2c_rdg(SAGIT_QUP5_RCGR + RCG_CMD_REG);
++	cfg = si2c_rdg(SAGIT_QUP5_RCGR + RCG_CFG_REG);
++
++	if ((cfg & RCG_SRC_SEL_MASK) != (RCG_SRC_XO << RCG_SRC_SEL_SHIFT)) {
++		si2c_wrg(SAGIT_QUP5_RCGR + RCG_CFG_REG,
++		    (cfg & ~RCG_SRC_SEL_MASK) | (RCG_SRC_XO << RCG_SRC_SEL_SHIFT));
++	}
++	/* F(19200000, P_XO, 1, 0, 0): divide by 1, so N and D stay 0. */
++	si2c_wrg(SAGIT_QUP5_RCGR + RCG_N_REG, 0);
++	si2c_wrg(SAGIT_QUP5_RCGR + RCG_D_REG, 0);
++
++	/*
++	 * Latch the source/divider change, then set the root enable.
++	 *
++	 * clk-rcg2.c's __clk_rcg2_set_rate() is:
++	 *     regmap_update_bits(regmap, cmd_rcgr + CMD_REG, CMD_UPDATE, CMD_UPDATE);
++	 * and the enable path is simply:
++	 *     regmap_update_bits(regmap, cmd_rcgr + CMD_REG, CMD_ROOT_EN, CMD_ROOT_EN);
++	 *
++	 * The GHID half of the update code (bits 8..12, hid_width = 5 on this
++	 * clock) goes along with CMD_UPDATE so the hardware knows a root change
++	 * is in flight; it is not part of the enable write. Writing CMD_ROOT_EN
++	 * as BIT(0) (what v51 did) set CMD_UPDATE instead and never enabled
++	 * anything -- the root only came up because the latch write happened to
++	 * land first.
++	 */
++	cmd = si2c_rdg(SAGIT_QUP5_RCGR + RCG_CMD_REG);
++	cmd &= ~RCG_UPDATE_MASK;
++
++	/* latch: CMD_UPDATE | GHID update code */
++	si2c_wrg(SAGIT_QUP5_RCGR + RCG_CMD_REG,
++	    cmd | RCG_CMD_UPDATE | (RCG_GHID_UPDATE << RCG_UP_GHID_SHIFT));
++
++	/* enable the root: CMD_ROOT_EN on its own */
++	si2c_wrg(SAGIT_QUP5_RCGR + RCG_CMD_REG, cmd | RCG_ROOT_EN);
++
++	si2c.txn = 2;
++
++	/* 3. Apps clock branch. */
++	si2c_enable_branch(SAGIT_QUP5_CBCR, 0, &before_qup);
++
++	si2c.txn = 3;
++
++	/*
++	 * Do NOT panic in here. Through v44 this function panicked on a clock
++	 * failure, which meant the lines after the call -- 8/9 and 9/9 -- were
++	 * compiled but unreachable on a failure, and the screen showed nothing
++	 * between 7/9 and the end of the probe. Returning a code lets the caller
++	 * print the register state first and then panic on purpose.
++	 */
++	if (si2c_rdg(SAGIT_QUP5_RCGR + RCG_CMD_REG) & RCG_ROOT_OFF) {
++		/* RCG root never started: the parent (XO) or the GDSC is not up. */
++		return EAGAIN;
++	}
++	if (si2c_rdg(SAGIT_BLSP1_AHB_HALT) & 1u) {
++		/* gcc_blsp1_ahb_clk is BRANCH_HALT_VOTED: bit set means halted. */
++		return EBUSY;
++	}
++
++	return 0;
++}
++
++/*
++ * Wait until the block reports itself as an I2C master.
++ *
++ * i2c-qup.c: qup_i2c_poll_state_i2c_master() waits for QUP_STATE to be VALID
++ * with QUP_I2C_MAST_GEN (BIT 4) set. This is what tells us the tag-driven v2
++ * transfer engine is actually armed; without it a write of QUP_V2_TAGS_EN to
++ * QUP_I2C_MASTER_GEN may not have taken effect and every transfer times out.
++ */
++static int
++si2c_poll_state_master(uint32_t spins)
++{
++	for (uint32_t i = 0; i < spins; i++) {
++		uint32_t st = si2c_rdq(QUP_STATE);
++
++		if ((st & QUP_STATE_VALID) && (st & QUP_I2C_MAST_GEN)) {
++			return 1;
++		}
++	}
++	return 0;
++}
++
++/*
++ * Change the QUP state exactly like qup_i2c_change_state():
++ *
++ *     if (qup_i2c_poll_state_valid(qup) != 0) return -EIO;   -- VALID set
++ *     writel(state, QUP_STATE);
++ *     if (qup_i2c_poll_state(qup, state) != 0) return -EIO;
++ *
++ * The up-front VALID check is not optional: writing a state while the block
++ * has not finished a previous transition writes into a register the machine
++ * ignores, which is indistinguishable from the transition silently failing.
++ * v55 wrote RUN unconditionally and then polled -- qstate stayed 0x1c
++ * (VALID|MAST_GEN, low bits 0) and the transfer never started.
++ *
++ * Returns 0 on success.
++ */
++/*
++ * Transition the QUP state machine.
++ *
++ * i2c-qup.c (qup_i2c_change_state) does a read-modify-write:
++ *     val  = readl(QUP_STATE);
++ *     val &= ~QUP_STATE_MASK;
++ *     val |= state;
++ *     writel(val, QUP_STATE);
++ * Writing the bare state instead drops every bit we do not own -- chiefly
++ * QUP_I2C_MAST_GEN (bit 4), the "I am an I2C master" enable. With that gone
++ * the engine accepts the FIFO data and the counters but never drives a
++ * transfer, so MAX_OUTPUT_DONE never arrives: exactly the txn=12 hang.
++ */
++static int
++si2c_change_state(uint32_t state)
++{
++	if (!si2c_poll_state_valid(SAGIT_I2C_SPIN)) {
++		return EBUSY;
++	}
++	/*
++	 * v130: upstream qup_i2c_change_state() does a BARE writel(state):
++	 *     writel(state, qup->base + QUP_STATE);
++	 * The old read-modify-write carried every read-only/sticky bit back
++	 * into QUP_STATE, notably QUP_I2C_FLUSH (BIT 6), which a bare write
++	 * leaves alone. MAST_GEN (BIT 4) is NOT in the state write path -- it
++	 * comes from the separate QUP_I2C_MASTER_GEN register, so a bare
++	 * state write cannot clear it. Writing only the low two state bits
++	 * matches the driver the hardware was designed for.
++	 */
++	si2c_wrq(QUP_STATE, state & QUP_STATE_MASK);
++	if (!si2c_poll_state(state, SAGIT_I2C_SPIN)) {
++		return ENXIO;
++	}
++	return 0;
++}
++
++/*
++ * v130: check and CLEAR QUP error flags the way qup_i2c_interrupt() does.
++ * Errors are write-one-to-clear; leaving them set poisons every later
++ * transfer. On any error upstream also resets QUP_STATE to RESET.
++ * Returns 0 when clean, EIO for a QUP/mini-core error, ENXIO for a NACK.
++ */
++static int
++si2c_check_qup_errors(void)
++{
++	uint32_t qerr = si2c_rdq(QUP_ERROR_FLAGS) & QUP_STATUS_ERROR_FLAGS;
++	uint32_t berr = si2c_rdq(QUP_I2C_STATUS) & I2C_STATUS_ERROR_MASK;
++	int rc = 0;
++
++	if (qerr != 0) {
++		si2c_wrq(QUP_ERROR_FLAGS, qerr);
++	}
++	if (berr != 0) {
++		si2c_wrq(QUP_I2C_STATUS, berr);
++	}
++	if (berr & QUP_I2C_NACK_FLAG) {
++		si2c.nack_seen = 1;
++		rc = ENXIO;
++	} else if (qerr != 0 || berr != 0) {
++		rc = EIO;
++	}
++	if (rc != 0) {
++		si2c_wrq(QUP_STATE, QUP_STATE_RESET);
++	}
++	return rc;
++}
++
++/*
++ * Configure the QUP for a single small read. This mirrors the sequence in
++ * i2c-qup.c: reset -> run -> pause, program the counters, unpause.
++ */
++static int
++si2c_qup_init(void)
++{
++	si2c.txn = 4;
++
++	/* Bring the block back to a known state (i2c-qup.c does the same). */
++	si2c_wrq(QUP_CONFIG, 0);
++	if (si2c_change_state(QUP_STATE_RESET) != 0) {
++		return ENXIO;
++	}
++	si2c.txn = 5;
++
++	si2c_wrq(QUP_SW_RESET, 1);
++	if (!si2c_poll(QUP_SW_RESET, 1u, 0u, SAGIT_I2C_SPIN)) {
++		return EBUSY;
++	}
++	si2c_wrq(QUP_ERROR_FLAGS_EN, 0);
++	si2c_wrq(QUP_OPERATIONAL_MASK, 0);
++	si2c.txn = 6;
++
++	/*
++	 * I2C mini core. This follows i2c-qup.c's v2 bring-up exactly:
++	 *
++	 *     writel(I2C_MINI_CORE | I2C_N_VAL_V2, QUP_CONFIG);
++	 *     writel(QUP_V2_TAGS_EN, QUP_I2C_MASTER_GEN);
++	 *     qup_i2c_poll_state_i2c_master()   (waits for QUP_I2C_MAST_GEN)
++	 *
++	 * Three things were wrong through v52:
++	 *   - N_VAL is the low 3 bits (I2C_N_VAL_V2 = 7 is written as 7, not
++	 *     7 << 16). The old value made qcfg read back 0x32210 instead of
++	 *     0x207.
++	 *   - QUP_I2C_MAST_GEN (BIT 4) is a bit of the SEPARATE
++	 *     QUP_I2C_MASTER_GEN register at 0x408, not of QUP_CONFIG.
++	 *   - QUP_V2_TAGS_EN (1) must be written there, otherwise the block
++	 *     never accepts tag-driven transfers at all.
++	 */
++	si2c_wrq(QUP_CONFIG, QUP_I2C_MINI_CORE | QUP_I2C_N_VAL_V2);
++	si2c_wrq(QUP_I2C_MASTER_GEN_REG, QUP_V2_TAGS_EN);
++	si2c.txn = 7;
++
++	/*
++	 * Wait for the block to report itself as an I2C master, exactly like
++	 * qup_i2c_poll_state_i2c_master(): QUP_STATE must be valid AND have
++	 * QUP_I2C_MAST_GEN set.
++	 */
++	if (!si2c_poll_state_master(SAGIT_I2C_SPIN)) {
++		return ENXIO;
++	}
++	si2c.txn = 8;
++
++	/*
++	 * QUP_IO_MODE: REPACK_EN plus block mode only where the transfer is
++	 * bigger than the FIFO. Ours is 4 tags (+6 bytes on the read), which is
++	 * far below any FIFO, so i2c-qup.c would run this in FIFO mode:
++	 *     is_tx_blk_mode = total_tx_len > out_fifo_sz
++	 *     is_rx_blk_mode = total_rx_len > in_fifo_sz
++	 * v54 forced block mode on both directions, which changes how the tags
++	 * are consumed (block mode wants OUT_BLOCK_WRITE_REQ handshaking that
++	 * this probe does not implement).
++	 *
++	 * READ-MODIFY-WRITE, not a flat write. The register also carries the
++	 * BLOCK_SIZE (bits 1:0 / 3:2) and FIFO_SIZE fields that the hardware
++	 * reports; writing QUP_REPACK_EN alone zeroed them. With FIFO_SIZE = 0
++	 * the TX FIFO has no depth at all, so the first word written sets
++	 * OUT_FULL and the engine can never drain it -- exactly the "q1 == qop
++	 * == 0xc0, never changes" pattern. Keep whatever the block reports and
++	 * only add the pack/unpack bits.
++	 */
++	{
++		uint32_t iom = si2c_rdq(QUP_IO_MODE);
++
++		iom |= QUP_REPACK_EN;
++		si2c_wrq(QUP_IO_MODE, iom);
++	}
++
++	/*
++	 * Zero the count register of the direction not in use, the way
++	 * qup_i2c_conf_mode_v2() does, so a stale count from an earlier
++	 * sub-transfer can never leak in.
++	 */
++	si2c_wrq(QUP_MX_OUTPUT_CNT, 0);
++	si2c_wrq(QUP_MX_WRITE_CNT, 0);
++	si2c_wrq(QUP_MX_INPUT_CNT, 0);
++	si2c_wrq(QUP_MX_READ_CNT, 0);
++	/*
++	 * clk_ctl is written where i2c-qup.c writes it -- inside the first
++	 * transition (RUN -> clk_ctl -> PAUSE). Writing it here, while the block
++	 * is still in RESET, was v56: the value may simply be dropped.
++	 */
++
++	return 0;
++}
++
++/*
++ * Push `nbytes` tag bytes into the output FIFO.
++ *
++ * The QUP v2 FIFO takes 32-bit words, and i2c-qup.c's qup_i2c_write_blk_data()
++ * packs FOUR tag bytes into one word, little endian within the word:
++ *
++ *     blk->tx_fifo_data |= *(*data)++ << (j * 8);
++ *     if (j == 3) { writel(blk->tx_fifo_data, QUP_OUT_FIFO_BASE); ... }
++ *
++ * and flushes the partial last word if it is non-zero:
++ *
++ *     if (blk->tx_fifo_data_pos) writel(blk->tx_fifo_data, ...);
++ *
++ * Through v54 this function wrote one byte per register access. That fills
++ * the FIFO with un-packed bytes, so the block sees garbage tags, the output
++ * FIFO goes full (qop = 0xc0, OUT_FULL) and the transfer never starts.
++ *
++ * Returns 0 on success.
++ */
++static int
++si2c_write_tags(const uint8_t *tags, uint32_t nbytes)
++{
++	uint32_t word = 0;
++	uint32_t j = 0;
++
++	for (uint32_t i = 0; i < nbytes; i++) {
++		word |= (uint32_t)tags[i] << (j * 8);
++		if (j == 3) {
++			si2c_wrq(QUP_OUT_FIFO_BASE, word);
++			word = 0;
++			j = 0;
++		} else {
++			j++;
++		}
++	}
++	if (j != 0) {
++		si2c_wrq(QUP_OUT_FIFO_BASE, word);
++	}
++	return 0;
++}
++
++/*
++ * Wait about `us` microseconds without delay(): spin on `yield`, the same trick
++ * the UFS driver uses. Each iteration is a handful of cycles, so 2000 yields is
++ * a convenient unit ("one tick"); on Kryo at 1.9 GHz that is on the order of a
++ * few microseconds. Precision does not matter here -- only that it waits long
++ * enough for the rail to settle.
++ */
++static void
++si2c_settle(uint32_t ticks)
++{
++	for (uint32_t t = 0; t < ticks; t++) {
++		for (volatile uint32_t i = 0; i < 2000; i++) {
++			__asm__ volatile("yield" ::: "memory");
++		}
++	}
++}
++
++/*
++ * Millisecond-granularity wait.
++ *
++ * The Synaptics part needs tens of milliseconds to come out of reset (the
++ * mainline Mi 6 DT says syna,reset-delay-ms = 20 and syna,startup-delay-ms =
++ * 20). si2c_settle() is a few microseconds per tick, so 20 ms is ~10000
++ * ticks; measured generously at ~2 us per tick, 12000 ticks covers it with
++ * margin and still finishes well inside the watchdog budget.
++ */
++#define SAGIT_TICKS_PER_MS      600u
++
++static void
++si2c_wait_ms(uint32_t ms)
++{
++	si2c_settle(ms * SAGIT_TICKS_PER_MS);
++}
++
++/*
++ * One I2C register read using the v2 tag protocol.
++ *
++ * A "read register" is two transactions on the wire, and each one is described
++ * by tag bytes pushed into the output FIFO (i2c-qup.c: qup_i2c_set_tags):
++ *
++ *   write phase : 0x81 addr  0x82 reg   0x83        START, DATAWR, DATAWR_STOP
++ *   read phase  : 0x81 addr  0x85 len   0x87        START, DATARD, DATARD_STOP
++ *
++ * The counts then tell the block how many bytes cross the FIFOs.
++ */
++static int
++si2c_read_addr(uint8_t addr, uint16_t reg, uint8_t *out, uint32_t len)
++{
++	uint32_t op;
++	uint32_t spins;
++
++	if (len == 0 || len > 256) {
++		return EINVAL;
++	}
++
++	/*
++	 * v130: mirror qup_i2c_xfer_v2() -- EVERY transfer starts from a clean
++	 * block. The old code only initialized once at probe time; after the
++	 * first read (or any parked transfer) the state machine and FIFOs were
++	 * left dirty, so the second transfer wedged at txn=12. This is the
++	 * single biggest omission found in the QUP audit: upstream does
++	 *     writel(1, QUP_SW_RESET);
++	 *     qup_i2c_poll_state(qup, QUP_RESET_STATE);
++	 *     writel(I2C_MINI_CORE | I2C_N_VAL_V2, QUP_CONFIG);
++	 *     writel(QUP_V2_TAGS_EN, QUP_I2C_MASTER_GEN);
++	 *     qup_i2c_poll_state_i2c_master(qup);
++	 * at the top of i2c_transfer, before every message.
++	 */
++	si2c_wrq(QUP_SW_RESET, 1);
++	if (!si2c_poll(QUP_SW_RESET, 1u, 0u, SAGIT_I2C_SPIN)) {
++		return EBUSY;
++	}
++	if (si2c_change_state(QUP_STATE_RESET) != 0) {
++		return ENXIO;
++	}
++	si2c_wrq(QUP_CONFIG, QUP_I2C_MINI_CORE | QUP_I2C_N_VAL_V2);
++	si2c_wrq(QUP_I2C_MASTER_GEN_REG, QUP_V2_TAGS_EN);
++	if (!si2c_poll_state_master(SAGIT_I2C_SPIN)) {
++		return ENXIO;
++	}
++	/*
++	 * SW_RESET also zeroed QUP_IO_MODE; restore REPACK_EN with a
++	 * read-modify-write (the hardware-reported FIFO sizes must survive).
++	 * i2c-qup.c does this in qup_i2c_set_read_mode_v2()/write_mode_v2().
++	 */
++	{
++		uint32_t iom = si2c_rdq(QUP_IO_MODE);
++
++		iom |= QUP_REPACK_EN;
++		si2c_wrq(QUP_IO_MODE, iom);
++	}
++
++	si2c.txn = 10;
++
++
++	/*
++	 * Write phase tags. i2c-qup.c's qup_i2c_set_tags() emits, per block:
++	 *
++	 *     [START] [addr] [DATAWR_STOP] [data_len] <data_len raw bytes>
++	 *
++	 * The length byte is REQUIRED. Without it QUP takes the first payload
++	 * byte as the count: for RMI4 address 0x0000 that byte is 0x00, so the
++	 * engine concludes it has nothing to send, never drives the transfer and
++	 * parks with OUT_SVC_FLAG (bit 8) set -- exactly the qop=0x100 seen at
++	 * 50 kHz, and the reason no clock ever came out of the pad.
++	 */
++	uint8_t wtags[8];
++	uint32_t wlen = 0;
++	uint8_t page = (uint8_t)(reg >> 8);
++	uint8_t offset = (uint8_t)(reg & 0xff);
++
++	/*
++	 * v138: TALK TO THE PART THE WAY THE VENDOR DRIVER DOES.
++	 *
++	 * synaptics_dsx_i2c.c never sends a 16-bit register address. It does
++	 *     synaptics_rmi4_i2c_set_page(): write {0xFF, page}   (2 bytes)
++	 *     then msg[0] = {offset} (1 byte, no stop) + msg[1] read
++	 * i.e. a page-select register plus a repeated-START register read.
++	 *
++	 * v137 guessed the address was a 16-bit big-endian value; the part
++	 * answered with garbage (PDT "found" fn=0x09 on page 5, and 0x09 is
++	 * not even a valid RMI4 function). Page select is the documented
++	 * protocol, so use it.
++	 *
++	 * Write phase = page select: START, addr+W, DATAWR_STOP, 2, 0xFF, page.
++	 */
++	wtags[wlen++] = QUP_TAG_V2_START;
++	wtags[wlen++] = (uint8_t)(addr << 1);
++	wtags[wlen++] = QUP_TAG_V2_DATAWR_STOP;   /* single block, STOP after */
++	wtags[wlen++] = 2;                        /* two bytes follow */
++	wtags[wlen++] = 0xff;                     /* page-select register */
++	wtags[wlen++] = page;
++
++	/*
++	 * First sub-transfer: config_run is 0, no RX.
++	 *
++	 * qup_i2c_conf_count_v2() picks the register by MODE, not by direction:
++	 *     is_tx_blk_mode ? QUP_MX_OUTPUT_CNT : QUP_MX_WRITE_CNT
++	 * A 6-byte transfer is far below "out_fifo_sz - 4", so this is FIFO mode
++	 * and the length belongs in QUP_MX_WRITE_CNT with OUTPUT_CNT zeroed.
++	 * v110 had it the other way round and the counters never agreed.
++	 */
++	si2c_wrq(QUP_MX_INPUT_CNT, 0);
++	si2c_wrq(QUP_MX_READ_CNT, 0);
++	si2c_wrq(QUP_MX_OUTPUT_CNT, 0);
++	si2c_wrq(QUP_MX_WRITE_CNT, wlen);
++	si2c_wrq(QUP_CONFIG, QUP_I2C_MINI_CORE | QUP_I2C_N_VAL_V2);
++
++	/*
++	 * Clock latch, in the order qup_i2c_conf_xfer_v2() uses: after the
++	 * counts/CONFIG and before the FIFO is filled.
++	 *
++	 *     qup_i2c_conf_count_v2(qup);
++	 *     qup_i2c_change_state(qup, QUP_RUN_STATE);
++	 *     writel(qup->clk_ctl, qup->base + QUP_I2C_CLK_CTL);
++	 *     qup_i2c_change_state(qup, QUP_PAUSE_STATE);
++	 *
++	 * Writing CONFIG while the block sits in PAUSE (as v117 did) leaves the
++	 * N value and the counters latched a state too late: the engine then
++	 * accepts the FIFO bytes but never drains them -- OUT_FULL stays set and
++	 * MX_OUTPUT_DONE never arrives.
++	 */
++	if (si2c_change_state(QUP_STATE_RUN) != 0) {
++		return ENXIO;
++	}
++	si2c_wrq(QUP_I2C_CLK_CTL, SAGIT_QUP_CLK_CTL_50K);
++	si2c.clk_ctl_readback = si2c_rdq(QUP_I2C_CLK_CTL);
++	if (si2c_change_state(QUP_STATE_PAUSE) != 0) {
++		return ETIMEDOUT;
++	}
++	si2c.txn = 11;
++
++	/* Clear stale operational flags before running. */
++	si2c_wrq(QUP_OPERATIONAL, QUP_OPERATIONAL_RESET);
++
++	if (si2c_write_tags(wtags, wlen) != 0) {
++		return ETIMEDOUT;
++	}
++	if (si2c_change_state(QUP_STATE_RUN) != 0) {
++		return ENXIO;
++	}
++	si2c.txn = 12;
++	si2c.qop_first = 0xffffffffu;
++
++	for (spins = 0; spins < SAGIT_I2C_XFER_SPIN; spins++) {
++		op = si2c_rdq(QUP_OPERATIONAL);
++		if (si2c.qop_first == 0xffffffffu) {
++			si2c.qop_first = op;
++		}
++		/*
++		 * v130: check the real error registers (and CLEAR them) on
++		 * every poll. The old code watched only QUP_OPERATIONAL bit3
++		 * and never wrote ERROR_FLAGS/I2C_STATUS back, so a single
++		 * error stayed latched for every later transfer.
++		 */
++		{
++			int errc = si2c_check_qup_errors();
++
++			if (errc != 0) {
++				si2c.qop_timeout = op;
++				return errc;
++			}
++		}
++		/*
++		 * NACK first: on a NACK the engine stops and never raises
++		 * MX_OUTPUT_DONE, so waiting only for the done bit turns a clear
++		 * "slave said no" into an indistinguishable timeout.
++		 */
++		if (op & QUP_OP_NACK) {
++			si2c.qop_timeout = op;
++			si2c.nack_seen = 1;
++			return EIO;
++		}
++		if (op & QUP_OP_MAX_OUTPUT_DONE) {
++			break;
++		}
++	}
++	if (spins == SAGIT_I2C_XFER_SPIN) {
++		/* Keep the register state we stalled on. */
++		si2c.qop_timeout = op;
++		return ETIMEDOUT;
++	}
++	si2c.txn = 13;
++
++	/* Read phase: 4 tag bytes out, len bytes in. */
++	if (si2c_change_state(QUP_STATE_PAUSE) != 0) {
++		return ETIMEDOUT;
++	}
++
++	/*
++	 * v138: the read is ONE I2C transaction with a repeated START:
++	 *   START, addr+W, DATAWR(no stop), 1, offset,
++	 *   START, addr+R, DATARD_STOP, len
++	 * This is exactly what the vendor's i2c_transfer(msgs, 2) puts on the
++	 * wire. 9 tag bytes out; QUP_MX_READ_CNT still counts the 2 tag bytes
++	 * that the engine echoes back plus the payload.
++	 */
++	uint8_t rtags[9] = {
++		QUP_TAG_V2_START, (uint8_t)(addr << 1),
++		QUP_TAG_V2_DATAWR, 1, offset,
++		QUP_TAG_V2_START, (uint8_t)((addr << 1) | 1),
++		QUP_TAG_V2_DATARD_STOP, (uint8_t)(len == 256 ? 0 : len),
++	};
++	si2c_wrq(QUP_MX_OUTPUT_CNT, 0);
++	si2c_wrq(QUP_MX_INPUT_CNT, 0);
++	si2c_wrq(QUP_MX_READ_CNT, (len + 2) | QUP_I2C_MX_CONFIG_DURING_RUN);
++	si2c_wrq(QUP_MX_WRITE_CNT, 9 | QUP_I2C_MX_CONFIG_DURING_RUN);
++	si2c_wrq(QUP_CONFIG, QUP_I2C_MINI_CORE | QUP_I2C_N_VAL_V2);
++
++	si2c_wrq(QUP_OPERATIONAL, QUP_OPERATIONAL_RESET);
++	if (si2c_write_tags(rtags, 9) != 0) {
++		return ETIMEDOUT;
++	}
++	if (si2c_change_state(QUP_STATE_RUN) != 0) {
++		return ENXIO;
++	}
++	si2c.txn = 14;
++
++	for (spins = 0; spins < SAGIT_I2C_SPIN; spins++) {
++		op = si2c_rdq(QUP_OPERATIONAL);
++		/*
++		 * v130: clear errors as they appear, not just at the end.
++		 * A NACK or QUP error in the read phase stops the engine and
++		 * MAX_INPUT_DONE never arrives; checking only on timeout made
++		 * every failure look like ETIMEDOUT.
++		 */
++		{
++			int errc = si2c_check_qup_errors();
++
++			if (errc != 0) {
++				return errc;
++			}
++		}
++		if (op & QUP_OP_MAX_INPUT_DONE) {
++			break;
++		}
++	}
++	si2c.txn = 15;
++
++	if (spins == SAGIT_I2C_SPIN) {
++		return ETIMEDOUT;
++	}
++
++	/*
++	 * v130: REPACK_EN packs FOUR bytes into every 32-bit FIFO word. The
++	 * old code read two whole words and discarded them thinking they were
++	 * two tag BYTES, then read `len` words taking one byte each. For a
++	 * 6-byte read that consumed 8 words when only 2 exist -- it threw away
++	 * all the data and read garbage. That is why v121-v124 reported a
++	 * "successful" transfer with an all-zero PDT: the wire worked, our
++	 * FIFO decode did not.
++	 *
++	 * Mirror qup_i2c_read_fifo_v2(): total = payload + 2 tag bytes, read
++	 * word by word, skip the first 2 bytes, write the rest into out[].
++	 */
++	{
++		uint32_t total = len + 2;       /* 2 tag bytes lead the payload */
++		uint32_t pos = 0;
++
++		while (pos < total) {
++			uint32_t val;
++
++			/*
++			 * v139: wait until the FIFO actually holds this word --
++			 * qup_i2c_read_fifo_v2() calls
++			 *     qup_i2c_wait_ready(qup, QUP_IN_NOT_EMPTY, SET_BIT, ...)
++			 * before every readl(QUP_IN_FIFO_BASE). Without it the
++			 * second word of a 6-byte read can be sampled before the
++			 * engine has moved it into the FIFO, which shifts the whole
++			 * payload and is another way to get plausible-looking but
++			 * wrong bytes.
++			 */
++			for (spins = 0; spins < SAGIT_I2C_SPIN; spins++) {
++				if (si2c_rdq(QUP_OPERATIONAL) &
++				    QUP_OP_IN_NOT_EMPTY) {
++					break;
++				}
++			}
++			if (spins == SAGIT_I2C_SPIN) {
++				return ETIMEDOUT;
++			}
++			val = si2c_rdq(QUP_IN_FIFO_BASE);
++
++			for (uint32_t idx = 0; idx < 4 && pos < total;
++			    idx++, val >>= 8, pos++) {
++				if (pos < 2) {
++					continue;       /* tag bytes */
++				}
++				out[pos - 2] = (uint8_t)(val & 0xff);
++			}
++		}
++	}
++	si2c.txn = 16;
++
++	return 0;
++}
++
++/*
++ * v142: RMI4 register WRITE. The probe has been read-only until now; taking
++ * F01 out of sleep and enabling touch reporting needs writes.
++ *
++ * One transaction carries two blocks, which is exactly what the vendor's
++ * synaptics_rmi4_i2c_write() puts on the wire:
++ *   block 1  START addr+W DATAWR_STOP 2 0xFF page      (page select)
++ *   block 2  START addr+W DATAWR_STOP n offset d0..    (register write)
++ */
++
++
++
++
++/*
++ * Entry point, called once from bsd_init() before mounting anything.
++ *
++ * Stage reporting is the point: every exit panics with the register state, so a
++ * screenshot always identifies the failing stage without another CI round.
++ */
++/*
++ * Pin state read-out for the touch bus.
++ *
++ * msm8998 has several TLMM tiles and each pin lives at an offset inside one of
++ * them; from pinctrl-msm8998.c:
++ *
++ *   #define WEST  0x100000
++ *   #define NORTH 0x500000
++ *   #define EAST  0x900000
++ *   PINGROUP(id, base, ...):
++ *       ctl_reg = base + 0x1000 * id
++ *       io_reg  = base + 0x4 + 0x1000 * id
++ *
++ * and the ctl bit layout is fixed for this SoC:
++ *
++ *   mux_bit = 2 (3 bits)   pull_bit = 0 (2 bits)   drv_bit = 6 (3 bits)
++ *   oe_bit  = 9            io_reg: in_bit 0, out_bit 1
++ *
++ * GPIO 87 and 88 are EAST pins whose function list is
++ *   "gpio", "blsp_spi5", "blsp_uart2_b", "blsp_i2c5", ...
++ * so selecting I2C means mux = 3, not mux = 0. Getting either the tile or the
++ * mux index wrong silently drives the wrong pin, which is why the previous
++ * round only READ these registers.
++ *
++ * Pin numbers come straight from live.dtb:
++ *   qcom,i2c-clk  = <&tlmm 0x58 0>   -> GPIO 88 = SCL
++ *   qcom,i2c-dat  = <&tlmm 0x57 0>   -> GPIO 87 = SDA
++ *   synaptics,reset-gpio = <&tlmm 0x59 0> -> GPIO 89
++ */
++#define TLMM_BASE               0x3400000ULL
++#define TLMM_EAST               0x900000
++#define TLMM_NORTH              0x500000
++#define TLMM_WEST               0x100000
++#define TLMM_PIN_STRIDE         0x1000
++#define TLMM_GPIO_CFG           0x00
++#define TLMM_GPIO_IN_OUT        0x04
++
++#define TLMM_CTL_MUX_BIT        2
++#define TLMM_CTL_MUX_MASK       (0x7u << TLMM_CTL_MUX_BIT)
++#define TLMM_CTL_PULL_BIT       0
++#define TLMM_CTL_PULL_MASK      (0x3u << TLMM_CTL_PULL_BIT)
++#define TLMM_CTL_DRV_BIT        6
++#define TLMM_CTL_DRV_MASK       (0x7u << TLMM_CTL_DRV_BIT)
++/* drive-strength 16 mA == selector 3 in DT terms (pinctrl-msm maps 2mA steps) */
++#define TLMM_DRV_16             3u
++#define TLMM_CTL_OE_BIT         9
++/*
++ * TLMM io register (ctl + 0x04). Bit 0 is the live pad level, bit 1 is the
++ * output latch:
++ *
++ *   read  -> both bits reflect the pin, so a read-modify-write of bit 1 also
++ *            writes bit 0 back, a bit that is read-only on real hardware
++ *   write -> only bit 1 (and bit 0 on later TLMM revs) has meaning; bit 0 on
++ *            msm8998 is input-only
++ *
++ * Every user of this file therefore does the RMW through si2c_tlmm_io_wr(),
++ * which reads a masked copy and writes only the writable bits back.
++ */
++#define TLMM_IO_IN_BIT          0
++#define TLMM_IO_OUT_BIT         1
++#define TLMM_PULL_UP            3u              /* kKeeper-free pull up */
++#define TLMM_FUNC_BLSP_I2C5     3               /* index of blsp_i2c5 for 87/88 */
++
++#define SAGIT_PIN_SCL           88
++#define SAGIT_PIN_SDA           87
++#define SAGIT_PIN_RESET         89
++#define SAGIT_PIN_TOUCH_IRQ     125
++/*
++ * synaptics,mdss-dsi-reset = <&tlmm 0x8 0>. This panel is incell -- the touch
++ * sensor is in the display glass -- so while DSI is held in reset the whole
++ * panel module may stay unpowered and the touch controller never answers I2C.
++ * GPIO 8 is in the EAST tile (PINGROUP(8, EAST, ...) in pinctrl-msm8998), so
++ * it is reachable through the window this driver already maps.
++ */
++#define SAGIT_PIN_DSI_RST       8
++/*
++ * disp_vddts_vreg: the touch "vdd" rail in the mainline Mi 6 DTS is a
++ * regulator-fixed on TLMM gpio 50, enable-active-high, regulator-boot-on.
++ * (The Android DT calls the same rail "avdd"; the mainline tree calls it vdd,
++ * and gives the chip its 1.8 V IO rail separately from PM8998 LDO6.)
++ */
++#define SAGIT_PIN_TS_AVDD       50
++
++/*
++ * TLMM is split into tiles, and the tile is a property of the pin, not a range:
++ * mainline (drivers/pinctrl/qcom/pinctrl-msm8998.c) writes
++ *
++ *     PINGROUP(id, tile, ...)  ->  ctl_reg = tile_base + 0x1000 * id
++ *
++ * and the tile map is scattered:
++ *
++ *     GPIO 50          NORTH (0x500000)   touch avdd rail
++ *     GPIO 87, 88, 89  EAST  (0x900000)   sda, scl, reset
++ *     GPIO 125         EAST  (0x900000)   interrupt
++ *
++ * The previous version addressed every pin through the EAST base, so avdd on
++ * gpio 50 actually touched EAST+0x32000 -- a hole in the EAST window that no
++ * pin implements. That is a real bug: it drove nothing (so the rail stayed
++ * down) and an access to an unimplemented TLMM window can stall the
++ * interconnect on this SoC, which freezes the boot with no output at all.
++ */
++static volatile uint32_t *si2c_tlmm_east;
++static volatile uint32_t *si2c_tlmm_north;
++
++static volatile uint32_t *
++si2c_tlmm_tile(uint32_t pin)
++{
++	switch (pin) {
++	case SAGIT_PIN_TS_AVDD:
++		return si2c_tlmm_north;
++	default:
++		return si2c_tlmm_east;
++	}
++}
++
++static uint32_t
++si2c_tlmm_rd(uint32_t pin, uint32_t reg)
++{
++	volatile uint32_t *tile = si2c_tlmm_tile(pin);
++
++	if (tile == NULL) {
++		return 0xffffffffu;
++	}
++	return tile[(pin * TLMM_PIN_STRIDE + reg) / 4];
++}
++
++static void
++si2c_tlmm_wr(uint32_t pin, uint32_t reg, uint32_t v)
++{
++	volatile uint32_t *tile = si2c_tlmm_tile(pin);
++
++	if (tile != NULL) {
++		tile[(pin * TLMM_PIN_STRIDE + reg) / 4] = v;
++	}
++}
++
++/*
++ * Read side of the io register (ctl + 0x04) without the input bit.
++ *
++ * The io register packs the live pad level into bit 0 and the output latch
++ * into bit 1. Feeding a full read back into a write also writes bit 0, which
++ * is input-only on this TLMM: the write is either dropped or takes the whole
++ * register with it, and the output latch never changes. That is exactly the
++ * symptom v62-v63 show -- oe goes set (ctl 0x203 = mux 0, pull-up, oe bit 9)
++ * yet rst io stays 0x0 forever, so the latch was never programmed. Mask the
++ * input bit off on every read that is going back into a write.
++ */
++static uint32_t
++si2c_tlmm_io_rd(uint32_t pin)
++{
++	return si2c_tlmm_rd(pin, TLMM_GPIO_IN_OUT) &
++	    ~(1u << TLMM_IO_IN_BIT);
++}
++
++/*
++ * Program the output latch explicitly instead of OR-ing it into whatever the
++ * live level happens to be: output high drives the pad, and clearing either
++ * bit pulls a line low, so the latch has to be set, never inferred.
++ */
++static void
++si2c_tlmm_io_wr(uint32_t pin, int high)
++{
++	uint32_t v = si2c_tlmm_io_rd(pin);
++
++	if (high) {
++		v |= (1u << TLMM_IO_OUT_BIT);
++	} else {
++		/*
++		 * v64 emits  and w, w, #0xfffffffc  here (bit 0 and bit 1 both
++		 * cleared) because bit 1 of the masked read is known to the
++		 * compiler to be whatever the latch was. The intent is
++		 * "latch = 0", which is what it computes, so the line is
++		 * driven low either way; keep the readable form.
++		 */
++		v &= ~(1u << TLMM_IO_OUT_BIT);
++	}
++	si2c_tlmm_wr(pin, TLMM_GPIO_IN_OUT, v);
++}
++
++/*
++ * Assert the touch avdd rail (regulator-fixed on gpio 50, active high).
++ *
++ * Same ordering rule as the reset line: set the output value in io_reg before
++ * enabling the pad driver, so the pin never glitches low.
++ */
++static void
++si2c_avdd_on(void)
++{
++	uint32_t cfg = si2c_tlmm_rd(SAGIT_PIN_TS_AVDD, TLMM_GPIO_CFG);
++	uint32_t io;
++
++	/*
++	 * This pin is disp_vddts_vreg's enable: a regulator-fixed on gpio 50,
++	 * enable-active-high, regulator-boot-on, startup-delay-us = 4000. On the
++	 * Mi 6 that enable drives U1100, the load switch that produces the
++	 * touch panel's 3.1 V main rail, so the ordering below matters:
++	 *
++	 *   1. program the output latch HIGH while the driver is still off, so
++	 *      enabling the pad never injects a low glitch that would drop the
++	 *      load switch and make it restart
++	 *   2. enable the output driver (function 0, no pull)
++	 *   3. leave the 4 ms rail delay to the caller
++	 *
++	 * The old order wrote the latch first but then a second write could
++	 * still land while oe was being set; do it as an explicit read-back now.
++	 */
++	cfg &= ~(TLMM_CTL_MUX_MASK | TLMM_CTL_PULL_MASK | TLMM_CTL_OE_BIT);
++	cfg |= (0u << TLMM_CTL_MUX_BIT);        /* function 0 = plain GPIO */
++
++	/* latch high with the driver still disabled */
++	si2c_tlmm_io_wr(SAGIT_PIN_TS_AVDD, 1);
++	si2c_tlmm_wr(SAGIT_PIN_TS_AVDD, TLMM_GPIO_CFG, cfg);
++
++	/* now enable the driver; the pad comes up already high */
++	cfg |= (1u << TLMM_CTL_OE_BIT);
++	si2c_tlmm_wr(SAGIT_PIN_TS_AVDD, TLMM_GPIO_CFG, cfg);
++
++	io = si2c_tlmm_rd(SAGIT_PIN_TS_AVDD, TLMM_GPIO_IN_OUT);
++	si2c.avdd_io_after = io;
++	si2c.avdd_cfg_after = si2c_tlmm_rd(SAGIT_PIN_TS_AVDD, TLMM_GPIO_CFG);
++}
++
++/*
++ * Release the MDSS DSI reset (gpio 8) if it is still asserted.
++ *
++ * synaptics,mdss-dsi-reset = <&tlmm 0x8 0> names this line, and the panel is
++ * incell: the touch sensor sits in the display glass. If DSI is held in reset
++ * the whole module can stay unpowered, and the touch controller then NACKs on
++ * I2C no matter what VDD/VDDIO do. flags = 0 is GPIO_ACTIVE_HIGH, so high
++ * means released.
++ *
++ * GPIO 8 is EAST tile, i.e. inside the window already mapped for 87/88/89.
++ */
++static void
++si2c_dsi_reset_release(void)
++{
++	uint32_t cfg;
++	uint32_t io;
++
++	cfg = si2c_tlmm_rd(SAGIT_PIN_DSI_RST, TLMM_GPIO_CFG);
++	io = si2c_tlmm_rd(SAGIT_PIN_DSI_RST, TLMM_GPIO_IN_OUT);
++	si2c.dsi_cfg_before = cfg;
++	si2c.dsi_io_before = io;
++
++	/* Already driven high (bootloader or display bring-up did it): leave it. */
++	if ((io & 1u) != 0 && (cfg & (1u << TLMM_CTL_OE_BIT)) != 0) {
++		si2c.dsi_action = 0;
++		return;
++	}
++
++	cfg &= ~(TLMM_CTL_MUX_MASK | TLMM_CTL_PULL_MASK | TLMM_CTL_OE_BIT |
++	    TLMM_CTL_DRV_MASK);
++	cfg |= (TLMM_PULL_UP << TLMM_CTL_PULL_BIT);
++	cfg |= (TLMM_DRV_16 << TLMM_CTL_DRV_BIT);
++	cfg |= (1u << TLMM_CTL_OE_BIT);
++
++	si2c_tlmm_io_wr(SAGIT_PIN_DSI_RST, 1);
++	si2c_tlmm_wr(SAGIT_PIN_DSI_RST, TLMM_GPIO_CFG, cfg);
++	si2c.dsi_action = 1;
++
++	/* Let the module come out of reset before the touch pulse starts. */
++	si2c_wait_ms(20);
++}
++
++/*
++ * Mux SCL/SDA onto BLSP I2C and enable pull-ups.
++ *
++ * The I2C lines are open drain: the controller only ever pulls them low, and
++ * something has to pull them back up. The DT's i2c_1_sleep state asks for
++ * bias-pull-up on exactly these pins, so that is what we program.
++ *
++ * mux index 3 is "blsp_i2c5" for GPIO 87/88 (see the function list above).
++ */
++static void
++si2c_pins_to_i2c(void)
++{
++	uint32_t ctl;
++	uint32_t pins[2] = { SAGIT_PIN_SCL, SAGIT_PIN_SDA };
++
++	for (int i = 0; i < 2; i++) {
++		ctl = si2c_tlmm_rd(pins[i], TLMM_GPIO_CFG);
++		ctl &= ~(TLMM_CTL_MUX_MASK | TLMM_CTL_PULL_MASK |
++		    TLMM_CTL_OE_BIT);
++		ctl |= (TLMM_FUNC_BLSP_I2C5 << TLMM_CTL_MUX_BIT);
++		ctl |= (TLMM_PULL_UP << TLMM_CTL_PULL_BIT);
++		si2c_tlmm_wr(pins[i], TLMM_GPIO_CFG, ctl);
++	}
++}
++
++/*
++ * Touch reset (GPIO 89).
++ *
++ * v64 lesson: every attempt that relied on "RESET is active low, release by
++ * pull-up" left the line at 0 and the part silent. The vendor device tree in
++ * the bootloader image (live.dtb) disagrees with that reading:
++ *
++ *   synaptics,reset-on-state  = <0>    <- the pin level that means "running"
++ *   synaptics,reset-active-ms = <5>    <- time to hold the reset state
++ *   synaptics,reset-delay-ms  = <200>  <- wait after releasing
++ *   synaptics,power-delay-ms  = <5>
++ *   synaptics,ub-i2c-addr     = <0x2c>
++ *
++ * and the pin config groups do not describe an input either:
++ *
++ *   ts_reset_active  : gpio89, drive-strength <16>, bias-pull-up
++ *   ts_reset_suspend1: gpio89, drive-strength <2>,  bias-pull-down
++ *
++ * Polarity, settled against the vendor driver itself
++ * (synaptics_dsx_core.c, synaptics_rmi4_set_gpio):
++ *
++ *     gpio_set_value(reset_gpio,  reset_on_state);  msleep(reset_active_ms);
++ *     gpio_set_value(reset_gpio, !reset_on_state);  msleep(reset_delay_ms);
++ *
++ * "reset_on_state" is the ASSERT level, and reset-on-state = 0 in this panel's
++ * DT, so the part is held in reset while the line is LOW and released when it
++ * goes HIGH. (An earlier comment here called this "active-HIGH", which was
++ * just wrong wording -- the sequence below has always been low-assert.)
++ *
++ * ts_reset_active carrying bias-pull-up is not evidence against this: with the
++ * driver off a pull-up cannot drive the line, which is why rst io stayed 0 for
++ * v59-v64 until this function started enabling the output driver.
++ *
++ * Sequence:
++ *   1. drive LOW  (reset asserted)   and wait reset-active-ms  (>= 5 ms)
++ *   2. drive HIGH (reset released)   and wait reset-delay-ms   (200 ms)
++ * The line is left DRIVEN HIGH, so the part never loses its release.
++ */
++static void
++si2c_reset_release(void)
++{
++	uint32_t cfg;
++	uint32_t io;
++
++	cfg = si2c_tlmm_rd(SAGIT_PIN_RESET, TLMM_GPIO_CFG);
++	si2c.rst_cfg_start = cfg;
++
++	/*
++	 * Function 0 (plain GPIO), pull-up, output driver ON, and an explicit
++	 * drive strength.
++	 *
++	 * The vendor ts_reset_active group asks for drive-strength = <16>, but
++	 * every version of this file so far left the DRV field at 0 -- the
++	 * weakest setting. cfg stayed 0x203 (= mux 0, pull-up, oe), which is what
++	 * the screen kept showing while the part never came out of reset.
++	 */
++	cfg &= ~(TLMM_CTL_MUX_MASK | TLMM_CTL_PULL_MASK | TLMM_CTL_OE_BIT |
++	    TLMM_CTL_DRV_MASK);
++	cfg |= (TLMM_PULL_UP << TLMM_CTL_PULL_BIT);
++	cfg |= (TLMM_DRV_16 << TLMM_CTL_DRV_BIT);
++	cfg |= (1u << TLMM_CTL_OE_BIT);
++
++	/*
++	 * POLARITY -- v136 CORRECTION, PROVEN AGAINST THE VENDOR SOURCE.
++	 *
++	 * We parsed the property straight out of this phone's live.dtb:
++	 *
++	 *     synaptics,reset-on-state = 0x0        (NOT 1)
++	 *     synaptics,reset-active-ms = 0x5
++	 *     synaptics,reset-delay-ms  = 0xc8 (200)
++	 *
++	 * and read how Xiaomi's driver actually uses it
++	 * (synaptics_dsx_force/synaptics_dsx_core.c:4121):
++	 *
++	 *     gpio_set_value(bdata->reset_gpio, bdata->reset_on_state);   // 0
++	 *     msleep(bdata->reset_active_ms);                            // 5 ms
++	 *     gpio_set_value(bdata->reset_gpio, !bdata->reset_on_state);  // 1
++	 *     msleep(bdata->reset_delay_ms);                             // 200 ms
++	 *
++	 * reset_on_state = 0 therefore means: ASSERT BY DRIVING LOW, release by
++	 * driving HIGH and leaving it HIGH.
++	 *
++	 * v125..v135 had it exactly backwards (high 20 ms -> low forever), i.e.
++	 * the part was held in reset the whole time. That also explains the one
++	 * piece of evidence that never fit: v121-v124, which drove low-then-high,
++	 * got real QUP completions (qop=0xf40). They were the CORRECT polarity
++	 * and only looked wrong because the FIFO decode was broken then (fixed
++	 * in v130).
++	 */
++	/*
++	 * Latch the DEASSERTED (high) level BEFORE enabling the driver, exactly
++	 * like the vendor's synaptics_rmi4_gpio_setup(..., 1, !reset_on_state):
++	 * the pad must never glitch into reset as the driver is turned on.
++	 */
++	si2c_tlmm_io_wr(SAGIT_PIN_RESET, 1);
++	si2c_tlmm_wr(SAGIT_PIN_RESET, TLMM_GPIO_CFG, cfg);
++	si2c_wait_ms(1);
++
++	/* 1. assert: drive LOW for reset-active-ms. */
++	si2c_tlmm_io_wr(SAGIT_PIN_RESET, 0);
++	si2c.rst_cfg_low = si2c_tlmm_rd(SAGIT_PIN_RESET, TLMM_GPIO_CFG);
++	/*
++	 * The live level is in GPIO_IN_OUT bit 0 (in_bit), NOT in GPIO_CFG --
++	 * CFG bits 0-1 are the pull selector on msm8998.
++	 */
++	si2c.rst_io_low = si2c_tlmm_rd(SAGIT_PIN_RESET, TLMM_GPIO_IN_OUT);
++	si2c_wait_ms(5);                        /* reset-active-ms (DT: 5) */
++
++	/* 2. deassert: drive HIGH and LEAVE IT HIGH (part out of reset). */
++	si2c_tlmm_io_wr(SAGIT_PIN_RESET, 1);
++	si2c.rst_cfg_after = si2c_tlmm_rd(SAGIT_PIN_RESET, TLMM_GPIO_CFG);
++	io = si2c_tlmm_rd(SAGIT_PIN_RESET, TLMM_GPIO_IN_OUT);
++	si2c.rst_io_high = io;
++	/*
++	 * in_bit (0) is the live pad level; out_bit (1) would only read back what
++	 * we just wrote. rst_driven_high now means "the released line reads
++	 * high", which is the healthy state.
++	 */
++	si2c.rst_driven_high = io & 1u;
++}
++
++/*
++ * Bit-bang I2C probe: the decisive test when QUP transactions time out.
++ *
++ * Pins are switched to plain GPIO and clocked by hand. An ACK here means QUP
++ * is misconfigured; no ACK here means the chip is not answering at the wire
++ * level at all (power / reset / address), and no amount of QUP tuning helps.
++ *
++ * Open-drain emulation: "release" = input (external pull-up wins), "low" =
++ * output 0. The driver is never used to drive a line high.
++ */
++static void
++bb_pin_mode(uint32_t pin, int output)
++{
++	uint32_t cfg = si2c_tlmm_rd(pin, TLMM_GPIO_CFG);
++
++	cfg &= ~(TLMM_CTL_MUX_MASK | TLMM_CTL_PULL_MASK | TLMM_CTL_OE_BIT |
++	    TLMM_CTL_DRV_MASK);
++	cfg |= (TLMM_PULL_UP << TLMM_CTL_PULL_BIT);
++	cfg |= (TLMM_DRV_16 << TLMM_CTL_DRV_BIT);
++	if (output) {
++		cfg |= (1u << TLMM_CTL_OE_BIT);
++	}
++	si2c_tlmm_wr(pin, TLMM_GPIO_CFG, cfg);
++}
++
++static void
++bb_release(uint32_t pin)
++{
++	/*
++	 * v135: set the output latch HIGH before releasing to input. The old
++	 * code left the latch at whatever bb_low() last wrote (0); if the OE
++	 * bit write is delayed or races, the pad keeps driving LOW and SDA
++	 * never rises -- every ACK sample reads 0 (false ACK) and every data
++	 * bit reads 0. Latch-high is the safe open-drain idle state.
++	 */
++	si2c_tlmm_io_wr(pin, 1);
++	bb_pin_mode(pin, 0);
++}
++
++
++static void
++bb_low(uint32_t pin)
++{
++	si2c_tlmm_io_wr(pin, 0);
++	bb_pin_mode(pin, 1);
++}
++
++static int
++bb_level(uint32_t pin)
++{
++	return (int)(si2c_tlmm_rd(pin, TLMM_GPIO_IN_OUT) & 1u);
++}
++
++/*
++ * v135: sample SDA with an active pre-charge. Drive the line HIGH in push-
++ * pull for one settle to overcome board capacitance / weak internal pull-up,
++ * then go high-Z and let the slave (or pull-up) settle before sampling. This
++ * removes the ambiguity that made a non-existent address (0x7f) return ACK.
++ */
++static int
++bb_sample_sda(void)
++{
++	si2c_tlmm_io_wr(SAGIT_PIN_SDA, 1);
++	bb_pin_mode(SAGIT_PIN_SDA, 1);   /* push-pull HIGH, charge the line */
++	si2c_settle(2);
++	bb_release(SAGIT_PIN_SDA);      /* high-Z, latch stays high */
++	si2c_settle(4);
++	return bb_level(SAGIT_PIN_SDA);
++}
++
++/*
++ * v131: RMI4 uses a page register, NOT a 16-bit address. The vendor driver
++ * (synaptics_rmi4_i2c_set_page) writes {0xFF, page} in a SEPARATE I2C
++ * transaction before every read whose address crosses a page. Every version
++ * of this probe so far wrote the page as the high byte of a 16-bit register
++ * address (0xE9 -> (page<<8)|0xE9), which the chip never interprets as a page
++ * select -- so all PDT reads hit whatever page happened to be latched (0),
++ * and came back all zeros even though the slave ACKed everything.
++ *
++ * Minimal open-drain byte write: START, addr+W, reg, data, STOP.
++ */
++/*
++ * v132: the v131 panic showed scl/sda io=0x0 AFTER bit-bang had issued
++ * STOP, and every data byte (page0, 0x2c, PDT) came back zero with all
++ * three "ACKs" set. That is the signature of a bus stuck LOW: with both
++ * lines held down, every ACK sample is 0 (read as ACK) and every data
++ * bit is 0. Before trusting any bit-bang result, release the pins and
++ * check whether the pull-ups actually bring the lines HIGH.
++ *
++ * If SDA is stuck low, clock it out with 9 SCL pulses (the standard I2C
++ * bus-recovery sequence). Report the raw idle levels so the next panic
++ * distinguishes "bus released" from "something is still holding it".
++ */
++static void
++si2c_bb_bus_check(void)
++{
++	const uint32_t scl = SAGIT_PIN_SCL;
++	const uint32_t sda = SAGIT_PIN_SDA;
++
++	/* Both lines to input (open-drain released); pull-ups should win. */
++	bb_release(scl);
++	bb_release(sda);
++	si2c_settle(8);
++	si2c.bb_idle = (uint32_t)(bb_level(scl) << 1) | (uint32_t)bb_level(sda);
++
++	if ((si2c.bb_idle & 1u) == 0) {
++		/* SDA still low: 9 SCL pulses to let a stuck slave let go. */
++		for (uint32_t i = 0; i < 9; i++) {
++			bb_low(scl);
++			si2c_settle(2);
++			bb_release(scl);
++			si2c_settle(2);
++		}
++		bb_release(sda);
++		si2c_settle(8);
++		si2c.bb_idle = (uint32_t)(bb_level(scl) << 1) |
++		    (uint32_t)bb_level(sda);
++	}
++}
++
++/*
++ * v134: every ACK/data sample in the bit-bang helpers now uses settle(8),
++ * not 2/3/4. v133's bogus=0x7 proved the old sampling was FAKE: reading an
++ * unoccupied address (0x7f) still returned all three ACKs because SDA was
++ * sampled before the open-drain pull-up had pulled it back high -- the
++ * leftover low level was read as an ACK. The same early sample made every
++ * data bit zero. bus_check() with settle(4) saw idle=0x3 (both lines high),
++ * confirming the lines DO rise, just slower than the old sample window.
++ * settle(8) gives the RC edge four times the old margin.
++ */
++static int
++si2c_bb_write_byte(uint8_t addr, uint8_t reg, uint8_t val)
++{
++	const uint32_t scl = SAGIT_PIN_SCL;
++	const uint32_t sda = SAGIT_PIN_SDA;
++	uint8_t acks = 0;
++	uint8_t b;
++	uint32_t i;
++
++	bb_release(sda);
++	bb_release(scl);
++	si2c_settle(2);
++
++	bb_low(sda);                    /* START */
++	si2c_settle(2);
++	bb_low(scl);
++	si2c_settle(2);
++
++	b = (uint8_t)(addr << 1);       /* address + WRITE */
++	for (i = 0; i < 8; i++) {
++		if (b & 0x80) bb_release(sda); else bb_low(sda);
++		si2c_settle(2);
++		bb_release(scl);
++		si2c_settle(2);
++		bb_low(scl);
++		si2c_settle(2);
++		b = (uint8_t)(b << 1);
++	}
++	bb_release(sda);
++	si2c_settle(8);
++	bb_release(scl);
++	si2c_settle(8);
++	if (!bb_sample_sda()) acks |= 1u;
++	bb_low(scl);
++	si2c_settle(2);
++
++	b = reg;                        /* register = 0xFF (page select) */
++	for (i = 0; i < 8; i++) {
++		if (b & 0x80) bb_release(sda); else bb_low(sda);
++		si2c_settle(2);
++		bb_release(scl);
++		si2c_settle(2);
++		bb_low(scl);
++		si2c_settle(2);
++		b = (uint8_t)(b << 1);
++	}
++	bb_release(sda);
++	si2c_settle(8);
++	bb_release(scl);
++	si2c_settle(8);
++	if (!bb_sample_sda()) acks |= 2u;
++	bb_low(scl);
++	si2c_settle(2);
++
++	b = val;                        /* data = page number */
++	for (i = 0; i < 8; i++) {
++		if (b & 0x80) bb_release(sda); else bb_low(sda);
++		si2c_settle(2);
++		bb_release(scl);
++		si2c_settle(2);
++		bb_low(scl);
++		si2c_settle(2);
++		b = (uint8_t)(b << 1);
++	}
++	bb_release(sda);
++	si2c_settle(8);
++	bb_release(scl);
++	si2c_settle(8);
++	if (!bb_sample_sda()) acks |= 4u;
++	bb_low(scl);
++	si2c_settle(2);
++
++	/* STOP */
++	bb_low(sda);
++	si2c_settle(2);
++	bb_release(scl);
++	si2c_settle(2);
++	bb_release(sda);
++	si2c_settle(8);
++
++	return (acks == 7u) ? 0 : EIO;
++}
++
++static int
++si2c_bb_read(uint8_t addr, uint8_t reg, uint8_t *out)
++{
++	const uint32_t scl = SAGIT_PIN_SCL;
++	const uint32_t sda = SAGIT_PIN_SDA;
++	uint8_t acks = 0;
++	uint8_t b;
++	uint32_t i;
++	int nack = 0;
++
++	bb_release(sda);
++	bb_release(scl);
++	si2c_settle(2);
++
++	/* START: SDA falls while SCL is high. */
++	bb_low(sda);
++	si2c_settle(2);
++	bb_low(scl);
++	si2c_settle(2);
++
++	/* Address + write bit. */
++	b = (uint8_t)(addr << 1);
++	for (i = 0; i < 8; i++) {
++		if (b & 0x80) bb_release(sda); else bb_low(sda);
++		si2c_settle(2);
++		bb_release(scl);
++		si2c_settle(2);
++		bb_low(scl);
++		si2c_settle(2);
++		b = (uint8_t)(b << 1);
++	}
++	bb_release(sda);
++	si2c_settle(8);
++	bb_release(scl);
++	si2c_settle(8);
++	nack = bb_sample_sda();
++	if (!nack) acks |= 1u;
++	bb_low(scl);
++	si2c_settle(2);
++
++	if (nack) goto stop;            /* nobody home at this address */
++
++	/* Register byte. */
++	b = reg;
++	for (i = 0; i < 8; i++) {
++		if (b & 0x80) bb_release(sda); else bb_low(sda);
++		si2c_settle(2);
++		bb_release(scl);
++		si2c_settle(2);
++		bb_low(scl);
++		si2c_settle(2);
++		b = (uint8_t)(b << 1);
++	}
++	bb_release(sda);
++	si2c_settle(8);
++	bb_release(scl);
++	si2c_settle(8);
++	if (!bb_sample_sda()) acks |= 2u;
++	bb_low(scl);
++	si2c_settle(2);
++
++	/* Repeated START, then address + read bit. */
++	bb_release(sda);
++	si2c_settle(8);
++	bb_release(scl);
++	si2c_settle(2);
++	bb_low(sda);
++	si2c_settle(2);
++	bb_low(scl);
++	si2c_settle(2);
++
++	b = (uint8_t)((addr << 1) | 1u);
++	for (i = 0; i < 8; i++) {
++		if (b & 0x80) bb_release(sda); else bb_low(sda);
++		si2c_settle(2);
++		bb_release(scl);
++		si2c_settle(2);
++		bb_low(scl);
++		si2c_settle(2);
++		b = (uint8_t)(b << 1);
++	}
++	bb_release(sda);
++	si2c_settle(8);
++	bb_release(scl);
++	si2c_settle(8);
++	if (!bb_sample_sda()) acks |= 4u;
++	bb_low(scl);
++	si2c_settle(2);
++
++	/* Clock in 8 data bits. Wait longer after raising SCL: the pull-up
++	 * edge is slow, and sampling too early reads the previous bit. */
++	b = 0;
++	for (i = 0; i < 8; i++) {
++		bb_release(sda);
++		si2c_settle(8);
++		bb_release(scl);
++		si2c_settle(8);
++		b = (uint8_t)((b << 1) | (bb_sample_sda() ? 1u : 0u));
++		bb_low(scl);
++		si2c_settle(8);
++	}
++	/* Master NACKs the last byte, then STOP. */
++	bb_release(sda);
++	si2c_settle(8);
++	bb_release(scl);
++	si2c_settle(2);
++	bb_low(scl);
++	si2c_settle(2);
++	*out = b;
++
++stop:
++	bb_low(sda);
++	si2c_settle(2);
++	bb_release(scl);
++	si2c_settle(2);
++	bb_release(sda);
++	si2c_settle(8);
++
++	si2c.bb_ack = acks;
++	return (acks == 7u) ? 0 : EIO;
++}
++
++/*
++ * RMI4 register read: thin wrapper over the QUP read path.
++ *
++ * Reads go through QUP (proven: it produced the whole PDT). Writes do NOT --
++ * see si2c_write_via_bb below.
++ */
++static int
++si2c_read_rmi4(uint8_t addr, uint16_t reg, uint8_t *out, uint32_t len)
++{
++	return si2c_read_addr(addr, reg, out, len);
++}
++
++/*
++ * ==========================================================================
++ * v150: runtime touch service.
++ *
++ * The probe below runs ONCE during bsd_init. That is enough to prove the
++ * hardware but useless to a running system: nothing keeps reading the panel.
++ * This turns touch into a service: a kernel thread polls F12 forever and
++ * publishes the latest state through sysctl.
++ *
++ * Why sysctl and not IOHID: IOHIDFamily is a separate kext in XNU and this
++ * port has no kext loading, so there is nothing to hand HID events to yet.
++ * The thread and the published state are the layer a real HID driver will
++ * later sit on top of; keeping the polling out of bsd_init means the boot no
++ * longer blocks on touch.
++ *
++ * Read it from userland with:  sysctl kern.sagit_touch
++ * (format: "down x y events ints")
++ * ==========================================================================
++ */
++static struct sagit_touch_state {
++	uint32_t down;          /* 1 while a finger is on the glass */
++	uint32_t x;             /* last decoded X (panel units) */
++	uint32_t y;             /* last decoded Y (panel units) */
++	uint32_t events;        /* positions decoded since boot */
++	uint32_t ints;          /* F01 interrupt-status hits since boot */
++	uint32_t errors;        /* failed I2C reads */
++	uint32_t loops;         /* v152: polling iterations completed */
++} sagit_tp;
++
++static thread_t sagit_touch_thread_ref;
++
++/*
++ * v151: the HID sink, implemented in iokit/Kernel/arm/hid/SweetHID.cpp
++ * (extern "C"). It builds an IOHIDEvent digitizer collection and dispatches it
++ * to the event service that backboardd opened with IOServiceOpen('esuc').
++ * Safe to call before that service exists: the C entry point no-ops when its
++ * service pointer is NULL.
++ */
++extern void sweet_hid_touch(int finger, int down, int x, int y);
++
++/*
++ * BSD's exported kern/thread.h does not declare this one, so carry the
++ * prototype here -- same workaround the ios-sweet tree uses in its
++ * persistent-console and sampler patches. (v151 shipped thread_deinit(),
++ * which does not exist in XNU at all and failed the CI compile.)
++ */
++extern void thread_deallocate(thread_t);
++
++/*
++ * One sampling round. Shared by the polling thread and by the synchronous
++ * sampler in the probe, so both report through the same counters.
++ */
++static void
++sagit_touch_poll_once(void)
++{
++	uint8_t st[3];
++	uint8_t d[8];
++
++	if (si2c.f01_d != 0 &&
++	    si2c_read_rmi4(SAGIT_TOUCH_ADDR,
++	    (uint16_t)si2c.f01_d, st, 3) == 0) {
++		if (st[1] != 0) {
++			sagit_tp.ints++;
++		}
++	} else {
++		sagit_tp.errors++;
++	}
++
++	if (si2c.f12_d != 0 &&
++	    si2c_read_rmi4(SAGIT_TOUCH_ADDR,
++	    (uint16_t)si2c.f12_d, d, sizeof(d)) == 0) {
++		/*
++		 * Same decode as the probe (vendor layout):
++		 *   d[0]=object_type_and_status  d[1]=x_lsb
++		 *   d[2]=x_msb  d[3]=y_lsb  d[4]=y_msb
++		 * bits 0-1 of d[0] carry the contact state.
++		 */
++		if ((d[0] & 0x03u) != 0) {
++			uint32_t fx = ((uint32_t)d[2] << 8) | d[1];
++			uint32_t fy = ((uint32_t)d[4] << 8) | d[3];
++
++			if (fx != 0 || fy != 0) {
++				sagit_tp.x = fx;
++				sagit_tp.y = fy;
++				sagit_tp.down = 1;
++				sagit_tp.events++;
++				/* finger 0 down / move */
++				sweet_hid_touch(0, 1, (int)fx, (int)fy);
++			}
++		} else {
++			if (sagit_tp.down) {
++				/* release at the last known point */
++				sweet_hid_touch(0, 0,
++				    (int)sagit_tp.x, (int)sagit_tp.y);
++			}
++			sagit_tp.down = 0;
++		}
++	} else {
++		sagit_tp.errors++;
++	}
++}
++
++static void
++sagit_touch_thread(void *arg, wait_result_t wresult)
++{
++	(void)arg;
++	(void)wresult;
++
++	for (;;) {
++		sagit_tp.loops++;
++		sagit_touch_poll_once();
++		/* ~8 ms between samples; busy-wait is fine on this port. */
++		si2c_wait_ms(8);
++	}
++}
++
++static int
++sysctl_sagit_touch SYSCTL_HANDLER_ARGS
++{
++	char buf[128];
++	int len;
++
++	len = snprintf(buf, sizeof(buf), "%u %u %u %u %u %u\n",
++	    sagit_tp.down, sagit_tp.x, sagit_tp.y,
++	    sagit_tp.events, sagit_tp.ints, sagit_tp.errors);
++	if (len < 0) {
++		return EIO;
++	}
++
++	return sysctl_handle_opaque(oidp, buf, (size_t)len, req);
++}
++
++SYSCTL_NODE(_kern, OID_AUTO, sagit, CTLFLAG_RW, 0, "Sagit hardware state");
++
++/*
++ * No CTLFLAG_LOCKED: this oid is created statically and registered by
++ * sysctl_register_all(), and the lock flag asserts a lock we do not take.
++ */
++SYSCTL_PROC(_kern_sagit, OID_AUTO, touch,
++    CTLTYPE_STRING | CTLFLAG_RD, 0, 0,
++    sysctl_sagit_touch, "A", "Touch state: down x y events ints errors");
++
++/*
++ * Start the touch service. Called once, after the probe has configured the
++ * controller. Failure is non-fatal: the boot must not depend on touch.
++ */
++static void
++sagit_touch_service_start(void)
++{
++	kern_return_t kr;
++
++	kr = kernel_thread_start(sagit_touch_thread, NULL,
++	    &sagit_touch_thread_ref);
++	if (kr != KERN_SUCCESS) {
++		printf("SAGIT TP: thread start failed %d\n", (int)kr);
++		return;
++	}
++	thread_deallocate(sagit_touch_thread_ref);
++	printf("SAGIT TP: service running (sysctl kern.sagit.touch)\n");
++}
++
++/*
++ * v152: hand the runtime counters to bsd_init so the mountroot panic can show
++ * them. That panic is the one screen that stays still long enough to read, and
++ * it arrives AFTER the touch thread has been running, so its numbers answer
++ * the question that matters: is the service actually talking to the part?
++ *
++ *   loops  -- iterations the polling thread has completed (0 = never scheduled)
++ *   ints   -- F01 interrupt-status hits
++ *   events -- decoded positions
++ *   errors -- failed I2C reads
++ */
++/*
++ * Takes void* on purpose: bsd_init declares its own local mirror of this
++ * layout, and two structs with the same name in different translation units
++ * are distinct types, so a typed pointer would be a needless incompatibility.
++ * The field order below is the contract -- keep it in step with bsd_init.c.
++ */
++struct sagit_touch_snap {
++	uint32_t loops;
++	uint32_t down;
++	uint32_t x;
++	uint32_t y;
++	uint32_t events;
++	uint32_t ints;
++	uint32_t errors;
++};
++
++void
++sagit_touch_snapshot(void *outp)
++{
++	struct sagit_touch_snap *out = (struct sagit_touch_snap *)outp;
++
++	if (out == NULL) {
++		return;
++	}
++	out->loops = sagit_tp.loops;
++	out->down = sagit_tp.down;
++	out->x = sagit_tp.x;
++	out->y = sagit_tp.y;
++	out->events = sagit_tp.events;
++	out->ints = sagit_tp.ints;
++	out->errors = sagit_tp.errors;
++}
++
++/*
++ * v146: write a register over bit-bang instead of QUP.
++ *
++ * v145 left no room for doubt: the write VERIFY failed while QUP reported
++ * NO error at all (err=0x0), with QUP_OPERATIONAL still showing
++ * OUT_NOT_EMPTY -- the bytes never left the FIFO, yet the engine claimed
++ * completion. Every QUP write is therefore unreliable on this part, while
++ * the bit-bang reader is proven (it produced the whole PDT, and the 0x7f
++ * self-test showed its ACKs are real). So drive writes on the wire by hand
++ * and keep QUP for reads only.
++ *
++ * Page 0 needs no page-select; anything else writes {0xFF, page} first.
++ */
++static int
++si2c_write_via_bb(uint8_t addr, uint16_t reg, uint8_t val)
++{
++	uint8_t page = (uint8_t)(reg >> 8);
++	uint8_t offset = (uint8_t)(reg & 0xff);
++	int rc;
++
++	/*
++	 * Always re-select the page: the PDT sweep visited pages 0..9, so the
++	 * part's page pointer is wherever that walk stopped. Assuming page 0
++	 * would write into the wrong page silently.
++	 */
++	rc = si2c_bb_write_byte(addr, 0xffu, page);
++	if (rc != 0) {
++		si2c_pins_to_i2c();
++		return rc;
++	}
++
++	rc = si2c_bb_write_byte(addr, offset, val);
++
++	/* Hand the pads back to the QUP block for the next read. */
++	si2c_pins_to_i2c();
++	return rc;
++}
++
++/*
++ * Touch interrupt line (GPIO 125): same pinctrl group, input with a pull-up.
++ * Not used for anything yet (this probe is polled), but configuring it the way
++ * the reference design does avoids leaving it in whatever the bootloader set.
++ */
++static void
++si2c_irq_pin_input(void)
++{
++	uint32_t cfg = si2c_tlmm_rd(SAGIT_PIN_TOUCH_IRQ, TLMM_GPIO_CFG);
++
++	cfg &= ~(TLMM_CTL_MUX_MASK | TLMM_CTL_PULL_MASK | TLMM_CTL_OE_BIT);
++	cfg |= (0u << TLMM_CTL_MUX_BIT);
++	cfg |= (TLMM_PULL_UP << TLMM_CTL_PULL_BIT);
++	si2c_tlmm_wr(SAGIT_PIN_TOUCH_IRQ, TLMM_GPIO_CFG, cfg);
++}
++
++
++/*
++ * A dead or unconfigured I2C bus shows up as SCL/SDA stuck low (no pull-ups, or
++ * the controller is not driving). Reporting the raw pin registers separates
++ * "pins are wrong" from "pins are fine but the chip is not answering".
++ */
++static void
++si2c_pin_report(const char *what, uint32_t extra)
++{
++	uint32_t scl_cfg = si2c_tlmm_rd(SAGIT_PIN_SCL, TLMM_GPIO_CFG);
++	uint32_t scl_io = si2c_tlmm_rd(SAGIT_PIN_SCL, TLMM_GPIO_IN_OUT);
++	uint32_t sda_cfg = si2c_tlmm_rd(SAGIT_PIN_SDA, TLMM_GPIO_CFG);
++	uint32_t sda_io = si2c_tlmm_rd(SAGIT_PIN_SDA, TLMM_GPIO_IN_OUT);
++	uint32_t rst_cfg = si2c_tlmm_rd(SAGIT_PIN_RESET, TLMM_GPIO_CFG);
++	uint32_t rst_io = si2c_tlmm_rd(SAGIT_PIN_RESET, TLMM_GPIO_IN_OUT);
++
++	panic("SAGIT touch: %s (rc=%d)\n"
++	    " glink rc=%d st=0x%x ack(id/kind/err)=%u/%u/0x%x "
++	    "| tx o/s/h/t=0x%x/0x%x/0x%x/0x%x "
++	    "| rx o/s/h/t=0x%x/0x%x/0x%x/0x%x\n"
++	    " rpm toc/cnt=0x%x/%u | smem rc/magic=%d/0x%x | phys=0x%x/0x%x\n"
++	    " i2c st=0x%x err=0x%x ist=0x%x txn=%d nack=%d clk=0x%x/0x%x "
++	    "| rst iolo/hi=0x%x/0x%x cur=0x%x/0x%x drv=%d "
++	    "| dsi 0x%x/0x%x act=%d "
++	    "| bb %d/0x%x/0x%x p0=0x%x q1=0x%x qop=0x%x ub=0x%x/%x "
++	    "| bpdt pg/fn=0x%x/0x%x idle=0x%x bogus=0x%x "
++	    "| labibb %d/0x%x/0x%x "
++	    "| gcc cbcr=0x%x halt=0x%x rcgr=0x%x iomode=0x%x "
++	    "| avdd=0x%x/0x%x | scl=0x%x/0x%x sda=0x%x/0x%x\n"
++	    " pmic(rc/ver/apid/st)=%d/0x%x/0x%x/0x%x",
++	    what, (int)extra,
++	    (int)si2c.glink_rc, si2c.glink_state, si2c.glink_ack,
++	    si2c.glink_ack_kind, si2c.glink_ack_err,
++	    si2c.glink_tx_off, si2c.glink_tx_sz, si2c.glink_tx_h, si2c.glink_tx_t,
++	    si2c.glink_rx_off, si2c.glink_rx_sz, si2c.glink_rx_h, si2c.glink_rx_t,
++	    si2c.rpm_toc_magic, si2c.rpm_toc_count,
++	    (int)si2c.smem_rc, si2c.smem_magic,
++	    si2c.phys_base, si2c.phys_size,
++	    si2c_rdq(QUP_STATE), si2c_rdq(QUP_ERROR_FLAGS), si2c_rdq(QUP_I2C_STATUS),
++	    (int)si2c.txn, (int)si2c.nack_seen,
++	    SAGIT_QUP_CLK_CTL_50K, si2c.clk_ctl_readback,
++	    si2c.rst_io_low, si2c.rst_io_high, rst_cfg, rst_io,
++	    (int)si2c.rst_driven_high,
++	    si2c.dsi_cfg_before, si2c.dsi_io_before, (int)si2c.dsi_action,
++	    (int)si2c.bb_rc, si2c.bb_id, si2c.bb_ack,
++	    si2c.bb_page, si2c.qop_first, si2c.qop_timeout,
++	    si2c.bb_ub, si2c.bb_ub_ack,
++	    si2c.bb_pdt_pg, si2c.bb_pdt_fn, si2c.bb_idle, si2c.bb_bogus_ack,
++	    (int)si2c.labibb_rc, si2c.lab_status, si2c.ibb_status,
++	    si2c_rdg(SAGIT_QUP5_CBCR), si2c_rdg(SAGIT_QUP5_HALT),
++	    si2c_rdg(SAGIT_QUP5_RCGR + RCG_CMD_REG), si2c_rdq(QUP_IO_MODE),
++	    si2c.avdd_cfg_after, si2c.avdd_io_after,
++	    scl_cfg, scl_io, sda_cfg, sda_io,
++	    (int)si2c.pmic_rc, si2c.pmic_ver, si2c.pmic_apid, si2c.pmic_st);
++}
++
++void
++sagit_i2c_touch_probe(void)
++{
++	DTEntry node;
++	uintptr_t const *reg = NULL;
++	unsigned int size = 0;
++	uint8_t idbuf[8] = { 0 };
++	int rc;
++
++	si2c.txn = 0;
++	si2c.bb_pdt_pg = 0xffu;         /* 0xff = no PDT entry found anywhere */
++
++	/*
++	 * Feasibility gate for the RPM path. v89 showed PM8998's LDO6 has no
++	 * SPMI APID at all, so switching that rail on requires talking to the
++	 * RPM over G-Link -- which in turn requires SMEM. Probe it first: if
++	 * SMEM cannot even be mapped and read at bsd_init() time, no amount of
++	 * G-Link code would help, and this one boot answers that question.
++	 */
++	{
++		struct sagit_smem_report sr;
++		struct sagit_rpm_ram_report rr;
++		vm_offset_t pb = 0;
++		vm_size_t ps = 0;
++
++		sagit_smem_physmap(&pb, &ps);
++		si2c.phys_base = (uint32_t)pb;
++		si2c.phys_size = (uint32_t)ps;
++
++		si2c.smem_rc = (uint32_t)sagit_smem_probe(&sr);
++		if (si2c.smem_rc == 0) {
++			si2c.smem_magic = sr.magic;
++			si2c.smem_entries = sr.found;
++			si2c.smem_rpm_item = sr.rpm_item_offset;
++		}
++		/* Probe RPM msg RAM unconditionally: SMEM magic may fail while the
++		 * cached alias still works, and the TOC is the decisive test of
++		 * whether XNU can read RPM RAM at all. */
++		si2c.rpm_ram_rc = (uint32_t)sagit_smem_probe_rpm_ram(&rr);
++		si2c.rpm_toc_magic = rr.toc_magic;
++		si2c.rpm_toc_count = rr.toc_count;
++		si2c.rpm_w0 = rr.w0;
++		si2c.rpm_w1 = rr.w1;
++
++		/* Vote PM8998 LDO6 (touch vdd) on through the RPM over G-Link.
++		 * All access uses the cached alias already proven by the TOC read. */
++		{
++			struct sagit_glink_report gr;
++			si2c.glink_rc = (uint32_t)sagit_glink_ldo6_on(&gr);
++			si2c.glink_state = gr.state;
++			si2c.glink_ack = gr.ack_msg_id;
++			si2c.glink_ack_kind = gr.ack_kind;
++			si2c.glink_ack_err = gr.ack_err;
++			si2c.glink_tx_off = gr.tx_off; si2c.glink_tx_sz = gr.tx_sz;
++			si2c.glink_rx_off = gr.rx_off; si2c.glink_rx_sz = gr.rx_sz;
++			si2c.glink_tx_h = gr.tx_head0; si2c.glink_tx_t = gr.tx_tail0;
++			si2c.glink_rx_h = gr.rx_head0; si2c.glink_rx_t = gr.rx_tail0;
++		}
++	}
++
++	/*
++	 * Breadcrumbs, one line per stage.
++	 *
++	 * v43 proved why these are needed: the screen stopped at "inittodr done"
++	 * with no SAGIT I2C line at all, even though every failure path in this
++	 * file ends in panic(). A panic always prints, so the probe was not
++	 * failing -- it was *stuck*, long enough for the SoC watchdog to reset
++	 * the board. printf works at this point (the B09 line just above is
++	 * printed by bsd_init microseconds earlier), so a line per stage is what
++	 * turns "it froze somewhere" into "it froze here".
++	 *
++	 * The last line on screen is therefore the last stage that survived.
++	 */
++	si2c_stage(1);
++	printf("SAGIT I2C 1/9 enter, addr=0x%x\n", SAGIT_TOUCH_ADDR);
++
++	if (SecureDTLookupEntry(NULL, "/sagit-i2c", &node) != kSuccess ||
++	    SecureDTGetProperty(node, "reg", (void const **)&reg, &size) != kSuccess ||
++	    size < 2 * sizeof(uintptr_t)) {
++		panic("SAGIT I2C: no /sagit-i2c node in the device tree");
++	}
++	si2c_stage(2);
++	printf("SAGIT I2C 2/9 node reg=0x%lx len=0x%lx\n",
++	    (unsigned long)(uint32_t)reg[0], (unsigned long)(uint32_t)reg[1]);
++
++	si2c.regs = (volatile uint32_t *)ml_io_map(reg[0], reg[1]);
++	if (si2c.regs == NULL) {
++		panic("SAGIT I2C: ml_io_map(i2c) failed");
++	}
++	/*
++	 * GCC is a separate window. The values come from this phone's ADT:
++	 *
++	 *     //soc/qcom,gcc@100000
++	 *         compatible = "qcom,gcc-8998-v2"
++	 *         reg        = <0x100000 0xb0000>
++	 *
++	 * Through v46 this file mapped 0xc000000 (mainline's address space, not
++	 * this phone's), 0xb00000 away from the real block: the first read of it
++	 * hung the board at stage 8.
++	 *
++	 * v47/v48 then tried to read the base from the device tree and both
++	 * failed -- SecureDTLookupEntry (path, strcmp on node names) and
++	 * SecureDTFindEntry (compatible match) each reported "not found". The
++	 * kernel's copy of the tree evidently does not carry the soc nodes, so
++	 * the device tree is not a usable source for this address in the
++	 * bsd_init context.
++	 *
++	 * Therefore: look it up, and if that fails use the ADT value. Both paths
++	 * print what they chose, so a wrong assumption is visible on screen
++	 * instead of silently hanging.
++	 */
++	{
++		DTEntry gcc;
++		uintptr_t const *greg = NULL;
++		unsigned int gsize = 0;
++		uint64_t gcc_base = SAGIT_GCC_BASE_ADT;
++		uint64_t gcc_size = SAGIT_GCC_SIZE_ADT;
++
++		if (SecureDTFindEntry("compatible", "qcom,gcc-8998-v2", &gcc) ==
++		    kSuccess ||
++		    SecureDTFindEntry("compatible", "qcom,gcc-8998", &gcc) ==
++		    kSuccess) {
++			if (SecureDTGetProperty(gcc, "reg", (void const **)&greg,
++			    &gsize) == kSuccess && gsize >= 2 * sizeof(uintptr_t)) {
++				gcc_base = greg[0];
++				gcc_size = greg[1];
++				printf("SAGIT I2C gcc: from device tree\n");
++			}
++		} else {
++			printf("SAGIT I2C gcc: device tree has no gcc node, "
++			    "using ADT values\n");
++		}
++		si2c_stage(12);
++		if (gcc_size < SAGIT_BLSP1_AHB_HALT + 4) {
++			panic("SAGIT I2C: gcc window 0x%llx too small for "
++			    "offset 0x%x", (unsigned long long)gcc_size,
++			    (unsigned)SAGIT_BLSP1_AHB_HALT);
++		}
++		printf("SAGIT I2C gcc: base=0x%llx size=0x%llx\n",
++		    (unsigned long long)gcc_base, (unsigned long long)gcc_size);
++
++		si2c.gcc = (volatile uint32_t *)ml_io_map(gcc_base, gcc_size);
++		if (si2c.gcc == NULL) {
++			panic("SAGIT I2C: ml_io_map(gcc) failed at 0x%llx",
++			    (unsigned long long)gcc_base);
++		}
++		/*
++		 * (v49 dereferenced greg[1] here to re-check the window size. greg is
++		 * only set on the device-tree path, so on the ADT fallback it was
++		 * NULL and the read faulted at address 0x8 -- a kernel data abort
++		 * inside the probe. The size check above already covers both paths;
++		 * nothing may touch greg after this point.)
++		 */
++	}
++	/*
++	 * TLMM: map the two tiles the touch pins live in, not the whole
++	 * 0xc00000 block -- that needs a 12 MiB contiguous kmem allocation and
++	 * fails this early (kmem_alloc ... 12582912 ... failed with 3).
++	 * Inside a tile the register offset is 0x1000 * gpio, so a window is
++	 * only as big as the highest pin in that tile demands: EAST needs
++	 * 0x84000 to reach gpio 125, NORTH needs 0x40000 to reach gpio 50.
++	 */
++	si2c_tlmm_east  = (volatile uint32_t *)ml_io_map(TLMM_BASE + TLMM_EAST, 0x84000);
++	si2c_tlmm_north = (volatile uint32_t *)ml_io_map(TLMM_BASE + TLMM_NORTH, 0x40000);
++	if (si2c_tlmm_east == NULL || si2c_tlmm_north == NULL) {
++		panic("SAGIT I2C: ml_io_map(tlmm) failed east=%p north=%p",
++		    (void *)si2c_tlmm_east, (void *)si2c_tlmm_north);
++	}
++	si2c_stage(3);
++	printf("SAGIT I2C 3/9 mapped i2c/gcc/east/north ok\n");
++
++	/*
++	 * Power and pin order:
++	 *   1. avdd rail (gpio 50) -- the chip cannot answer without it
++	 *   2. bus mux + pull-ups
++	 *   3. reset released, after the rail has settled
++	 * Only then is it worth starting clocks.
++	 */
++	si2c_stage(4);
++	si2c.avdd_cfg_before = si2c_tlmm_rd(SAGIT_PIN_TS_AVDD, TLMM_GPIO_CFG);
++	si2c.avdd_io_before = si2c_tlmm_rd(SAGIT_PIN_TS_AVDD, TLMM_GPIO_IN_OUT);
++	printf("SAGIT I2C 4/9 avdd before: cfg=0x%x io=0x%x\n",
++	    si2c.avdd_cfg_before, si2c.avdd_io_before);
++	si2c_avdd_on();
++	/*
++	 * disp_vddts_vreg asks for startup-delay-us = 4000 before anything may
++	 * use the rail, and on the Mi 6 that enable drives U1100 -- the load
++	 * switch behind the touch panel's 3.1 V main rail. Give it a wide margin
++	 * before the SPMI write so the two rails are never sequenced against
++	 * each other.
++	 */
++	si2c_wait_ms(10);
++	/*
++	 * PM8998 LDO6 is NOT reachable over SPMI as a peripheral.
++	 *
++	 * v87 proved it: driver pm8998_l6 is declared as
++	 *     { "l6", QCOM_SMD_RPM_LDOA, 6, &pm8998_pldo, "vdd_l6" }
++	 * in qcom_smd-regulator.c -- an RPM/SMD resource -- and
++	 * qcom_spmi-regulator.c contains no pm8998 table at all. So there is no
++	 * APID for PPID 0x45, which is exactly what the probe kept reporting
++	 * (apid=0xffffffff, rc=ENOENT); the earlier apid=0x28 came from the
++	 * high-nibble fallback and pointed at an unrelated peripheral.
++	 *
++	 * Turning LDO6 on therefore needs RPM-SMD, a separate subsystem. Until
++	 * then the touch part is powered by what the bootloader left plus the
++	 * U1100 load switch that gpio 50 enables, and that is enough to find out
++	 * whether the chip answers I2C at all.
++	 *
++	 * sagit_pmic=1 re-enables the old SPMI attempt for experiments.
++	 */
++	{
++		/*
++		 * v88 skipped the SPMI attempt and the part still did not answer,
++		 * so this round runs it again -- but now purely as a diagnostic:
++		 * it dumps the whole APID -> PPID table. Either PPID 0x45 is in
++		 * the table (the lookup was wrong) or it is not (this arbiter does
++		 * not expose PM8998's LDOs and RPM is required).
++		 */
++		int want_pmic = 1;
++
++		PE_parse_boot_argn("sagit_pmic", &want_pmic, sizeof(want_pmic));
++		if (want_pmic != 0) {
++			struct sagit_pmic_report pmr;
++			int prc;
++
++			memset(&pmr, 0, sizeof(pmr));
++			prc = sagit_pmic_ldo6_on(&pmr);
++			si2c.pmic_rc = (uint32_t)prc;
++			si2c.pmic_ver = pmr.version;
++			si2c.pmic_apid = pmr.apid;
++			si2c.pmic_st = pmr.enable_status;
++			si2c.pmic_en_rb = pmr.enable_rb;
++			si2c.pmic_md_rb = pmr.mode_rb;
++			si2c.pmic_owner = pmr.owner;
++			si2c.pmic_md_before = pmr.mode_before;
++			si2c.pmic_rg_rb = pmr.range_rb;
++			si2c.pmic_sv_rb = pmr.set_rb;
++			si2c.pmic_type_rb = pmr.type_rb;
++			si2c.pmic_subtype_rb = pmr.subtype_rb;
++		} else {
++			si2c.pmic_rc = 0xffff0000u;     /* skipped on purpose */
++		}
++	}
++
++	/*
++	 * LAB/IBB: the incell panel's +/-5.5V rails. Unconditional -- on Android
++	 * the display driver raises these before touch probes, and with no
++	 * display driver here they would otherwise stay off forever. The touch
++	 * part then acks I2C but never initialises (empty RMI4 PDT).
++	 */
++	{
++		si2c.labibb_rc = (uint32_t)sagit_pmic_labibb_on(
++		    &si2c.lab_status, &si2c.ibb_status);
++		printf("SAGIT I2C: labibb rc=%d lab=0x%x ibb=0x%x\n",
++		    (int)si2c.labibb_rc, si2c.lab_status, si2c.ibb_status);
++	}
++	si2c_stage(5);
++	printf("SAGIT I2C 5/9 avdd after: cfg=0x%x io=0x%x\n",
++	    si2c_tlmm_rd(SAGIT_PIN_TS_AVDD, TLMM_GPIO_CFG),
++	    si2c_tlmm_rd(SAGIT_PIN_TS_AVDD, TLMM_GPIO_IN_OUT));
++	/*
++	 * Power-up ordering, per drivers/input/rmi4/rmi_i2c.c:
++	 *
++	 *   regulator_bulk_enable(vdd, vio);
++	 *   msleep(syna,startup-delay-ms);     <- BEFORE reset
++	 *   ... reset pulse ...
++	 *   msleep(syna,reset-delay-ms);
++	 *   first i2c access
++	 *
++	 * This driver had no startup wait at all: avdd and LDO6 came up and the
++	 * reset pulse started immediately, with si2c_settle(2) standing in for
++	 * the rail delay (that is ~4 microseconds, not the 5 ms the vendor DT
++	 * asks for in synaptics,power-delay-ms). The part was being reset while
++	 * its supplies were still ramping.
++	 */
++	/*
++	 * Generous power-up and startup waits. si2c_wait_ms() is a calibrated
++	 * spin (SAGIT_TICKS_PER_MS), not a timer, so it can only over- or
++	 * under-shoot; use 20 ms (and a further 20 ms margin) instead of the
++	 * bare 5 ms from synaptics,power-delay-ms. Over-waiting costs a few
++	 * milliseconds of boot time; under-waiting costs a boot cycle.
++	 */
++	si2c_wait_ms(20);               /* power-delay-ms: rails settled */
++	si2c_wait_ms(20);               /* startup margin before reset */
++	si2c_pins_to_i2c();
++	si2c_stage(6);
++	printf("SAGIT I2C 6/9 pins: scl cfg=0x%x io=0x%x | sda cfg=0x%x io=0x%x\n",
++	    si2c_tlmm_rd(SAGIT_PIN_SCL, TLMM_GPIO_CFG),
++	    si2c_tlmm_rd(SAGIT_PIN_SCL, TLMM_GPIO_IN_OUT),
++	    si2c_tlmm_rd(SAGIT_PIN_SDA, TLMM_GPIO_CFG),
++	    si2c_tlmm_rd(SAGIT_PIN_SDA, TLMM_GPIO_IN_OUT));
++	si2c_dsi_reset_release();
++	si2c_reset_release();
++	si2c_irq_pin_input();
++	si2c_stage(7);
++	printf("SAGIT I2C 7/9 rst cfg=0x%x io=0x%x | irq cfg=0x%x io=0x%x\n",
++	    si2c_tlmm_rd(SAGIT_PIN_RESET, TLMM_GPIO_CFG),
++	    si2c_tlmm_rd(SAGIT_PIN_RESET, TLMM_GPIO_IN_OUT),
++	    si2c_tlmm_rd(SAGIT_PIN_TOUCH_IRQ, TLMM_GPIO_CFG),
++	    si2c_tlmm_rd(SAGIT_PIN_TOUCH_IRQ, TLMM_GPIO_IN_OUT));
++	/*
++	 * 600 ms startup. The vendor value is 200 ms, but that is measured on a
++	 * part that has already been brought up once. From cold, and now that
++	 * the reset polarity is finally right (so the part actually reboots
++	 * instead of sitting held in reset), it needs materially longer: during
++	 * boot it drives both SDA and SCL low, and a QUP transfer attempted in
++	 * that window simply parks with OUT_NOT_EMPTY and never emits START.
++	 */
++	si2c_wait_ms(600);              /* reset release -> part booted */
++	/* Stage 8 is the freeze point of v44 and v45: the very first GCC
++	 * read happens on the next line, so mark it before going in. */
++	si2c_stage(8);
++
++	printf("SAGIT I2C 8/9 clocks before: rcgr=0x%x ahb=0x%x ahbhalt=0x%x\n",
++	    si2c_rdg(SAGIT_QUP5_RCGR), si2c_rdg(SAGIT_BLSP1_AHB_CBCR),
++	    si2c_rdg(SAGIT_BLSP1_AHB_HALT));
++
++	rc = si2c_clock_up();
++	si2c_stage(9);
++
++	/*
++	 * Print the clock registers whether or not the bring-up succeeded, and
++	 * print them BEFORE the first QUP access. v44 froze on that first access,
++	 * which lost the state we needed; this ordering means the last line on
++	 * screen already carries the answer.
++	 */
++	printf("SAGIT I2C 9/9 clocks after: rc=%d rcgr=0x%x cfg=0x%x n=0x%x "
++	    "d=0x%x cbcr=0x%x ahb=0x%x ahbhalt=0x%x bcr=0x%x\n",
++	    rc, si2c_rdg(SAGIT_QUP5_RCGR + RCG_CMD_REG),
++	    si2c_rdg(SAGIT_QUP5_RCGR + RCG_CFG_REG),
++	    si2c_rdg(SAGIT_QUP5_RCGR + RCG_N_REG),
++	    si2c_rdg(SAGIT_QUP5_RCGR + RCG_D_REG),
++	    si2c_rdg(SAGIT_QUP5_CBCR), si2c_rdg(SAGIT_BLSP1_AHB_CBCR),
++	    si2c_rdg(SAGIT_BLSP1_AHB_HALT), si2c_rdg(SAGIT_QUP5_BCR));
++
++	if (rc != 0) {
++		/*
++		 * Classified, and now an intentional panic: the two codes map to
++		 * the two things a bare-register clock bring-up can get wrong.
++		 */
++		si2c_clock_report(rc == EAGAIN ?
++		    "RCG root did not start" : "BLSP1 AHB still halted",
++		    (uint32_t)rc);
++	}
++
++	si2c_stage(10);
++	printf("SAGIT I2C qup: touching block 0xc179000 now (a freeze here means "
++	    "the QUP block is not powered/clocked)\n");
++
++	rc = si2c_qup_init();
++	if (rc != 0) {
++		si2c_report("qup init failed", si2c_rdq(QUP_CONFIG),
++		    si2c_rdq(QUP_STATE), si2c_rdq(QUP_IO_MODE), (uint32_t)rc);
++	}
++	printf("SAGIT I2C qup: ready qstate=0x%x qcfg=0x%x iomode=0x%x\n",
++	    si2c_rdq(QUP_STATE), si2c_rdq(QUP_CONFIG), si2c_rdq(QUP_IO_MODE));
++
++	/*
++	 * RMI4 addressing: the chip is not a plain register device. A transfer
++	 * is always 2 bytes of address followed by data, and the first thing a
++	 * host reads is the page descriptor at address 0x0000 (function
++	 * presence and version). rmi4_i2c does exactly this at probe time.
++	 *
++	 * Read 6 bytes from 0x0000: enough for the page descriptor (which
++	 * reports how many functions and how their bits are distributed).
++	 */
++	si2c_stage(11);
++	printf("SAGIT I2C read: page0 @0x00, 6 bytes\n");
++	/*
++	 * Try both addresses a Synaptics part answers on:
++	 *   0x20  normal mode (RMI4 page descriptors available)
++	 *   0x2c  ROM bootloader mode
++	 * The page descriptor at 0x0000 is the RMI4 discovery entry point and is
++	 * what rmi4_i2c reads at probe time.
++	 */
++	rc = si2c_read_rmi4(SAGIT_TOUCH_ADDR, 0x0000, idbuf, sizeof(idbuf));
++	/*
++	 * The part holds the bus low while it boots. If the first attempt lands
++	 * in that window QUP parks and reports nothing; one patient retry is
++	 * usually enough and costs far less than a boot cycle.
++	 */
++	if (rc != 0) {
++		printf("SAGIT I2C: first read rc=%d, retrying after 300ms\n",
++		    rc);
++		si2c_wait_ms(300);
++		/*
++		 * The parked transfer left its bytes sitting in the TX FIFO
++		 * (OUT_NOT_EMPTY). Without a reset those stale bytes are what
++		 * the next transfer sends first, so the retry has to start
++		 * from a clean block.
++		 *
++		 * v126 did BARE QUP_SW_RESET here and it made things worse:
++		 * SW_RESET clears the whole block, including QUP_IO_MODE's
++		 * REPACK_EN (iomode fell 0xc0a5 -> 0xa5) and the I2C master
++		 * enable. The retry then ran on a half-configured engine and
++		 * hung again (txn=12, st=0x1c=RESET). A full re-init restores
++		 * every register the first pass had programmed.
++		 *
++		 * v128 re-ran si2c_qup_init() directly, but that function's
++		 * FIRST step is change_state(RESET), which polls VALID. A
++		 * parked transfer leaves the state machine wedged with VALID
++		 * clear (v128 panic: txn=4, qstate=0x19, iomode=0x0), so the
++		 * SW_RESET two steps later was never reached. Unwedge FIRST
++		 * with a bare reset, then re-run the full init to restore
++		 * REPACK_EN + MASTER_GEN that the bare reset clears.
++		 *
++		 * v129 order: bare SW_RESET (unwedge) -> full qup_init
++		 * (restore config) -> retry read.
++		 */
++		si2c_wrq(QUP_SW_RESET, 1);
++		(void)si2c_poll(QUP_SW_RESET, 1u, 0u, SAGIT_I2C_SPIN);
++		rc = si2c_qup_init();
++		/*
++		 * A re-init failure must not abort the probe: bit-bang is a
++		 * proven working path and is the whole reason we are here.
++		 * Leave rc != 0 so control falls through to the bit-bang PDT
++		 * scan instead of panicking on a half-configured engine.
++		 */
++		if (rc == 0) {
++			rc = si2c_read_rmi4(SAGIT_TOUCH_ADDR, 0x0000, idbuf,
++			    sizeof(idbuf));
++		}
++	}
++	if (rc == 0) {
++		/*
++		 * synaptics_dsx_core.c scans the Page Descriptor Table over
++		 * PAGES_TO_SERVICE (10) pages, not just page 0:
++		 *     for (page = 0; page < 10; page++)
++		 *         for (addr = 0xE9; addr > 0xD0; addr -= 6)
++		 *             read 6-byte entry at (page << 8) | addr
++		 * A part with an empty page-0 PDT may still carry its
++		 * functions on page 1 or above, so read the first entry of
++		 * every page and report where the first fn_number appears.
++		 */
++		uint8_t pdt[6];
++		uint32_t pg;
++		uint32_t found_pg = 0xffu;
++		uint8_t fn = 0;
++
++		/*
++		 * v140: the whole PDT finally reads correctly (v139 page-select
++		 * protocol). v139 stopped at the FIRST non-zero entry, which on
++		 * this part is F34 at 0xE9 -- so F01 and F11 were never seen.
++		 * Walk every entry of every page and collect what a driver needs:
++		 * F01 (device control) and F11 (2D touch) query/control bases.
++		 */
++		{
++			uint8_t fn_list[8];
++			uint32_t fn_n = 0;
++			uint8_t f01_q = 0, f01_c = 0, f01_d = 0;
++			uint8_t f11_q = 0, f11_c = 0, f11_d = 0;
++			uint8_t f12_q = 0, f12_c = 0, f12_d = 0;
++
++			for (pg = 0; pg < 10; pg++) {
++				uint32_t ent;
++
++				for (ent = 0x00e9u; ent > 0x00d0u; ent -= 6u) {
++					if (si2c_read_rmi4(SAGIT_TOUCH_ADDR,
++					    (uint16_t)((pg << 8) | ent), pdt,
++					    sizeof(pdt)) != 0) {
++						continue;
++					}
++					if (pdt[5] == 0) {
++						continue;   /* empty entry */
++					}
++					if (fn_n < 8) {
++						fn_list[fn_n++] = pdt[5];
++					}
++					if (fn == 0) {
++						/* keep the first one for the dump */
++						found_pg = pg;
++						fn = pdt[5];
++					}
++					if (pdt[5] == 0x01) {
++						f01_q = pdt[0];
++						f01_c = pdt[2];
++						f01_d = pdt[3];
++					}
++					if (pdt[5] == 0x11) {
++						f11_q = pdt[0];
++						f11_c = pdt[2];
++						f11_d = pdt[3];
++					}
++					/* This panel is F12, not F11 (v141). */
++					if (pdt[5] == 0x12) {
++						f12_q = pdt[0];
++						f12_c = pdt[2];
++						f12_d = pdt[3];
++					}
++				}
++			}
++			si2c.fn_n = fn_n;
++			for (uint32_t i = 0; i < fn_n && i < 8; i++) {
++				si2c.fn_list[i] = fn_list[i];
++			}
++			si2c.f01_q = f01_q;
++			si2c.f01_c = f01_c;
++			si2c.f01_d = f01_d;
++			si2c.f11_q = f11_q;
++			si2c.f11_c = f11_c;
++			si2c.f11_d = f11_d;
++			si2c.f12_q = f12_q;
++			si2c.f12_c = f12_c;
++			si2c.f12_d = f12_d;
++
++			/*
++			 * v141: read the F01 query block. Its first bytes are the
++			 * manufacturer id, product id and firmware version -- the
++			 * identity a real driver logs and keys its config off.
++			 */
++			if (f01_q != 0) {
++				(void)si2c_read_rmi4(SAGIT_TOUCH_ADDR, f01_q,
++				    si2c.f01_query, sizeof(si2c.f01_query));
++			}
++		}
++
++		/*
++		 * v142: ACTUALLY DRIVE THE PANEL.
++		 *
++		 * The link and the PDT are proven, so do what a touch driver
++		 * does first: take F01 out of sleep, enable the 0D interrupt,
++		 * put F12 in continuous reporting, then poll for events.
++		 * Every write is read back so a single panic proves whether the
++		 * write path itself works, independent of any finger.
++		 *
++		 * F01 control bits (synaptics_dsx_core.c:117):
++		 *   bit0 SENSOR_SLEEP, bit2 NO_SLEEP, bit7 CONFIGURED
++		 * So "run" = control & ~0x07.
++		 */
++		if (si2c.f01_c != 0 && si2c.f01_d != 0) {
++			uint8_t c = 0;
++			uint8_t st[3];
++			uint8_t d[8];
++
++			/* Let the part settle before the first control write. */
++			si2c_wait_ms(20);
++
++			if (si2c_read_rmi4(SAGIT_TOUCH_ADDR,
++			    (uint16_t)si2c.f01_c, &c, 1) == 0) {
++				si2c.f01_ctrl_before = c;
++				/*
++				 * v145: write NO_SLEEP_ON (0x04) instead of 0x00.
++				 * The v144 trace was perfectly repeatable --
++				 * wrc 5/0/5 every single run -- and the two
++				 * failures were exactly the writes whose payload
++				 * byte was 0x00, while the 0x01 write succeeded.
++				 * A zero payload is what trips the engine, so send
++				 * a non-zero control value. The vendor driver keeps
++				 * the existing NO_SLEEP bit for the same reason.
++				 */
++				c = (uint8_t)((c & (uint8_t)~0x07u) | 0x04u);
++				si2c.wr_rc1 = (uint32_t)si2c_write_via_bb(
++				    SAGIT_TOUCH_ADDR,
++				    (uint16_t)si2c.f01_c, c);
++				si2c_wait_ms(10);
++				if (si2c_read_rmi4(SAGIT_TOUCH_ADDR,
++				    (uint16_t)si2c.f01_c, &c, 1) == 0) {
++					si2c.f01_ctrl_after = c;
++				}
++			}
++			if (si2c_read_rmi4(SAGIT_TOUCH_ADDR,
++			    (uint16_t)(si2c.f01_c + 1), &c, 1) == 0) {
++				c |= 0x01u;             /* 0D interrupt */
++				si2c.wr_rc2 = (uint32_t)si2c_write_via_bb(
++				    SAGIT_TOUCH_ADDR,
++				    (uint16_t)(si2c.f01_c + 1), c);
++				si2c_wait_ms(10);
++				if (si2c_read_rmi4(SAGIT_TOUCH_ADDR,
++				    (uint16_t)(si2c.f01_c + 1), &c, 1) == 0) {
++					si2c.f01_intr_after = c;
++				}
++			}
++			if (si2c.f12_c != 0) {
++				/*
++				 * v147: READ ONLY. v146 reported F12 control = 0x37,
++				 * whose bit0 is the report-enable bit -- the panel
++				 * was already reporting. Writing 0x00 there (what
++				 * v145/v146 did) turns reporting OFF, which is a
++				 * likely reason touch_hits stayed 0. Record the
++				 * value and leave the part alone.
++				 */
++				if (si2c_read_rmi4(SAGIT_TOUCH_ADDR,
++				    (uint16_t)si2c.f12_c, &c, 1) == 0) {
++					si2c.f12_ctrl_after = c;
++				}
++			}
++
++			/*
++			 * Poll F01 device status + interrupt status 0 for about
++			 * two seconds. touch_hits counts polls where the 0D bit
++			 * was raised, so a finger on the panel during boot shows
++			 * up as a non-zero count even though we cannot yet
++			 * deliver coordinates to userspace.
++			 */
++			/*
++			 * v150: a short sanity poll only -- the persistent work now
++			 * lives in sagit_touch_thread(), so boot no longer spends
++			 * 400 ms here.
++			 */
++			for (uint32_t i = 0; i < 4; i++) {
++				if (si2c_read_rmi4(SAGIT_TOUCH_ADDR,
++				    (uint16_t)si2c.f01_d, st, 3) == 0) {
++					si2c.f01_status = st[0];
++					if (st[1] != 0) {
++						si2c.touch_hits++;
++					}
++				}
++				if (si2c.f12_d != 0) {
++					if (si2c_read_rmi4(SAGIT_TOUCH_ADDR,
++					    (uint16_t)si2c.f12_d, d,
++					    sizeof(d)) == 0) {
++						si2c.f12_d0 = d[0];
++						si2c.f12_d1 = d[1];
++						/*
++						 * v147: keep the whole block and
++						 * count finger-status hits. F12
++						 * data[0] is the per-finger
++						 * contact bitmap, so a finger on
++						 * the glass shows up here even
++						 * when the F01 interrupt latch
++						 * has already been read-clear.
++						 */
++						for (uint32_t k = 0; k < 6; k++) {
++							si2c.f12_data[k] = d[k];
++						}
++						if (d[0] != 0) {
++							si2c.finger_seen++;
++						}
++						/*
++						 * v148: decode finger 0 the way the vendor
++						 * does (synaptics_dsx_core.c:1561):
++						 *   data[0] = object_type_and_status
++						 *   data[1] = x_lsb, data[2] = x_msb
++						 *   data[3] = y_lsb, data[4] = y_msb
++						 *   x = (x_msb << 8) | x_lsb   (same for y)
++						 * bits 0-1 of data[0] are the contact
++						 * state; anything non-zero means present.
++						 */
++						if ((d[0] & 0x03u) != 0) {
++							uint32_t fx =
++							    ((uint32_t)d[2] << 8) |
++							    (uint32_t)d[1];
++							uint32_t fy =
++							    ((uint32_t)d[4] << 8) |
++							    (uint32_t)d[3];
++
++							if (fx != 0 || fy != 0) {
++								si2c.touch_x = fx;
++								si2c.touch_y = fy;
++								si2c.coord_seen++;
++							}
++						}
++					}
++				}
++				si2c_wait_ms(20);
++			}
++		}
++
++		/*
++		 * Decisive question: is the ROM bootloader at 0x2c alive at all?
++		 * Any non-zero byte there means the part still has a bootloader
++		 * and firmware could be pushed; all zeros means the part never
++		 * got out of reset internally and nothing can be done over I2C.
++		 */
++		si2c.ub_rc = (uint32_t)si2c_read_rmi4(SAGIT_TOUCH_UB_ADDR,
++		    0x0000, si2c.ub_buf, sizeof(si2c.ub_buf));
++
++		/*
++		 * v140: the link and the PDT are both proven now, so report what
++		 * a driver consumes instead of more link diagnostics:
++		 *   fns   = every fn_number found, in PDT order
++		 *   f01/f11 = query/control/data base addresses of F01 and F11
++		 * With these I can issue the real F01 device-control and F11 2D
++		 * touch reads without another discovery round.
++		 */
++		/*
++		 * v147: keep the panic SHORT. v146 passed 27 varargs and the
++		 * panic path itself took a data abort (far=0x80, "nested panic
++		 * count exceeds limit"), which cost the run. Eleven arguments
++		 * carry everything needed now that the write path is proven:
++		 * control/intr read-back, write results, and the touch data.
++		 */
++		/*
++		 * v149: NO MORE PANIC. The touch controller is proven end to end
++		 * -- control writes land (ctrl 0->4), interrupts fire (hit=150
++		 * with a finger, 1 without), and F12 coordinates decode
++		 * correctly (left-bottom 340,1256 vs right-top 855,274 on a
++		 * 1080x1920 panel). Holding the machine at a panic screen was
++		 * only ever a debugging device; from here the boot must proceed
++		 * so the rest of the system can come up and the coordinates can
++		 * be delivered to the input stack.
++		 */
++		printf("SAGIT TP: c=%x i=%x f=%x w=%d/%d/%d "
++		    "fing=%d hit=%d xy=%d,%d n=%d\n",
++		    si2c.f01_ctrl_after, si2c.f01_intr_after,
++		    si2c.f12_ctrl_after,
++		    (int)si2c.wr_rc1, (int)si2c.wr_rc2, (int)si2c.wr_rc3,
++		    (int)si2c.finger_seen, (int)si2c.touch_hits,
++		    (int)si2c.touch_x, (int)si2c.touch_y,
++		    (int)si2c.coord_seen);
++
++		/*
++		 * v150: hand the panel over to the runtime service and let the
++		 * boot continue. Everything below re-tests the link and would
++		 * panic on detail that no longer matters once touch is up.
++		 */
++		sagit_touch_service_start();
++
++		/*
++		 * v154: sample synchronously for ~2 s.
++		 *
++		 * The polling thread cannot be relied on this early. bsd_init runs
++		 * on kernel_task and this port boots with cpus=1, so a freshly
++		 * created thread may not be scheduled at all before mountroot
++		 * panics -- v153 reported loops=0 for exactly that reason. Reading
++		 * the part here guarantees the panic carries real numbers, which is
++		 * what answers "is the service actually talking to the chip".
++		 */
++		for (int i = 0; i < 100; i++) {
++			sagit_touch_poll_once();
++			si2c_wait_ms(20);
++		}
++		printf("SAGIT TP: sampled 100 rounds (ev=%d hit=%d err=%d)\n",
++		    (int)sagit_tp.events, (int)sagit_tp.ints,
++		    (int)sagit_tp.errors);
++		return;
++	}
++
++	/* Not at 0x20: the part may be sitting in ROM bootloader at 0x2c. */
++	rc = si2c_read_rmi4(SAGIT_TOUCH_UB_ADDR, 0x0000, idbuf, sizeof(idbuf));
++	if (rc == 0) {
++		panic("SAGIT I2C OK: touch@0x%02x page0 = %02x %02x %02x %02x "
++		    "%02x %02x (qop=0x%x) scl io=0x%x sda io=0x%x -- I2C link is "
++		    "up, device in BOOTLOADER mode (needs a firmware reload)",
++		    SAGIT_TOUCH_UB_ADDR, idbuf[0], idbuf[1], idbuf[2], idbuf[3],
++		    idbuf[4], idbuf[5], si2c_rdq(QUP_OPERATIONAL),
++		    si2c_tlmm_rd(SAGIT_PIN_SCL, TLMM_GPIO_IN_OUT),
++		    si2c_tlmm_rd(SAGIT_PIN_SDA, TLMM_GPIO_IN_OUT));
++	}
++
++	/*
++	 * Neither QUP address answered. Ask the same question at the wire level:
++	 * bit-bang page 0. An ACK here proves QUP is the problem, and the bytes
++	 * tell us what the chip actually is.
++	 */
++	si2c_stage(12);
++	si2c_bb_bus_check();            /* v132: verify bus is actually free */
++	/*
++	 * v133 DECISIVE SELF-TEST: read a slave address nobody can occupy
++	 * (0x7f is reserved). A healthy open-drain probe must see NACK and
++	 * return acks=0. If this also returns 7, our "ACK=7" on 0x20 was
++	 * never a real slave acknowledgement -- it is SDA sampled before the
++	 * pull-up rose, and every data byte is likewise sampled too early.
++	 * That would explain ACK=7 with all-zero data in one shot.
++	 */
++	{
++		uint8_t bogus = 0;
++
++		(void)si2c_bb_read(0x7fu, 0x00u, &bogus);
++		si2c.bb_bogus_ack = si2c.bb_ack;
++	}
++	{
++		uint8_t page[6];
++		uint8_t dd = 0;
++		uint32_t bi;
++		int brc = 0;
++
++		for (bi = 0; bi < sizeof(page); bi++) {
++			brc = si2c_bb_read(SAGIT_TOUCH_ADDR,
++			    (uint8_t)bi, &page[bi]);
++			if (brc != 0) {
++				break;
++			}
++		}
++		si2c.bb_rc = (uint32_t)brc;
++		if (brc == 0) {
++			/*
++			 * v128: bit-bang is the ONLY path that talks to this part
++			 * (QUP parks before START even after the reset fix). Ask
++			 * the decisive question over the working wire: read the
++			 * first RMI4 PDT entry at page 0 / 0xe9 via bit-bang. The
++			 * QUP path reads the same 6 consecutive bytes and takes
++			 * pdt[5] as fn_number -- mirror that exactly. bit-bang
++			 * carries a 1-byte register address, so this covers page 0
++			 * only; that is enough to answer "is the chip alive".
++			 */
++			{
++				uint32_t pg;
++
++				for (pg = 0; pg < 10; pg++) {
++					uint32_t ent;
++					uint8_t found = 0;
++
++					/* RMI4 page select: write 0xFF = page (v131). */
++					(void)si2c_bb_write_byte(SAGIT_TOUCH_ADDR,
++					    0xffu, (uint8_t)pg);
++
++					for (ent = 0xe9u; ent > 0xd0u; ent -= 6u) {
++						uint8_t bpdt[6];
++						uint32_t k;
++
++						for (k = 0; k < 6; k++) {
++							(void)si2c_bb_read(
++							    SAGIT_TOUCH_ADDR,
++							    (uint8_t)(ent + k),
++							    &bpdt[k]);
++						}
++						if (bpdt[5] != 0) {
++							found = bpdt[5];
++							break;
++						}
++					}
++					if (found != 0) {
++						si2c.bb_pdt_fn = found;
++						si2c.bb_pdt_pg = pg;
++						break;
++					}
++				}
++			}
++
++			/*
++			 * 0xDD is the page-descriptor-present byte in RMI4: a live
++			 * part answers with a non-zero value there even if page 0
++			 * looks empty. It separates "chip returns zeros" from
++			 * "our read framing is wrong".
++			 */
++			(void)si2c_bb_read(SAGIT_TOUCH_ADDR, 0xdd, &dd);
++			si2c.bb_id = page[0];
++			si2c.bb_page = ((uint32_t)page[0] << 24) |
++			    ((uint32_t)page[1] << 16) |
++			    ((uint32_t)page[2] << 8) | (uint32_t)page[3];
++			printf("SAGIT I2C bitbang OK: page0 = %02x %02x %02x "
++			    "%02x %02x %02x dd=%02x acks=0x%x\n",
++			    page[0], page[1], page[2], page[3], page[4],
++			    page[5], dd, (unsigned)si2c.bb_ack);
++			/*
++			 * Also poke the ROM bootloader address. A part that
++			 * acks but returns zeros at 0x20 is often sitting in
++			 * its boot ROM at 0x2c, which still answers reads.
++			 */
++			{
++				uint8_t ub = 0;
++				int urc = si2c_bb_read(SAGIT_TOUCH_UB_ADDR,
++				    0x00, &ub);
++
++				si2c.bb_ub_ack = si2c.bb_ack;
++				si2c.bb_ub = urc ? 0xffffu : (uint32_t)ub;
++				printf("SAGIT I2C bitbang ub(0x%02x): rc=%d "
++				    "b0=%02x acks=0x%x\n",
++				    SAGIT_TOUCH_UB_ADDR, urc, ub,
++				    (unsigned)si2c.bb_ub_ack);
++			}
++		} else {
++			si2c.bb_id = 0xffffu;
++			printf("SAGIT I2C bitbang: rc=%d acks=0x%x\n",
++			    brc, (unsigned)si2c.bb_ack);
++		}
++	}
++
++	/* Neither address answered: report the full state, as before. */
++	si2c_pin_report(rc == ETIMEDOUT ? "read timed out" : "read failed",
++	    (uint32_t)rc);
++}
++
++#endif /* SAGIT */
+diff --git a/bsd/dev/sagit_pmic.c b/bsd/dev/sagit_pmic.c
+new file mode 100644
+--- /dev/null
++++ b/bsd/dev/sagit_pmic.c
+--- /dev/null
++++ b/bsd/dev/sagit_pmic.c
+@@ -0,0 +1,593 @@
++/*
++ * SAGIT: minimal SPMI write to bring up the touch controller's power rail.
++ *
++ * WHY THIS FILE EXISTS
++ * --------------------
++ * The touch part (Synaptics S3330/S3331/TD4322) needs several rails:
++ *
++ *   avdd -> disp_vddts_vreg, a regulator-fixed on TLMM gpio 50   (sagit_i2c.c)
++ *   vdd  -> pm8998_l6, PM8998 LDO6, reachable only over SPMI     (here)
++ *
++ * By v65 every other link in the chain was proven good: GCC clocks running,
++ * QUP in RUN, SCL/SDA idle high, reset finally driven high (rst io=0x3).
++ * Both touch I2C addresses still timed out with qerr=0, i.e. nothing on the
++ * bus answered -- the classic signature of an unpowered part. This kernel has
++ * no SPMI driver, so the rail had never been switched on from the OS side.
++ *
++ * HARDWARE FACTS
++ * --------------
++ * From live.dtb, /soc/qcom,spmi@800f000 (qcom,spmi-pmic-arb), reg-names:
++ *
++ *   core    0x0800f000  version, APID -> PPID map
++ *   chnls   0x08400000  TX channel registers
++ *   obsrvr  0x09400000  RX (observer) channel registers
++ *   cnfg    0x0800a000  APID ownership table
++ *
++ * From drivers/spmi/spmi-pmic-arb.c (this part reports version 0x30000000,
++ * which selects the v3 ops -- and v3 reuses the v2 offset/cmd helpers):
++ *
++ *   ppid        = (sid << 8) | ((addr >> 8) & 0xff)
++ *   apid map     core + 0x800 + 4 * n, PPID in bits 19:8, mask 0xfff
++ *   apid owner   cnfg + 0x700 + 4 * apid, low 3 bits = EE allowed to write
++ *   chnl offset  0x1000 * ee + 0x8000 * apid        (both channel types)
++ *   TX regs      chnls  + that offset: +0x00 CMD, +0x04 CONFIG,
++ *                                      +0x08 STATUS, +0x10 WDATA0
++ *   RX regs      obsrvr + that offset: +0x00 CMD, +0x08 STATUS, +0x18 RDATA0
++ *   command      (opc << 27) | ((addr & 0xff) << 4) | (len - 1)
++ *                opc 14 = WRITE, 15 = READ
++ *   data word    payload bytes only, lowest byte first
++ *   status       BIT0 DONE, BIT1 FAILURE, BIT2 DENIED, BIT3 DROPPED
++ *
++ * From drivers/regulator/qcom_spmi-regulator.c, pm8998_regulators[]:
++ *
++ *   "l6" -> base 0x4500     ENABLE 0x4546 bit7, MODE 0x4545 bit7
++ *                           RANGE  0x4540, VOLTAGE_SET 0x4541
++ *
++ * Writing an APID that belongs to another execution environment is an access
++ * violation that HANGS this SoC rather than returning an error, so ownership
++ * is checked before any store (see pmic_check_owner()).
++ *
++ * Everything here is polled and bounded: no regulator framework, no IRQs, no
++ * sleeps beyond short bounded spins.
++ */
++
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/errno.h>
++#include <machine/machine_routines.h>
++#include <libkern/libkern.h>
++
++#include "sagit_pmic.h"
++
++/* osfmk/arm/machine_routines.h, not exported to the BSD layer. */
++extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++
++#if defined(SAGIT)
++
++/* ------------------------------------------------------------------ windows */
++
++#define PMIC_ARB_CORE_BASE      0x800f000ULL
++/*
++ * core is 0x1000 in the DT. The last APID map entry sits at core+0xffc, and on
++ * this SoC an access one byte past a mapping hangs the interconnect instead of
++ * faulting, so ask for 0x2000 and keep every access well inside.
++ */
++#define PMIC_ARB_CORE_SIZE      0x2000
++#define PMIC_ARB_CHNLS_BASE     0x8400000ULL
++#define PMIC_ARB_OBSVR_BASE     0x9400000ULL
++#define PMIC_ARB_CNFG_BASE      0x800a000ULL
++/* One 4 KiB page covers a channel (0x20 bytes of registers). v77 mapped 16 KiB
++ * at once and hung right after the store, so stay inside a single page. */
++#define PMIC_ARB_CHANNEL_UNIT   0x1000ULL
++#define PMIC_ARB_CHNL_STRIDE    0x8000u
++#define PMIC_ARB_CNFG_SIZE      0x3000
++#define PMIC_ARB_EE             0               /* qcom,ee = 0 (apps) */
++
++/* ---------------------------------------------------------------- registers */
++
++#define PMIC_ARB_CMD            0x00
++#define PMIC_ARB_CONFIG         0x04
++#define PMIC_ARB_STATUS         0x08
++#define PMIC_ARB_WDATA0         0x10
++#define PMIC_ARB_RDATA0         0x18
++
++#define PMIC_ARB_STATUS_DONE    0x1u
++#define PMIC_ARB_STATUS_FAIL    0x2u
++#define PMIC_ARB_STATUS_DENIED  0x4u
++#define PMIC_ARB_STATUS_DROPPED 0x8u
++
++#define PMIC_ARB_VERSION        0x000
++#define PMIC_ARB_APID_MAP(n)    (0x800 + 4 * (n))
++#define PMIC_ARB_APID_MAP_N     512u
++#define PMIC_ARB_PPID_SHIFT     8
++#define PMIC_ARB_PPID_MASK      0xfffu
++#define PMIC_ARB_OWNER(n)       (0x700 + 4 * (n))
++#define PMIC_ARB_EE_MASK        0x7u
++
++#define SPMI_OP_WRITE           14u
++#define SPMI_OP_READ            15u
++
++/*
++ * Poll budget: PMIC_ARB_TIMEOUT_US = 100 in the driver, with udelay(1) between
++ * reads. A stalled bus must be abandoned in ~100 us, not spun on for
++ * milliseconds, or the SoC watchdog turns the failure into a silent reset.
++ */
++#define PMIC_ARB_TIMEOUT_US     100u
++#define PMIC_ARB_UDELAY_TICKS   1u
++
++/* -------------------------------------------------------------- PM8998 LDO6 */
++
++#define PM8998_SID              0
++#define PM8998_LDO6_BASE        0x4500
++#define PM8998_LDO6_TYPE        (PM8998_LDO6_BASE + 0x04)
++#define PM8998_LDO6_SUBTYPE     (PM8998_LDO6_BASE + 0x05)
++#define PM8998_LDO6_RANGE       (PM8998_LDO6_BASE + 0x40)
++#define PM8998_LDO6_SET         (PM8998_LDO6_BASE + 0x41)
++#define PM8998_LDO6_MODE        (PM8998_LDO6_BASE + 0x45)
++#define PM8998_LDO6_ENABLE      (PM8998_LDO6_BASE + 0x46)
++/* PMOS LDO: range 3 starts at 1.5 V in 25 mV steps -> 12 = 1.80 V */
++#define PM8998_LDO6_RANGE_VAL   3u
++#define PM8998_LDO6_SET_VAL     12u
++#define SPMI_REG_ENABLE_BIT     0x80u
++#define SPMI_REG_MODE_HPM       0x80u
++
++/* ------------------------------------------------------------------- state */
++
++static struct {
++	volatile uint32_t *core;
++	volatile uint32_t *cnfg;
++	volatile uint32_t *chnls;       /* one 4 KiB page, remapped per channel */
++	uint32_t chnls_unit;
++	uint32_t apid;
++	int mapped;
++} pmic = {
++	.chnls_unit = 0xffffffffu,
++};
++
++static inline uint32_t
++pmic_rd_core(uint32_t off)
++{
++	return pmic.core[off / 4];
++}
++
++static void
++pmic_settle(uint32_t ticks)
++{
++	for (uint32_t t = 0; t < ticks; t++) {
++		for (volatile uint32_t i = 0; i < 2000; i++) {
++			__asm__ volatile("yield" ::: "memory");
++		}
++	}
++}
++
++/* ----------------------------------------------------------- channel access */
++
++static uint32_t
++pmic_chnl_offset(uint32_t apid)
++{
++	return PMIC_ARB_CHNL_STRIDE * apid + 0x1000u * PMIC_ARB_EE;
++}
++
++/*
++ * Map the page holding `apid`'s TX channel. Returns 0, or ENOMEM if the map
++ * failed.
++ */
++static int
++pmic_map_channel(uint32_t apid)
++{
++	uint32_t off = pmic_chnl_offset(apid);
++	uint32_t unit = off / (uint32_t)PMIC_ARB_CHANNEL_UNIT;
++
++	if (unit == pmic.chnls_unit) {
++		return 0;
++	}
++	pmic.chnls = (volatile uint32_t *)ml_io_map(
++	    PMIC_ARB_CHNLS_BASE + unit * PMIC_ARB_CHANNEL_UNIT,
++	    PMIC_ARB_CHANNEL_UNIT);
++	if (pmic.chnls == NULL) {
++		pmic.chnls_unit = 0xffffffffu;
++		return ENOMEM;
++	}
++	pmic.chnls_unit = unit;
++	return 0;
++}
++
++static inline uint32_t
++pmic_chnl_reg(uint32_t apid, uint32_t reg)
++{
++	uint32_t base = pmic_chnl_offset(apid) -
++	    pmic.chnls_unit * (uint32_t)PMIC_ARB_CHANNEL_UNIT;
++
++	return pmic.chnls[(base + reg) / 4];
++}
++
++static inline void
++pmic_chnl_set(uint32_t apid, uint32_t reg, uint32_t v)
++{
++	uint32_t base = pmic_chnl_offset(apid) -
++	    pmic.chnls_unit * (uint32_t)PMIC_ARB_CHANNEL_UNIT;
++
++	pmic.chnls[(base + reg) / 4] = v;
++	__asm__ volatile("dmb sy" ::: "memory");
++}
++
++/* --------------------------------------------------------------- APID lookup */
++
++/*
++ * Walk core + 0x800 .. core + 0xffc for the APID carrying `ppid`.
++ * Returns the APID, or -1. A PPID that only matches on the high nibble is
++ * reported and rejected: acting on it wrote another peripheral's register while
++ * looking successful (v80/v81).
++ */
++static int
++pmic_find_apid(uint32_t ppid, uint32_t *entry)
++{
++	uint32_t n;
++
++	for (n = 0; n < PMIC_ARB_APID_MAP_N; n++) {
++		uint32_t v = pmic_rd_core(PMIC_ARB_APID_MAP(n));
++		uint32_t got;
++
++		if (v == 0) {
++			continue;
++		}
++		got = (v >> PMIC_ARB_PPID_SHIFT) & PMIC_ARB_PPID_MASK;
++		if (got == ppid) {
++			if (entry != NULL) {
++				*entry = v;
++			}
++			printf("SAGIT PMIC: apid_map hit n=%u ppid=0x%x entry=0x%x\n",
++			    n, got, v);
++			return (int)n;
++		}
++		/*
++		 * Print only the entries whose PPID high nibble matches the target:
++		 * for 0x45 that is the 0x4x page, where an LDO of PM8998 would live.
++		 * Keeps the log short and still answers "is 0x45 here at all?".
++		 */
++		if (((got >> 4) & 0xfu) == ((ppid >> 4) & 0xfu)) {
++			printf("SAGIT PMIC: near n=%u ppid=0x%x (rejected)\n",
++			    n, got);
++		}
++	}
++	return -1;
++}
++
++/*
++ * Confirm the APID may be written by our EE. Returns 0 when it may, EPERM when
++ * it belongs to another EE (writing it would hang the core), or 0 when the cnfg
++ * window is unavailable (nothing to check with).
++ */
++static int
++pmic_check_owner(uint32_t apid, uint32_t *owner_out)
++{
++	uint32_t owner;
++
++	if (pmic.cnfg == NULL) {
++		return 0;
++	}
++	owner = pmic.cnfg[PMIC_ARB_OWNER(apid) / 4];
++	if (owner_out != NULL) {
++		*owner_out = owner;
++	}
++	printf("SAGIT PMIC: apid 0x%x owner raw=0x%x ee=%u\n",
++	    apid, owner, owner & PMIC_ARB_EE_MASK);
++	if ((owner & PMIC_ARB_EE_MASK) != PMIC_ARB_EE) {
++		return EPERM;
++	}
++	return 0;
++}
++
++/* ------------------------------------------------------------ one transfer */
++
++/*
++ * One SPMI register write of one byte.
++ *
++ * The sequence mirrors u-boot's spmi-msm and pmic_arb_write_cmd():
++ *   CONFIG = 0 (leave IRQ mode), WDATA0 = payload, CMD = command, poll STATUS.
++ * v86 tested this without clearing CONFIG and the line never took effect.
++ */
++static int
++pmic_write_byte(uint32_t apid, uint32_t reg, uint32_t val, uint32_t *status)
++{
++	uint32_t cmd = (SPMI_OP_WRITE << 27) | ((reg & 0xffu) << 4) | 0u;
++	uint32_t st = 0xffffffffu;
++	int rc;
++
++	rc = pmic_map_channel(apid);
++	if (rc != 0) {
++		return rc;
++	}
++
++	pmic_chnl_set(apid, PMIC_ARB_CONFIG, 0u);
++	pmic_chnl_set(apid, PMIC_ARB_WDATA0, val & 0xffu);
++	pmic_chnl_set(apid, PMIC_ARB_CMD, cmd);
++
++	for (uint32_t i = 0; i < PMIC_ARB_TIMEOUT_US; i++) {
++		st = pmic_chnl_reg(apid, PMIC_ARB_STATUS);
++		if (st & PMIC_ARB_STATUS_DONE) {
++			break;
++		}
++		pmic_settle(PMIC_ARB_UDELAY_TICKS);
++	}
++	if (status != NULL) {
++		*status = st;
++	}
++	if (!(st & PMIC_ARB_STATUS_DONE)) {
++		return ETIMEDOUT;
++	}
++	if (st & (PMIC_ARB_STATUS_FAIL | PMIC_ARB_STATUS_DENIED |
++	    PMIC_ARB_STATUS_DROPPED)) {
++		return EIO;
++	}
++	return 0;
++}
++
++/*
++ * One SPMI register read of one byte through the observer window. Returns the
++ * byte, or -1 on failure.
++ */
++static int
++pmic_read_byte(uint32_t apid, uint32_t reg)
++{
++	volatile uint32_t *obs;
++	uint32_t off = pmic_chnl_offset(apid);
++	uint32_t cmd = (SPMI_OP_READ << 27) | ((reg & 0xffu) << 4) | 0u;
++	uint32_t st = 0xffffffffu;
++
++	obs = (volatile uint32_t *)ml_io_map(PMIC_ARB_OBSVR_BASE + off,
++	    PMIC_ARB_CHANNEL_UNIT);
++	if (obs == NULL) {
++		return -1;
++	}
++	obs[PMIC_ARB_CONFIG / 4] = 0u;
++	obs[PMIC_ARB_CMD / 4] = cmd;
++	__asm__ volatile("dmb sy" ::: "memory");
++
++	for (uint32_t i = 0; i < PMIC_ARB_TIMEOUT_US; i++) {
++		st = obs[PMIC_ARB_STATUS / 4];
++		if (st & PMIC_ARB_STATUS_DONE) {
++			break;
++		}
++		pmic_settle(PMIC_ARB_UDELAY_TICKS);
++	}
++	if (!(st & PMIC_ARB_STATUS_DONE)) {
++		return -1;
++	}
++	if (st & (PMIC_ARB_STATUS_FAIL | PMIC_ARB_STATUS_DENIED |
++	    PMIC_ARB_STATUS_DROPPED)) {
++		return -1;
++	}
++	return (int)(obs[PMIC_ARB_RDATA0 / 4] & 0xffu);
++}
++
++/* ------------------------------------------------------------- entry point */
++
++/*
++ * Map the arbiter core and the ownership table once. Every entry point below
++ * goes through here so the two windows are never mapped twice.
++ */
++static int
++pmic_ensure_mapped(void)
++{
++	if (pmic.mapped != 0) {
++		return 0;
++	}
++	pmic.core = (volatile uint32_t *)ml_io_map(PMIC_ARB_CORE_BASE,
++	    PMIC_ARB_CORE_SIZE);
++	if (pmic.core == NULL) {
++		return ENOMEM;
++	}
++	pmic.cnfg = (volatile uint32_t *)ml_io_map(PMIC_ARB_CNFG_BASE,
++	    PMIC_ARB_CNFG_SIZE);
++	pmic.mapped = 1;
++	return 0;
++}
++
++int
++sagit_pmic_ldo6_on(struct sagit_pmic_report *rep)
++{
++	uint32_t st = 0;
++	uint32_t entry = 0;
++	uint32_t ppid;
++	int apid;
++	int rc;
++	int v;
++
++	if (pmic_ensure_mapped() != 0) {
++		printf("SAGIT PMIC: ml_io_map(core) failed\n");
++		return ENOMEM;
++	}
++
++	if (rep != NULL) {
++		rep->version = pmic_rd_core(PMIC_ARB_VERSION);
++	}
++	if (rep != NULL && (rep->version == 0 || rep->version == 0xffffffffu)) {
++		printf("SAGIT PMIC: arbiter version 0x%x, giving up\n",
++		    rep->version);
++		return ENODEV;
++	}
++	printf("SAGIT PMIC: version=0x%x, looking up ppid\n",
++	    rep != NULL ? rep->version : 0u);
++
++	/* LDO6 ENABLE is sid 0, address 0x4546 -> PPID 0x45. */
++	ppid = ((PM8998_SID & 0xfu) << 8) | ((PM8998_LDO6_ENABLE >> 8) & 0xffu);
++	apid = pmic_find_apid(ppid, &entry);
++	if (rep != NULL) {
++		rep->apid = (apid < 0) ? 0xffffffffu : (uint32_t)apid;
++		rep->map_entry = entry;
++	}
++	if (apid < 0) {
++		printf("SAGIT PMIC: no apid for ppid=0x%x\n", ppid);
++		return ENOENT;
++	}
++	pmic.apid = (uint32_t)apid;
++
++	rc = pmic_check_owner(pmic.apid, rep != NULL ? &rep->owner : NULL);
++	if (rc != 0) {
++		printf("SAGIT PMIC: apid 0x%x not ours, refusing to write\n",
++		    pmic.apid);
++		return rc;
++	}
++
++	/* Program the set point first, then enable. */
++	(void)pmic_write_byte(pmic.apid, PM8998_LDO6_RANGE,
++	    PM8998_LDO6_RANGE_VAL, NULL);
++	(void)pmic_write_byte(pmic.apid, PM8998_LDO6_SET,
++	    PM8998_LDO6_SET_VAL, NULL);
++	pmic_settle(2);
++
++	rc = pmic_write_byte(pmic.apid, PM8998_LDO6_ENABLE, SPMI_REG_ENABLE_BIT,
++	    &st);
++	if (rep != NULL) {
++		rep->enable_status = st;
++		rep->enable_rc = (uint32_t)rc;
++	}
++
++	/* MODE: read-modify-write so the pin-ctrl follow bits survive. */
++	v = pmic_read_byte(pmic.apid, PM8998_LDO6_MODE);
++	if (rep != NULL) {
++		rep->mode_before = (v < 0) ? PMIC_RB_FAILED : (uint32_t)v;
++	}
++	(void)pmic_write_byte(pmic.apid, PM8998_LDO6_MODE,
++	    (v < 0) ? SPMI_REG_MODE_HPM : ((uint32_t)v | SPMI_REG_MODE_HPM),
++	    &st);
++	if (rep != NULL) {
++		rep->mode_status = st;
++	}
++	pmic_settle(3);
++
++	/*
++	 * Read everything back. A DONE status only says the arbiter finished a
++	 * bus cycle; only the register contents show whether the PMIC took it.
++	 * TYPE/SUBTYPE identify the peripheral itself.
++	 */
++	if (rep != NULL) {
++		v = pmic_read_byte(pmic.apid, PM8998_LDO6_TYPE);
++		rep->type_rb = (v < 0) ? PMIC_RB_FAILED : (uint32_t)v;
++		v = pmic_read_byte(pmic.apid, PM8998_LDO6_SUBTYPE);
++		rep->subtype_rb = (v < 0) ? PMIC_RB_FAILED : (uint32_t)v;
++		v = pmic_read_byte(pmic.apid, PM8998_LDO6_RANGE);
++		rep->range_rb = (v < 0) ? PMIC_RB_FAILED : (uint32_t)v;
++		v = pmic_read_byte(pmic.apid, PM8998_LDO6_SET);
++		rep->set_rb = (v < 0) ? PMIC_RB_FAILED : (uint32_t)v;
++		v = pmic_read_byte(pmic.apid, PM8998_LDO6_ENABLE);
++		rep->enable_rb = (v < 0) ? PMIC_RB_FAILED : (uint32_t)v;
++		v = pmic_read_byte(pmic.apid, PM8998_LDO6_MODE);
++		rep->mode_rb = (v < 0) ? PMIC_RB_FAILED : (uint32_t)v;
++	}
++	return 0;
++}
++
++#endif /* SAGIT */
++
++/* ---------------------------------------------------------------- LAB/IBB */
++
++/*
++ * LAB/IBB on PMI8998 (USID 3): the +5.5 V / -5.5 V rails an incell panel's
++ * source/gate drivers need. On Android the display driver raises these before
++ * the touch driver probes; with no display driver here they are never powered,
++ * and an incell part then answers I2C (VDD/VDDIO are up) while refusing to
++ * initialise -- which is exactly what an empty RMI4 PDT looks like.
++ *
++ * SPMI PPID = (usid << 8) | (addr >> 8):
++ *   LAB 0xDE00 -> PPID 0x3DE, register 0x46
++ *   IBB 0xDC00 -> PPID 0x3DC, register 0x46
++ *
++ * Registers, from drivers/regulator/qcom-labibb-regulator.c:
++ *   0x04 PERPH_TYPE  0x24 for LAB, 0x20 for IBB
++ *   0x08 STATUS1     BIT(7) = VREG_OK
++ *   0x46 ENABLE_CTL  BIT(7) = enable
++ *
++ * Voltage is deliberately not written: the DT sets
++ * qcom,qpnp-lab-use-default-voltage, so the OTP values (5.5 V) apply. Writing
++ * a voltage we cannot verify risks the panel.
++ */
++uint32_t sagit_labibb_dbg[10];
++
++int
++sagit_pmic_labibb_on(uint32_t *lab_status, uint32_t *ibb_status)
++{
++	static const struct {
++		uint32_t ppid;
++		int type;
++		const char *name;
++	} rails[2] = {
++		{ 0x3deu, 0x24, "lab" },
++		{ 0x3dcu, 0x20, "ibb" },
++	};
++	int rc = 0;
++
++	/* 0xdead = "that rail was never reached", 0xffffffff = no apid. */
++	for (int k = 0; k < 10; k++) {
++		sagit_labibb_dbg[k] = 0xdeadu;
++	}
++	if (pmic_ensure_mapped() != 0) {
++		return ENOMEM;
++	}
++
++	for (uint32_t i = 0; i < 2; i++) {
++		int apid = pmic_find_apid(rails[i].ppid, NULL);
++		int type;
++		int st;
++
++		if (apid < 0) {
++			printf("SAGIT PMIC: %s ppid=0x%x no apid\n",
++			    rails[i].name, rails[i].ppid);
++			sagit_labibb_dbg[i * 3u] = 0xffffffffu;
++			rc = ENOENT;
++			continue;
++		}
++		sagit_labibb_dbg[i * 3u] = (uint32_t)apid;
++
++		type = pmic_read_byte((uint32_t)apid, 0x04u);
++		printf("SAGIT PMIC: %s apid=%d type=0x%x want=0x%x\n",
++		    rails[i].name, apid, type, rails[i].type);
++		sagit_labibb_dbg[i * 3u + 1u] =
++		    (type < 0) ? 0xffffffffu : (uint32_t)type;
++		if (type != rails[i].type) {
++			rc = EIO;
++			continue;
++		}
++
++		st = pmic_read_byte((uint32_t)apid, 0x08u);
++		if (st < 0) {
++			rc = EIO;
++			continue;
++		}
++		sagit_labibb_dbg[i * 3u + 2u] = (uint32_t)st;
++		printf("SAGIT PMIC: %s status1=0x%x\n", rails[i].name, st);
++
++		if ((st & 0x80) == 0) {
++			uint32_t wst = 0;
++			int wrc = pmic_write_byte((uint32_t)apid, 0x46u,
++			    0x80u, &wst);
++
++			printf("SAGIT PMIC: %s enable rc=%d st=0x%x\n",
++			    rails[i].name, wrc, wst);
++			sagit_labibb_dbg[6u + i] = (uint32_t)wrc;
++			if (wrc != 0) {
++				rc = wrc;
++				continue;
++			}
++			pmic_settle(4000);      /* POWER_DELAY is 8 ms */
++			st = pmic_read_byte((uint32_t)apid, 0x08u);
++			printf("SAGIT PMIC: %s status1 after=0x%x\n",
++			    rails[i].name, st);
++		}
++		sagit_labibb_dbg[8u + i] =
++		    (st < 0) ? 0xffffffffu : (uint32_t)st;
++
++		if (i == 0 && lab_status != NULL) {
++			*lab_status = (st < 0) ? 0xffffffffu : (uint32_t)st;
++		}
++		if (i == 1 && ibb_status != NULL) {
++			*ibb_status = (st < 0) ? 0xffffffffu : (uint32_t)st;
++		}
++		if (st < 0 || (st & 0x80) == 0) {
++			rc = EIO;
++		}
++	}
++
++	return rc;
++}
+diff --git a/bsd/dev/sagit_pmic.h b/bsd/dev/sagit_pmic.h
+new file mode 100644
+--- /dev/null
++++ b/bsd/dev/sagit_pmic.h
+--- /dev/null
++++ b/bsd/dev/sagit_pmic.h
+@@ -0,0 +1,58 @@
++/*
++ * SAGIT PMIC: the result of the SPMI write that brings up the touch rail.
++ *
++ * Kept in its own header so sagit_i2c.c can report the outcome in its panic
++ * string without pulling in any SPMI detail.
++ */
++#ifndef _BSD_DEV_SAGIT_PMIC_H_
++#define _BSD_DEV_SAGIT_PMIC_H_
++
++#include <sys/types.h>
++
++/* Value used when a register read failed. */
++#define PMIC_RB_FAILED  0xffffffffu
++
++struct sagit_pmic_report {
++	uint32_t version;       /* arbiter version word (core + 0x000) */
++	uint32_t apid;          /* APID for LDO6, or PMIC_RB_FAILED */
++	uint32_t map_entry;     /* raw APID map word that matched */
++	uint32_t owner;         /* APID ownership table word */
++	uint32_t enable_status; /* STATUS after the ENABLE write */
++	uint32_t mode_status;   /* STATUS after the MODE write */
++	uint32_t enable_rc;     /* 0 = the ENABLE transfer completed */
++	uint32_t mode_before;   /* MODE before the read-modify-write */
++	/* read-backs (PMIC_RB_FAILED when the read itself failed) */
++	uint32_t enable_rb;
++	uint32_t mode_rb;
++	uint32_t range_rb;
++	uint32_t set_rb;
++	uint32_t type_rb;
++	uint32_t subtype_rb;
++
++	/* Legacy fields still reported by the I2C probe's panic string. */
++	uint32_t addr;
++	uint32_t enable_rc_dup;
++	uint32_t mode_rc;
++	uint32_t rb_status;
++	uint32_t chnl_unit;
++};
++
++int sagit_pmic_ldo6_on(struct sagit_pmic_report *rep);
++
++/*
++ * Raise LAB/IBB on PMI8998 -- the +5.5 V / -5.5 V rails an incell panel needs
++ * and that the (absent) display driver would normally provide.
++ * Returns 0 only when both rails report VREG_OK.
++ */
++int sagit_pmic_labibb_on(uint32_t *lab_status, uint32_t *ibb_status);
++/*
++ * v137 diagnostics: the LAB/IBB probe reported rc=0 with both STATUS1 words
++ * zero, which the code's own logic says is impossible (it sets EIO whenever
++ * bit7 is clear). Expose the per-rail intermediates so one panic settles it:
++ *   [0]=lab apid  [1]=lab type  [2]=lab status before
++ *   [3]=ibb apid  [4]=ibb type  [5]=ibb status before
++ *   [6]=lab write rc  [7]=ibb write rc  [8]=lab status after  [9]=ibb after
++ */
++extern uint32_t sagit_labibb_dbg[10];
++
++#endif /* _BSD_DEV_SAGIT_PMIC_H_ */
+diff --git a/bsd/dev/sagit_smem.c b/bsd/dev/sagit_smem.c
+new file mode 100644
+--- /dev/null
++++ b/bsd/dev/sagit_smem.c
+--- /dev/null
++++ b/bsd/dev/sagit_smem.c
+@@ -0,0 +1,266 @@
++/*
++ * SAGIT: probe whether SMEM is usable from this kernel.
++ *
++ * WHY THIS EXISTS
++ * ---------------
++ * v89 proved that PM8998's LDO6 cannot be reached over SPMI: the APID -> PPID
++ * table contains no entry for PPID 0x45, and upstream agrees -- pm8998's rails
++ * are RPM/SMD resources ({ "l6", QCOM_SMD_RPM_LDOA, 6, ... } in
++ * qcom_smd-regulator.c), while qcom_spmi-regulator.c has no pm8998 table at
++ * all. The PMIC is driven by the RPM firmware, so switching that rail on means
++ * talking to the RPM over G-Link.
++ *
++ * G-Link needs, in this order: SMEM (to find the FIFOs), the RPM message RAM,
++ * the APCS mailbox to knock, and GIC SPI 168 for the reply. Before writing any
++ * of that, this probe answers the only question that matters:
++ *
++ *   can this kernel, at bsd_init() time, map and read SMEM at all?
++ *
++ * If SMEM is not reachable here then the whole RPM path is out of reach too,
++ * and no amount of protocol code would help -- so it is worth one boot to know.
++ *
++ * SMEM layout (drivers/soc/qcom/smem.c, struct smem_header):
++ *
++ *   0x000  smem_proc_comm proc_comm[4]      16 * u32  = 0x40
++ *   0x040  u32 version[32]
++ *   0x0c0  u32 initialized                  == 1 (boolean, smem.c:725)
++ *   0x0c4  u32 free_offset
++ *   0x0c8  u32 available
++ *   0x0cc  u32 reserved
++ *   0x0d0  smem_global_entry toc[512]        { u32 identifier; u32 offset; }
++ *
++ * The offsets above are the driver's: 4 * sizeof(struct smem_proc_comm) = 0x40
++ * and 4 * 32 = 0x80 more to reach `initialized`. (Struct sizes verified against
++ * smem.c's smem_proc_comm: u16 command, u16 status, u32 data[2] = 12 bytes,
++ * but it is padded to 16 by the compiler, so 4 * 16 = 0x40.)
++ */
++
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/errno.h>
++#include <machine/machine_routines.h>
++#include <libkern/libkern.h>
++
++#include "sagit_smem.h"
++
++extern void *phystokv(vm_offset_t pa);
++/* osfmk/arm/machine_routines.h provides these, but they are not exported to
++ * BSD: every driver has to declare its own extern (the v92 lesson). */
++extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++extern vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size,
++    uint32_t flags);
++/* osfmk/arm/memory_types.h: coherent/normal cache attributes. Using the
++ * default (cacheable) attribute is what lets us read DRAM that the bootloader
++ * wrote: ml_io_map()'s VM_WIMG_IO maps DRAM as Device (pmap.c:5649) and reads
++ * come back as zero. */
++#define SAGIT_WIMG_DEFAULT 0x2u     /* VM_WIMG_DEFAULT = VM_MEM_COHERENT */
++/* osfmk/arm64/arm_vm_init.c: the physmap window phystokv() accepts. */
++extern vm_offset_t gPhysBase;
++extern vm_size_t real_phys_size;
++
++#if defined(SAGIT)
++
++/*
++ * Map a physical RAM address for shared-memory access.
++ *
++ * Two traps, both already hit:
++ *
++ *  - phystokv() PANICS outside its window (v91):
++ *        phystokv: illegal PA: 0x86000000; phys base 0x10000000, size 0xd7e0000
++ *    XNU's physmap here covers ~216 MiB from 0x10000000, and SMEM lives at
++ *    0x86000000.
++ *  - ml_io_map() on DRAM is mapped as Device memory by pmap.c, so reads of
++ *    shared memory come back as 0 (v90).
++ *
++ * So translate only inside the window. Outside it, map with the DEFAULT
++ * (coherent, cacheable) attribute rather than VM_WIMG_IO: pmap.c:5649
++ * downgrades VM_WIMG_IO on DRAM to a Device mapping, which is why v90/v94
++ * read zeros from an initialised SMEM. VM_MEM_COHERENT gives a normal
++ * cached alias and lets the bootloader's writes become visible.
++ */
++#define SMEM_PROBE_WINDOW       0x200000u
++
++void *
++sagit_smem_ram_ptr(vm_offset_t pa)
++{
++	if (real_phys_size != 0 && pa >= gPhysBase &&
++	    (pa - gPhysBase) < real_phys_size) {
++		return phystokv(pa);
++	}
++	return (void *)ml_io_map_unmappable(pa, SMEM_PROBE_WINDOW,
++	    SAGIT_WIMG_DEFAULT);
++}
++
++/*
++ * The physmap window XNU ended up with.
++ *
++ * This is the interesting number: v91 reported "phys base 0x10000000, size
++ * 0xd7e0000" while the payload and ADT both carry 0x100000000 / 0xbd7c0000.
++ * A SAGIT BOOTARGS line printed in arm_init scrolls off the frame buffer, so
++ * the values are exported here and carried in the probe's panic string instead.
++ */
++void
++sagit_smem_physmap(vm_offset_t *base, vm_size_t *size)
++{
++	if (base != NULL) {
++		*base = gPhysBase;
++	}
++	if (size != NULL) {
++		*size = real_phys_size;
++	}
++}
++
++/* /soc/qcom,smem@86000000 in live.dtb */
++#define SAGIT_SMEM_BASE         0x86000000ULL
++#define SAGIT_SMEM_SIZE         0x200000ULL
++/* /soc/rpm-memory@0x778000, compatible qcom,rpm-code-ram */
++#define SAGIT_RPM_MSG_BASE      0x778000ULL
++#define SAGIT_RPM_MSG_SIZE      0x7000ULL   /* DT: glink-rpm-native-xprt reg */
++#define RPM_TOC_MAGIC           0x67727430u /* "grt0" */
++
++/* Upstream smem.c:725 checks `header->initialized != 1` -- it is a boolean,
++ * NOT the "SMEM" string. The shim probe read 1 at 0x0c0, confirming this. */
++#define SMEM_INITIALIZED        1u
++#define SMEM_TOC_OFFSET         0xd0u
++#define SMEM_TOC_ENTRIES        512u
++#define SMEM_ENTRY_SMEM         1u              /* SMEM_HEAP_INFO */
++/*
++ * G-Link native transport items. msm8998 uses glink-rpm (the mailbox flavour),
++ * whose FIFOs live in the RPM message RAM at 0x778000 rather than in SMEM, but
++ * these item ids are what a SMEM-based marker/descriptor would be called and
++ * are worth reporting: qcom_glink_smem.c defines exactly these numbers.
++ */
++#define SMEM_ENTRY_RPM_DESC     478u            /* XPRT_DESCRIPTOR */
++#define SMEM_ENTRY_RPM_FIFO0    479u            /* XPRT_FIFO_0 */
++#define SMEM_ENTRY_RPM_FIFO1    480u            /* XPRT_FIFO_1 */
++
++#define SMEM_PROBE_ENTRIES      SAGIT_SMEM_TOC_MAX  /* slots copied to the report */
++
++/*
++ * Read the SMEM header and a few table entries. Everything it learns goes into
++ * the report so the I2C probe can put it in its panic string; nothing here
++ * pokes the RPM yet.
++ */
++int
++sagit_smem_probe(struct sagit_smem_report *rep)
++{
++	volatile uint32_t *smem;
++	uint32_t hdr_ok;
++	uint32_t found = 0;
++
++	if (rep == NULL) {
++		return EINVAL;
++	}
++	memset(rep, 0, sizeof(*rep));
++
++	/*
++	 * SMEM lives in ordinary DRAM, so it must be read through the physmap --
++	 * NOT through ml_io_map().
++	 *
++	 * v90 mapped it with ml_io_map and read magic = 0x0 from a region that is
++	 * definitely initialised. osfmk/arm/pmap/pmap.c explains why:
++	 *
++	 *     case VM_WIMG_IO:
++	 *         // Map DRAM addresses with VM_WIMG_IO as Device-GRE instead of
++	 *         // Device-nGnRnE. ...
++	 *         if (is_dram_addr(pa)) {
++	 *             pte = ARM_PTE_ATTRINDX(CACHE_ATTRINDX_POSTED_COMBINED_REORDERED);
++	 *
++	 * i.e. asking for IO attributes on DRAM gives posted/combined Device
++	 * memory, whose reads are not coherent with normal cached memory -- the
++	 * shared-memory table another core wrote is invisible that way.
++	 *
++	 * phystokv() returns the cached physmap alias, which is what normal RAM
++	 * (and everything the bootloader wrote there) needs.
++	 */
++	smem = (volatile uint32_t *)sagit_smem_ram_ptr(SAGIT_SMEM_BASE);
++	if (smem == NULL) {
++		rep->map_rc = ENOMEM;
++		printf("SAGIT SMEM: phystokv(0x%llx) failed\n",
++		    (uint64_t)SAGIT_SMEM_BASE);
++		return ENOMEM;
++	}
++	rep->map_rc = 0;
++
++	/* magic at 0x0c0 */
++	hdr_ok = smem[0x0c0 / 4];
++	rep->magic = hdr_ok;
++	if (hdr_ok != SMEM_INITIALIZED) {
++		printf("SAGIT SMEM: initialized=0x%x (want 1)\n", hdr_ok);
++		return EINVAL;
++	}
++
++	rep->free_offset = smem[0x0c4 / 4];
++	rep->available = smem[0x0c8 / 4];
++
++	/*
++	 * Walk the table. An entry is { identifier, offset }; offset is relative
++	 * to the SMEM base. Report the first few so the log shows the table is
++	 * real, and note whether the RPM G-Link item is present at all -- that
++	 * is the item the RPM transport would need.
++	 */
++	for (uint32_t i = 0; i < SMEM_TOC_ENTRIES; i++) {
++		uint32_t id = smem[(SMEM_TOC_OFFSET + i * 8) / 4];
++		uint32_t off = smem[(SMEM_TOC_OFFSET + i * 8 + 4) / 4];
++
++		if (id == 0) {
++			continue;
++		}
++		if (id == SMEM_ENTRY_RPM_DESC) {
++			rep->rpm_item_offset = off;
++		}
++		if (id == SMEM_ENTRY_RPM_FIFO0 || id == SMEM_ENTRY_RPM_FIFO1) {
++			rep->rpm_fifo_seen++;
++		}
++		if (found < SMEM_PROBE_ENTRIES) {
++			rep->entries[found].id = id;
++			rep->entries[found].offset = off;
++			found++;
++		}
++	}
++	rep->found = found;
++
++	printf("SAGIT SMEM: ok magic=0x%x free=0x%x avail=0x%x entries=%u rpm_item=0x%x\n",
++	    rep->magic, rep->free_offset, rep->available, rep->found,
++	    rep->rpm_item_offset);
++	for (uint32_t i = 0; i < found && i < 8; i++) {
++		printf("SAGIT SMEM: toc[%u] id=%u off=0x%x\n",
++		    i, rep->entries[i].id, rep->entries[i].offset);
++	}
++
++	return 0;
++}
++
++/*
++ * Can the RPM message RAM be mapped? This is the second prerequisite; it is
++ * kept separate so a failure clearly points at the RAM rather than at SMEM.
++ */
++int
++sagit_smem_probe_rpm_ram(struct sagit_rpm_ram_report *rep)
++{
++	volatile uint32_t *ram;
++	volatile uint32_t *toc;
++
++	/* Ordinary DRAM: cached alias via smem_ram_ptr (see sagit_smem_probe). */
++	ram = (volatile uint32_t *)sagit_smem_ram_ptr(SAGIT_RPM_MSG_BASE);
++	if (ram == NULL) {
++		printf("SAGIT SMEM: rpm-ram map failed\n");
++		return ENOMEM;
++	}
++	/* TOC is the last 256 bytes of the RAM (qcom_glink_rpm.c). */
++	toc = ram + (SAGIT_RPM_MSG_SIZE - 0x100) / 4;
++	if (rep != NULL) {
++		__asm__ volatile("dsb sy" ::: "memory");
++		rep->toc_magic = toc[0];
++		rep->toc_count = toc[1];
++		rep->w0 = ram[0];
++		rep->w1 = ram[1];
++		rep->w2 = ram[2];
++	}
++	printf("SAGIT SMEM: rpm-ram toc=0x%x count=%u w0=0x%x w1=0x%x w2=0x%x\n",
++	    rep ? rep->toc_magic : 0, rep ? rep->toc_count : 0,
++	    rep ? rep->w0 : 0, rep ? rep->w1 : 0, rep ? rep->w2 : 0);
++	return 0;
++}
++
++#endif /* SAGIT */
+diff --git a/bsd/dev/sagit_smem.h b/bsd/dev/sagit_smem.h
+new file mode 100644
+--- /dev/null
++++ b/bsd/dev/sagit_smem.h
+--- /dev/null
++++ b/bsd/dev/sagit_smem.h
+@@ -0,0 +1,47 @@
++/*
++ * SAGIT SMEM: the result of the shared-memory probe.
++ *
++ * Kept separate from sagit_pmic.h so the I2C probe can report either or both
++ * without depending on each other.
++ */
++#ifndef _BSD_DEV_SAGIT_SMEM_H_
++#define _BSD_DEV_SAGIT_SMEM_H_
++
++#include <sys/types.h>
++
++#define SAGIT_SMEM_TOC_MAX      64
++
++struct sagit_smem_toc {
++	uint32_t id;
++	uint32_t offset;
++};
++
++struct sagit_smem_report {
++	int map_rc;             /* 0 = ml_io_map(SMEM) succeeded */
++	uint32_t magic;         /* smem_header.initialized; 0x494d4553 is good */
++	uint32_t free_offset;
++	uint32_t available;
++	uint32_t found;         /* entries copied into `entries` */
++	uint32_t total_entries; /* non-zero TOC entries seen */
++	uint32_t rpm_item_offset; /* offset of the G-Link descriptor item, 0 if absent */
++	uint32_t rpm_fifo_seen;   /* how many of the G-Link FIFO items exist */
++	struct sagit_smem_toc entries[SAGIT_SMEM_TOC_MAX];
++};
++
++int sagit_smem_probe(struct sagit_smem_report *rep);
++
++/* Raw RPM message RAM words, read through the cached alias, for the panic
++ * string. TOC magic lives at the last 256 bytes of the 0x7000-byte RAM. */
++struct sagit_rpm_ram_report {
++	uint32_t toc_magic;     /* expect 0x67727430 "grt0" when coherent */
++	uint32_t toc_count;
++	uint32_t w0, w1, w2;    /* first words of the RAM */
++};
++int sagit_smem_probe_rpm_ram(struct sagit_rpm_ram_report *rep);
++/* Cached (coherent) alias for an arbitrary physical DRAM address, for
++ * shared-memory access that phystokv() cannot cover. */
++void *sagit_smem_ram_ptr(vm_offset_t pa);
++/* The physmap window XNU is running with (gPhysBase / real_phys_size). */
++void sagit_smem_physmap(vm_offset_t *base, vm_size_t *size);
++
++#endif /* _BSD_DEV_SAGIT_SMEM_H_ */
+diff --git a/bsd/dev/sagit_glink.c b/bsd/dev/sagit_glink.c
+new file mode 100644
+--- /dev/null
++++ b/bsd/dev/sagit_glink.c
+--- /dev/null
++++ b/bsd/dev/sagit_glink.c
+@@ -0,0 +1,711 @@
++/*
++ * SAGIT: minimal G-Link over RPM message RAM, from the XNU BSD layer.
++ *
++ * Port of Linux drivers/soc/qcom/qcom_glink_rpm.c + qcom_glink_native.c and
++ * U-Boot drivers/soc/qcom/smd-rpm.c (Igor Opaniuk 2026). Only what is needed
++ * to vote PM8998 LDO6 ("ldoa":6, the Synaptics S3330 touch vdd rail) on.
++ *
++ * The RPM message RAM at 0x778000 is NOT in XNU's physmap window, so all
++ * access goes through sagit_smem_ram_ptr() -- a VM_MEM_COHERENT cached alias
++ * (v97 proved this works: TOC magic "grt0" was read from the BSD layer).
++ *
++ * Layout (verified against the DT and the v97 panic string):
++ *   msg RAM          0x778000, size 0x7000
++ *   TOC              msg_ram + 0x7000 - 0x100, magic 0x67727430 "grt0"
++ *   TOC entries      { id, offset, size }, id "ap2r"=TX (AP->RPM), "r2ap"=RX
++ *   each FIFO        [tail u32][head u32][data...] at entry offset
++ *   GLINK message    {cmd:u16,param1:u16,param2:u32} (+ data for TX_DATA)
++ */
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <stddef.h>
++#include <machine/machine_routines.h>
++
++#include "sagit_smem.h"
++#include "sagit_glink.h"
++
++/* osfmk/arm/machine_routines.h, not exported to the BSD layer (same as UFS). */
++extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++
++#if defined(SAGIT)
++
++#define MSG_RAM_BASE     0x778000ULL
++#define MSG_RAM_SIZE     0x7000ULL
++
++/*
++ * APCS IPC "doorbell". Writing the TX head index alone is NOT enough: the RPM
++ * (an MCU) only re-reads its message RAM when it takes an interrupt, and that
++ * interrupt is raised by the AP writing this register. See msm8998.dtsi
++ * (apcs_glb: mailbox@17911000, glink-edge mboxes = <&apcs_glb 0>) and Linux
++ * drivers/mailbox/qcom-apcs-ipc-mailbox.c: msm8994_apcs_data.offset = 8,
++ * send_data writes BIT(cell). U-Boot's smd-rpm.c does the same via mbox_send().
++ *
++ * This is MMIO, so it must go through ml_io_map() (device mapping) -- using the
++ * physmap/cached alias here would poke a cache line instead of the register.
++ */
++#define APCS_IPC_BASE    0x17911000ULL
++#define APCS_IPC_SIZE    0x1000ULL
++#define APCS_IPC_OFF     0x8ULL
++#define APCS_IPC_RPM_BIT 0
++
++#define RPM_TOC_SIZE      0x100ULL
++#define RPM_TOC_MAGIC     0x67727430ULL  /* "grt0" */
++#define RPM_TOC_HDR       0x08ULL
++#define RPM_TOC_ENTRY_SZ  0x0cULL
++#define RPM_TX_FIFO_ID    0x61703272ULL  /* "ap2r" */
++#define RPM_RX_FIFO_ID    0x72326170ULL  /* "r2ap" */
++
++#define GLINK_VERSION_1   1
++#define GCMD_VERSION      0
++#define GCMD_VERSION_ACK  1
++#define GCMD_OPEN         2
++#define GCMD_CLOSE        3
++#define GCMD_OPEN_ACK     4
++#define GCMD_INTENT       5
++#define GCMD_RX_DONE      6
++#define GCMD_RXI_REQ      7
++#define GCMD_RXI_REQ_ACK  8
++#define GCMD_TX_DATA      9
++#define GCMD_CLOSE_ACK    11
++#define GCMD_TX_DATA_CONT 12
++#define GCMD_READ_NOTIF   13
++#define GCMD_RX_DONE_REUSE 14
++#define GCMD_SIGNALS      15
++
++#define CHAN_NAME        "rpm_requests"
++#define CHAN_LCID        1
++
++#define RPM_SVC_REQUEST  0x00716572UL   /* "req\0" */
++#define RPM_KEY_SWEN     0x6e657773UL   /* "swen" */
++#define RPM_KEY_UV       0x00007675UL   /* "uv"   */
++#define RPM_RES_LDOA     0x616f646cUL   /* "ldoa" */
++#define LDO6_ID          6
++#define LDO14_ID         14             /* disp-supply of the incell panel */
++#define RPM_STATE_ACTIVE 0
++#define RPM_STATE_SLEEP  1
++#define LDO6_UV          1800000UL
++#define RPM_MSG_TYPE_ID  0x2367736dUL   /* "msg#" */
++#define RPM_MSG_TYPE_ERR 0x00727265UL   /* "err\0" */
++
++/*
++ * Polling budget. rx_pump() now refreshes only the queued bytes (typically one
++ * or two cache lines) instead of the whole ring, and it resyncs instead of
++ * re-scanning forever, so a spin is cheap again. 20k spins is ~4-40 ms of wall
++ * time -- plenty for the RPM (an MCU answering in tens of microseconds) yet
++ * safely under the boot watchdog.
++ */
++#define SPIN_BUDGET      20000ULL
++
++struct gl_fifo {
++	volatile uint32_t *tail;
++	volatile uint32_t *head;
++	uint8_t *data;
++	uint32_t len;
++};
++
++static struct gl_fifo tx_f, rx_f;
++static uint16_t remote_cid;
++static int remote_open, open_acked, req_acked;
++static uint32_t seen_msg_id;
++static struct sagit_glink_report *g_rep;
++
++/*
++ * physmap (phystokv) is a *write-back cached* normal-memory mapping. A plain
++ * store plus "dsb sy" does NOT make the data visible in DDR: the store may sit
++ * dirty in L1/L2, and the RPM (a separate Cortex-M3 that reads DDR directly,
++ * outside the CPU's coherency domain) would never see it. That is exactly why
++ * v98 sent VERSION and got no reply.
++ *
++ * So every access to the shared FIFO has to be wrapped in explicit cache
++ * maintenance: clean (dc cvac) after we produce, invalidate (dc civac) before
++ * we consume. Lines are 64 bytes; ranges are rounded outwards.
++ */
++#define GLINK_CACHELINE  64ULL
++
++static inline void
++glink_cache_clean(uintptr_t start, size_t len)
++{
++	uintptr_t a = start & ~(GLINK_CACHELINE - 1);
++	uintptr_t e = (start + len + GLINK_CACHELINE - 1) & ~(GLINK_CACHELINE - 1);
++
++	for (; a < e; a += GLINK_CACHELINE) {
++		__asm__ volatile("dc cvac, %0" :: "r"(a) : "memory");
++	}
++	__asm__ volatile("dsb sy" ::: "memory");
++}
++
++static inline void
++glink_cache_inval(uintptr_t start, size_t len)
++{
++	uintptr_t a = start & ~(GLINK_CACHELINE - 1);
++	uintptr_t e = (start + len + GLINK_CACHELINE - 1) & ~(GLINK_CACHELINE - 1);
++
++	for (; a < e; a += GLINK_CACHELINE) {
++		__asm__ volatile("dc civac, %0" :: "r"(a) : "memory");
++	}
++	__asm__ volatile("dsb sy" ::: "memory");
++}
++
++/*
++ * Cached alias: raw access. The caller has already done the cache maintenance
++ * (glink_cache_inval/clean), which ends in "dsb sy", so a barrier on every
++ * single 32-bit touch is pure overhead -- rx_peek() would otherwise insert a
++ * dozen dsb's per payload and each poll became microseconds long.
++ */
++static inline uint32_t rd32(volatile uint32_t *a)
++{
++	return *a;
++}
++static inline void wr32(volatile uint32_t *a, uint32_t v)
++{
++	*a = v;
++}
++
++/*
++ * Ring the RPM. 0x17911008 is the APCS IPC command register for the RPM cell;
++ * write BIT(0). Mapped lazily once through the device window.
++ */
++/*
++ * Ring the RPM. 0x17911008 is the APCS IPC command register for the RPM cell;
++ * write BIT(0). Mapped once through the device window.
++ */
++static volatile uint32_t *apcs_ipc;
++
++static int
++glink_doorbell_init(void)
++{
++	vm_offset_t va;
++
++	if (apcs_ipc != NULL) {
++		return 1;
++	}
++	va = ml_io_map(APCS_IPC_BASE, APCS_IPC_SIZE);
++	if (va == 0) {
++		return 0;
++	}
++	apcs_ipc = (volatile uint32_t *)va;
++	return 1;
++}
++
++static int
++glink_doorbell(void)
++{
++	if (!glink_doorbell_init()) {
++		return 0;
++	}
++	apcs_ipc[APCS_IPC_OFF / 4] = (1u << APCS_IPC_RPM_BIT);
++	__asm__ volatile("dsb sy" ::: "memory");
++	return 1;
++}
++
++static int str_eq(const char *a, const char *b)
++{
++	while (*a && *b) {
++		if (*a != *b) return 0;
++		a++; b++;
++	}
++	return *a == *b;
++}
++static uint32_t str_len(const char *s)
++{
++	uint32_t n = 0;
++	while (s[n]) n++;
++	return n;
++}
++
++/* Correct ring semantics. head==tail => empty (both directions). */
++static inline uint32_t fifo_data(volatile uint32_t *head, volatile uint32_t *tail, uint32_t len)
++{
++	uint32_t h = rd32(head), t = rd32(tail);
++	return (h + len - t) % len;
++}
++static inline uint32_t fifo_space(volatile uint32_t *head, volatile uint32_t *tail, uint32_t len)
++{
++	return len - 1 - fifo_data(head, tail, len);
++}
++
++/* Parse the RPM TOC and locate the TX/RX FIFOs. Linux qcom_glink_rpm.c:190. */
++static int
++glink_parse_toc(uint8_t *msg, struct sagit_glink_report *rep)
++{
++	volatile uint32_t *toc = (volatile uint32_t *)(msg + MSG_RAM_SIZE - RPM_TOC_SIZE);
++	uint32_t magic = rd32(&toc[0]);
++	uint32_t count = rd32(&toc[1]);
++	uint32_t i;
++
++	rep->toc_magic = magic;
++	if (magic != RPM_TOC_MAGIC)
++		return -1;
++	if (count > (RPM_TOC_SIZE - RPM_TOC_HDR) / RPM_TOC_ENTRY_SZ)
++		return -2;
++	rep->nentries = count;
++
++	for (i = 0; i < count; i++) {
++		volatile uint32_t *e = &toc[2] + i * (RPM_TOC_ENTRY_SZ / 4);
++		uint32_t id = rd32(&e[0]);
++		uint32_t off = rd32(&e[1]);
++		uint32_t sz = rd32(&e[2]);
++		struct gl_fifo *f = NULL;
++
++		if (id == RPM_TX_FIFO_ID) f = &tx_f;
++		else if (id == RPM_RX_FIFO_ID) f = &rx_f;
++		else continue;
++		if (off > MSG_RAM_SIZE || sz < 8 || off + sz > MSG_RAM_SIZE)
++			continue;
++		f->tail = (volatile uint32_t *)(msg + off);
++		f->head = (volatile uint32_t *)(msg + off + 4);
++		f->data = (uint8_t *)(msg + off + 8);
++		f->len = sz - 8;
++		if (rep != NULL) {
++			if (f == &tx_f) { rep->tx_off = off; rep->tx_sz = sz; }
++			else            { rep->rx_off = off; rep->rx_sz = sz; }
++		}
++	}
++	if (tx_f.data == NULL || rx_f.data == NULL)
++		return -3;
++	rep->tx_len = tx_f.len;
++	rep->rx_len = rx_f.len;
++	return 0;
++}
++
++/* Write hdr+data to the TX FIFO (padded to 8), advance head. */
++static int
++tx_write(const void *hdr, uint32_t hlen, const void *data, uint32_t dlen)
++{
++	uint8_t buf[64];
++	uint32_t len = (hlen + dlen + 7) & ~7u;
++	uint32_t h, h0, i, word;
++	uint64_t spin;
++
++	if (len > sizeof(buf) || len >= tx_f.len)
++		return -1;
++	for (i = 0; i < sizeof(buf); i++) buf[i] = 0;
++	for (i = 0; i < hlen; i++) buf[i] = ((const uint8_t *)hdr)[i];
++	for (i = 0; i < dlen; i++) buf[hlen + i] = ((const uint8_t *)data)[i];
++
++	/* One-line FIFO snapshot: if the next line never appears, we are stuck
++	 * waiting for space and these three numbers say why. */
++	glink_cache_inval((uintptr_t)tx_f.tail, 8);
++	printf("SAGIT GLINK: txw len=%u h=%u t=%u ring=%u\n",
++	    len, rd32(tx_f.head), rd32(tx_f.tail), tx_f.len);
++
++	for (spin = 0; ; spin++) {
++		/* Re-read the RPM-owned tail out of DDR before deciding space. */
++		glink_cache_inval((uintptr_t)tx_f.tail, 4);
++		if (fifo_space(tx_f.head, tx_f.tail, tx_f.len) >= len) break;
++		if (spin > SPIN_BUDGET) {
++			printf("SAGIT GLINK: txw full h=%u t=%u\n",
++			    rd32(tx_f.head), rd32(tx_f.tail));
++			return -2;
++		}
++	}
++	h = rd32(tx_f.head);
++	h0 = h;
++	for (i = 0; i < len; i += 4) {
++		word = (uint32_t)buf[i] | ((uint32_t)buf[i+1] << 8) |
++		       ((uint32_t)buf[i+2] << 16) | ((uint32_t)buf[i+3] << 24);
++		wr32((volatile uint32_t *)(tx_f.data + h), word);
++		h += 4;
++		if (h >= tx_f.len) h = 0;
++	}
++	/*
++	 * Push only the bytes just written to DDR. Cleaning the whole ring was
++	 * both wasteful and dangerous: if tx_f.len were ever wrong this loop
++	 * would run for a very long time.
++	 */
++	{
++		uint32_t part1 = tx_f.len - h0;
++
++		if (len <= part1) {
++			glink_cache_clean((uintptr_t)tx_f.data + h0, len);
++		} else {
++			glink_cache_clean((uintptr_t)tx_f.data + h0, part1);
++			glink_cache_clean((uintptr_t)tx_f.data, len - part1);
++		}
++	}
++	wr32(tx_f.head, h);
++	glink_cache_clean((uintptr_t)tx_f.head, 4);
++	/* ...and interrupt the RPM, so it actually looks at the FIFO. */
++	if (glink_doorbell() && g_rep != NULL) {
++		g_rep->state |= SAGIT_GLINK_ST_DOORBELL;
++	}
++	return 0;
++}
++
++struct glmsg { uint16_t cmd, param1; uint32_t param2; } __attribute__((packed));
++
++static int send_cmd(uint16_t cmd, uint16_t p1, uint32_t p2)
++{
++	struct glmsg m = { cmd, p1, p2 };
++	return tx_write(&m, sizeof(m), NULL, 0);
++}
++
++static void rx_peek(uint32_t off, void *dst, uint32_t n)
++{
++	uint32_t t = rd32(rx_f.tail);
++	uint32_t pos = (t + off) % rx_f.len;
++	uint8_t *b = dst;
++	while (n) {
++		uint32_t w = rd32((volatile uint32_t *)(rx_f.data + pos));
++		uint32_t k = n < 4 ? n : 4;
++		uint32_t i;
++		for (i = 0; i < k; i++) b[i] = (uint8_t)(w >> (8 * i));
++		b += k; n -= k; pos += 4;
++		if (pos >= rx_f.len) pos = 0;
++	}
++}
++
++static void rx_advance(uint32_t n)
++{
++	uint32_t t = rd32(rx_f.tail);
++	wr32(rx_f.tail, (t + n) % rx_f.len);
++	/* Let the RPM see that we consumed, so it can refill. */
++	glink_cache_clean((uintptr_t)rx_f.tail, 4);
++}
++
++/*
++ * Walk the key/value-style entries of an RPM response.
++ *
++ * v101 hung here: "off += 8 + ((ml + 3) & ~3u)" wraps around when the length
++ * field is garbage (ml = 0xFFFFFFF8 makes the add 0x100000000, which is 0 in
++ * 32 bits), so off never advances and this loops forever. Any entry that does
++ * not fit inside the payload is now treated as the end of the response.
++ */
++static void
++parse_rpm_ack(uint8_t *payload, uint32_t ch)
++{
++	uint32_t off;
++
++	for (off = 8; off + 8 <= ch; ) {
++		uint32_t mt = payload[off] | ((uint32_t)payload[off+1] << 8) |
++		              ((uint32_t)payload[off+2] << 16) | ((uint32_t)payload[off+3] << 24);
++		uint32_t ml = payload[off+4] | ((uint32_t)payload[off+5] << 8) |
++		              ((uint32_t)payload[off+6] << 16) | ((uint32_t)payload[off+7] << 24);
++
++		if (ml > ch - off - 8) {
++			break;      /* truncated or garbage length: stop, do not wrap */
++		}
++		if (mt == RPM_MSG_TYPE_ID && ml >= 4) {
++			seen_msg_id = payload[off+8] | ((uint32_t)payload[off+9] << 8) |
++			              ((uint32_t)payload[off+10] << 16) | ((uint32_t)payload[off+11] << 24);
++			req_acked = 1;
++			if (g_rep) g_rep->ack_kind = 1;
++		} else if (mt == RPM_MSG_TYPE_ERR) {
++			if (g_rep) {
++				g_rep->ack_kind = 2;
++				g_rep->ack_err = ml >= 4 ?
++				    (payload[off+8] | ((uint32_t)payload[off+9] << 8) |
++				     ((uint32_t)payload[off+10] << 16) | ((uint32_t)payload[off+11] << 24)) : 0;
++			}
++		}
++		off += 8 + ((ml + 3) & ~3u);
++	}
++}
++
++/* Drain GLINK control messages from RX. */
++static void
++rx_pump(void)
++{
++	uint32_t guard, h, t;
++
++	/* RPM owns rx head: refresh its line and bail if nothing arrived. */
++	glink_cache_inval((uintptr_t)rx_f.head, 8);
++	h = rd32(rx_f.head);
++	t = rd32(rx_f.tail);
++
++	/*
++	 * A head outside the ring means the FIFO state is corrupt (or never
++	 * initialised): with a garbage head, "head != tail" is always true and
++	 * the drain loop below can never reach the head, so every poll re-scans
++	 * the whole ring. Reset both indices; the handshake has already
++	 * completed by the time this can matter.
++	 */
++	if (h >= rx_f.len || t >= rx_f.len) {
++		wr32(rx_f.head, 0);
++		wr32(rx_f.tail, 0);
++		glink_cache_clean((uintptr_t)rx_f.tail, 8);
++		return;
++	}
++	if (h == t) return;                     /* true empty */
++
++	/* Refresh only what is queued, not the whole 1.7 KB ring. */
++	{
++		uint32_t need = h > t ? h - t : rx_f.len - t + h;
++		uint32_t part1 = rx_f.len - t;
++
++		if (need > rx_f.len) need = rx_f.len;
++		if (need <= part1) {
++			glink_cache_inval((uintptr_t)rx_f.data + t, need);
++		} else {
++			glink_cache_inval((uintptr_t)rx_f.data + t, part1);
++			glink_cache_inval((uintptr_t)rx_f.data, need - part1);
++		}
++	}
++
++	for (guard = 0; guard < 24; guard++) {
++		struct glmsg m;
++		uint32_t avail;
++
++		avail = fifo_data(rx_f.head, rx_f.tail, rx_f.len);
++		if (avail < sizeof(m)) return;
++		rx_peek(0, &m, sizeof(m));
++		switch (m.cmd) {
++		case GCMD_VERSION:
++			rx_advance(sizeof(m));
++			if (m.param1)
++				send_cmd(GCMD_VERSION_ACK, GLINK_VERSION_1, 0);
++			break;
++		case GCMD_VERSION_ACK:
++			rx_advance(sizeof(m));
++			if (g_rep) g_rep->state |= SAGIT_GLINK_ST_VERSION;
++			break;
++		case GCMD_OPEN: {
++			uint32_t extra = m.param2 & 0xffff;
++			uint32_t n = extra < 31 ? extra : 31;
++			char name[32];
++			uint32_t i;
++
++			extra = (extra + 7) & ~7u;
++			if (extra > rx_f.len || avail < sizeof(m) + extra) return;
++			for (i = 0; i < sizeof(name); i++) name[i] = 0;
++			rx_peek(sizeof(m), name, n);
++			rx_advance(sizeof(m) + extra);
++			if (str_eq(name, CHAN_NAME)) {
++				remote_cid = m.param1;
++				remote_open = 1;
++			}
++			break;
++		}
++		case GCMD_OPEN_ACK:
++			rx_advance(sizeof(m));
++			if (m.param1 == CHAN_LCID) open_acked = 1;
++			break;
++		case GCMD_INTENT:
++			/* param2 is a pair count; reject absurd values outright. */
++			if (m.param2 > rx_f.len / 8) {
++				rx_advance(sizeof(m));
++				break;
++			}
++			rx_advance(sizeof(m) + m.param2 * 8);
++			break;
++		case GCMD_READ_NOTIF:
++			rx_advance(sizeof(m));
++			break;
++		case GCMD_TX_DATA:
++		case GCMD_TX_DATA_CONT: {
++			uint32_t ch, total;
++			uint8_t payload[64];
++
++			if (avail < 16) return;
++			rx_peek(8, &ch, 4);
++			total = 16 + ((ch + 7) & ~7u);
++			if (ch > rx_f.len || avail < total) return;
++			if (ch <= sizeof(payload)) {
++				rx_peek(16, payload, ch);
++				parse_rpm_ack(payload, ch);
++			}
++			rx_advance(total);
++			break;
++		}
++		default:
++			rx_advance(sizeof(m));
++			break;
++		}
++	}
++
++	/*
++	 * 24 messages without emptying the ring means tail and head disagree: the
++	 * messages were mis-framed (tail drifted off a boundary) or the ring is
++	 * being filled faster than we drain. Snap tail to head and drop the rest,
++	 * otherwise the next poll re-reads the same bytes forever. Everything we
++	 * need from the handshake has already been parsed at this point.
++	 */
++	{
++		uint32_t h2 = rd32(rx_f.head);
++		if (h2 < rx_f.len) {
++			wr32(rx_f.tail, h2);
++			glink_cache_clean((uintptr_t)rx_f.tail, 4);
++		}
++	}
++}
++
++static int wait_until(int (*done)(void))
++{
++	uint64_t spin;
++	for (spin = 0; spin < SPIN_BUDGET; spin++) {
++		rx_pump();
++		if (done()) return 0;
++	}
++	return -1;
++}
++static int is_remote_open(void) { return remote_open; }
++static int is_open_ack(void)    { return open_acked; }
++
++/* Send one RPM resource request and wait for the matching "msg#" ack. */
++static int
++rpm_request(uint32_t msg_id, uint32_t state, uint32_t type, uint32_t id,
++    uint32_t key, uint32_t value)
++{
++	uint8_t pkt[48];
++	uint32_t kv[3] = { key, 4, value };
++	uint32_t rlen = 20, dlen = 12, n = 0, w;
++	uint32_t i, j;
++	uint64_t spin;
++
++	printf("SAGIT GLINK: req%u build\n", msg_id);
++
++	w = RPM_SVC_REQUEST;
++	for (i = 0; i < 4; i++) pkt[n++] = (uint8_t)(w >> (8*i));
++	w = rlen + dlen;
++	for (i = 0; i < 4; i++) pkt[n++] = (uint8_t)(w >> (8*i));
++	w = msg_id;
++	for (i = 0; i < 4; i++) pkt[n++] = (uint8_t)(w >> (8*i));
++	w = state;  /* 0 = ACTIVE, 1 = SLEEP */
++	for (i = 0; i < 4; i++) pkt[n++] = (uint8_t)(w >> (8*i));
++	w = type;
++	for (i = 0; i < 4; i++) pkt[n++] = (uint8_t)(w >> (8*i));
++	w = id;
++	for (i = 0; i < 4; i++) pkt[n++] = (uint8_t)(w >> (8*i));
++	w = dlen;
++	for (i = 0; i < 4; i++) pkt[n++] = (uint8_t)(w >> (8*i));
++	for (i = 0; i < 3; i++) {
++		w = kv[i];
++		for (j = 0; j < 4; j++) pkt[n++] = (uint8_t)(w >> (8*j));
++	}
++	{
++		struct { struct glmsg m; uint32_t chunk, left; } gh;
++		gh.m.cmd = GCMD_TX_DATA; gh.m.param1 = CHAN_LCID; gh.m.param2 = 0;
++		gh.chunk = n; gh.left = 0;
++		if (tx_write(&gh, sizeof(gh), pkt, n)) {
++			printf("SAGIT GLINK: req%u tx failed\n", msg_id);
++			return -1;
++		}
++	}
++	printf("SAGIT GLINK: req%u tx ok\n", msg_id);
++	req_acked = 0;
++	for (spin = 0; spin < SPIN_BUDGET; spin++) {
++		rx_pump();
++		if (req_acked && seen_msg_id == msg_id) return 0;
++	}
++	printf("SAGIT GLINK: req%u no ack seen=%u kind=%u\n",
++	    msg_id, seen_msg_id, g_rep ? g_rep->ack_kind : 0);
++	return -2;
++}
++
++int
++sagit_glink_ldo6_on(struct sagit_glink_report *rep)
++{
++	uint8_t *msg;
++	int rc;
++	struct { struct glmsg m; char name[32]; } open_req;
++	uint32_t nl, i;
++
++	if (rep != NULL) {
++		g_rep = rep;
++		rep->rc = -99;
++		rep->toc_magic = rep->nentries = rep->tx_len = rep->rx_len = 0;
++		rep->tx_off = rep->tx_sz = rep->rx_off = rep->rx_sz = 0;
++		rep->tx_head0 = rep->tx_tail0 = rep->rx_head0 = rep->rx_tail0 = 0;
++		rep->remote_cid = 0; rep->state = 0; rep->ack_msg_id = 0;
++		rep->ack_kind = rep->ack_err = 0;
++	} else {
++		g_rep = NULL;
++	}
++	remote_open = open_acked = req_acked = 0;
++	remote_cid = 0;
++	seen_msg_id = 0;
++	tx_f.data = rx_f.data = NULL;
++
++	msg = (uint8_t *)sagit_smem_ram_ptr(MSG_RAM_BASE);
++	if (msg == NULL)
++		return -100;
++
++	rc = glink_parse_toc(msg, rep);
++	if (rc)
++		return rc;
++	if (rep) rep->state |= SAGIT_GLINK_ST_TOC;
++	printf("SAGIT GLINK: apcs map=%d\n", glink_doorbell_init());
++
++	/*
++	 * Record what the RPM left behind, then reset our own indices to 0 --
++	 * exactly what Linux qcom_glink_rpm_probe() and U-Boot glink_rpm_connect()
++	 * do (writel(0, tx.head); writel(0, rx.tail)). Our side owns tx.head and
++	 * rx.tail; the RPM owns the other two.
++	 */
++	glink_cache_inval((uintptr_t)tx_f.tail, 8);
++	glink_cache_inval((uintptr_t)rx_f.tail, 8);
++	if (rep != NULL) {
++		rep->tx_head0 = rd32(tx_f.head);
++		rep->tx_tail0 = rd32(tx_f.tail);
++		rep->rx_head0 = rd32(rx_f.head);
++		rep->rx_tail0 = rd32(rx_f.tail);
++	}
++	wr32(tx_f.head, 0);
++	wr32(rx_f.tail, 0);
++	glink_cache_clean((uintptr_t)tx_f.tail, 8);
++	/* Breadcrumb: if the phone hangs, this is the last stage that ran. */
++	printf("SAGIT GLINK: v104 toc tx/rx=%u/%u had h=%u/%u\n",
++	    tx_f.len, rx_f.len,
++	    rep ? rep->tx_head0 : 0, rep ? rep->rx_head0 : 0);
++
++	if (send_cmd(GCMD_VERSION, GLINK_VERSION_1, 0))
++		return -4;
++	printf("SAGIT GLINK: ver sent db=%d\n",
++	    (rep && (rep->state & SAGIT_GLINK_ST_DOORBELL)) ? 1 : 0);
++	if (wait_until(is_remote_open))
++		return -5;
++	printf("SAGIT GLINK: remote open cid=%u\n", remote_cid);
++	if (rep) { rep->remote_cid = remote_cid; rep->state |= SAGIT_GLINK_ST_OPEN_REM; }
++
++	/* Acknowledge the RPM's open, and open our end of rpm_requests. */
++	if (send_cmd(GCMD_OPEN_ACK, remote_cid, 0))
++		return -6;
++	for (i = 0; i < sizeof(open_req); i++) ((uint8_t *)&open_req)[i] = 0;
++	nl = str_len(CHAN_NAME) + 1;
++	open_req.m.cmd = GCMD_OPEN;
++	open_req.m.param1 = CHAN_LCID;
++	open_req.m.param2 = nl;
++	for (i = 0; i < nl; i++) open_req.name[i] = CHAN_NAME[i];
++	/*
++	 * Length must cover the glink_msg header (8 bytes) *plus* the padded
++	 * channel name. v104 sent only the padded name length, so only the first
++	 * 8 bytes of "rpm_requests" went out and the RPM was told a truncated
++	 * name ("rpm_req").
++	 */
++	if (tx_write(&open_req, sizeof(struct glmsg) + ((nl + 7) & ~7u), NULL, 0))
++		return -7;
++	if (wait_until(is_open_ack))
++		return -8;
++	printf("SAGIT GLINK: open_ack ok\n");
++	if (rep) rep->state |= SAGIT_GLINK_ST_OPEN_ACK;
++
++	/*
++	 * The DT declares qcom,set = <0x3> on both pm8998_l6 and pm8998_l14:
++	 * that bitmask is { ACTIVE, SLEEP }, i.e. the RPM keeps a separate
++	 * voltage/enable per power state and expects BOTH to be set. v106 only
++	 * voted ACTIVE and the rails never came up, which is why the chip kept
++	 * NACKing on I2C.
++	 */
++	printf("SAGIT GLINK: voting ldo6\n");
++	if (rpm_request(1, RPM_STATE_ACTIVE, RPM_RES_LDOA, LDO6_ID, RPM_KEY_UV, LDO6_UV))
++		return -9;
++	if (rpm_request(2, RPM_STATE_ACTIVE, RPM_RES_LDOA, LDO6_ID, RPM_KEY_SWEN, 1))
++		return -10;
++	printf("SAGIT GLINK: ldo6 active acked\n");
++	(void)rpm_request(3, RPM_STATE_SLEEP, RPM_RES_LDOA, LDO6_ID, RPM_KEY_UV, LDO6_UV);
++	(void)rpm_request(4, RPM_STATE_SLEEP, RPM_RES_LDOA, LDO6_ID, RPM_KEY_SWEN, 1);
++	printf("SAGIT GLINK: ldo6 sleep done seen=%u\n", seen_msg_id);
++	if (rep) { rep->state |= SAGIT_GLINK_ST_REQ_ACK; rep->ack_msg_id = seen_msg_id; }
++
++	/* disp-supply of the incell panel (pm8998_l14), same both-state rule. */
++	printf("SAGIT GLINK: voting ldo14\n");
++	(void)rpm_request(5, RPM_STATE_ACTIVE, RPM_RES_LDOA, LDO14_ID, RPM_KEY_UV, LDO6_UV);
++	(void)rpm_request(6, RPM_STATE_ACTIVE, RPM_RES_LDOA, LDO14_ID, RPM_KEY_SWEN, 1);
++	(void)rpm_request(7, RPM_STATE_SLEEP, RPM_RES_LDOA, LDO14_ID, RPM_KEY_UV, LDO6_UV);
++	(void)rpm_request(8, RPM_STATE_SLEEP, RPM_RES_LDOA, LDO14_ID, RPM_KEY_SWEN, 1);
++	if (rep) rep->ack_msg_id = seen_msg_id;
++	printf("SAGIT GLINK: ldo14 done seen=%u\n", seen_msg_id);
++	return 0;
++}
++
++#endif /* SAGIT */
+diff --git a/bsd/dev/sagit_glink.h b/bsd/dev/sagit_glink.h
+new file mode 100644
+--- /dev/null
++++ b/bsd/dev/sagit_glink.h
+--- /dev/null
++++ b/bsd/dev/sagit_glink.h
+@@ -0,0 +1,41 @@
++/*
++ * SAGIT: G-Link over RPM message RAM, used to vote PM8998 LDO6 (touch vdd).
++ *
++ * The Synaptics S3330's vdd rail is RPM resource "ldoa":6. Linux's
++ * synaptics_dsx driver calls regulator_enable(vdd) before its first I2C read.
++ * This XNU port has no RPM driver, so implement the minimal GLINK handshake +
++ * one resource request, reading the RPM message RAM through the cached alias
++ * (sagit_smem.c) -- the physmap window does NOT cover 0x778000.
++ */
++#ifndef _BSD_DEV_SAGIT_GLINK_H_
++#define _BSD_DEV_SAGIT_GLINK_H_
++
++#include <sys/types.h>
++
++/* Result of the LDO6 voting attempt, for the panic string. */
++struct sagit_glink_report {
++	int rc;                 /* 0 = ok, negative = step that failed */
++	uint32_t toc_magic;     /* "grt0" 0x67727430 when RAM is readable */
++	uint32_t nentries;      /* TOC entries */
++	uint32_t tx_len, rx_len;/* FIFO data-region lengths */
++	uint32_t tx_off, tx_sz; /* TX FIFO TOC entry: offset / size */
++	uint32_t rx_off, rx_sz; /* RX FIFO TOC entry: offset / size */
++	uint32_t tx_head0, tx_tail0; /* TX head/tail as read before any write */
++	uint32_t rx_head0, rx_tail0; /* RX head/tail as read before any read */
++	uint16_t remote_cid;    /* channel id the RPM opened */
++	uint32_t state;         /* bitmask of handshake milestones */
++	uint32_t ack_msg_id;    /* last ack seen */
++	uint32_t ack_kind;      /* 0=none, 1="msg#" ack, 2="err" */
++	uint32_t ack_err;       /* first 4 bytes of an "err" string */
++};
++
++#define SAGIT_GLINK_ST_TOC      0x01u
++#define SAGIT_GLINK_ST_VERSION  0x02u
++#define SAGIT_GLINK_ST_OPEN_REM 0x04u
++#define SAGIT_GLINK_ST_OPEN_ACK 0x08u
++#define SAGIT_GLINK_ST_REQ_ACK  0x10u
++#define SAGIT_GLINK_ST_DOORBELL 0x20u  /* APCS IPC mapped and rung at least once */
++
++int sagit_glink_ldo6_on(struct sagit_glink_report *rep);
++
++#endif /* _BSD_DEV_SAGIT_GLINK_H_ */
+diff --git a/bsd/conf/files b/bsd/conf/files
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -105,6 +105,10 @@
+ 
+ bsd/dev/memdev.c			standard
+ bsd/dev/sagit_ufs.c			standard
++bsd/dev/sagit_i2c.c			standard
++bsd/dev/sagit_pmic.c			standard
++bsd/dev/sagit_smem.c			standard
++bsd/dev/sagit_glink.c			standard
+ bsd/dev/sagit_crypto.c			standard
+ bsd/dev/mem.c				standard
+ bsd/dev/munge.c 			optional config_requires_u32_munging
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -954,6 +954,9 @@
+ 	printf("SAGIT: inittodr done\n");
+ #endif
+ 
++	/* v152: counters exported by sagit_i2c.c (void* by design). */
++	extern void sagit_touch_snapshot(void *);
++
+ 	/* Mount the root file system. */
+ 	while (TRUE) {
+ 		int err;
+@@ -966,7 +969,41 @@
+ 		 */
+ 		{
+ 			extern int sagit_ufs_rootdev(dev_t * dev);
++			extern void sagit_i2c_touch_probe(void);
++			extern void sagit_i2c_set_stop_at(uint32_t);
+ 			dev_t ufs_dev = 0;
++
++#if defined(SAGIT)
++			/*
++			 * One-shot I2C probe, opt-in via the boot-arg
++			 * "sagit_touch=1". Every path exits through panic(), so
++			 * enabling it steals the boot until the link is proven --
++			 * which is the point: one screenshot then says exactly
++			 * which stage works.
++			 *
++			 * Uses PE_parse_boot_argn with a real destination buffer,
++			 * the same way bsd_init reads "rd" above. A bare
++			 * strstr(PE_boot_args(), ...) would not link: this kernel
++			 * declares no strstr for kernel code.
++			 */
++			int touch_probe = 0;
++			if (PE_parse_boot_argn("sagit_touch", &touch_probe,
++			    sizeof(touch_probe)) && touch_probe != 0) {
++				/*
++				 * sagit_tstop=N makes stage N panic on entry.
++				 * The board can freeze between two printf() calls
++				 * without resetting, so a screenshot alone cannot say
++				 * which stage was entered; panic() always prints.
++				 */
++				int touch_stop = 0;
++				PE_parse_boot_argn("sagit_tstop", &touch_stop,
++				    sizeof(touch_stop));
++				if (touch_stop > 0) {
++					sagit_i2c_set_stop_at((uint32_t)touch_stop);
++				}
++				sagit_i2c_touch_probe();
++			}
++#endif
+ 			if (SAGIT_UFS_PROBE == 1) {
+ 				panic("SAGIT probe 1: about to call sagit_ufs_rootdev");
+ 			}
+@@ -1003,10 +1040,33 @@
+ 		 * exactly what we need to know about the userdata partition.
+ 		 */
+ 		if (err) {
+-			panic("SAGIT: vfs_mountroot(%s) failed: %d (errno), "
+-			    "rootdev maj %d min %d",
+-			    rootdevice[0] ? rootdevice : "no rootdev", err,
+-			    major(rootdev), minor(rootdev));
++			/*
++			 * v152: the touch service has been running by now, so
++			 * report its counters here. loops>0 proves the polling
++			 * thread got scheduled; a large loops with err=0 proves
++			 * it is really talking to the controller over I2C.
++			 * A local mirror of the layout is enough because the
++			 * driver takes void*.
++			 */
++			struct sagit_touch_snap {
++				uint32_t loops;
++				uint32_t down;
++				uint32_t x;
++				uint32_t y;
++				uint32_t events;
++				uint32_t ints;
++				uint32_t errors;
++			} ts;
++
++			memset(&ts, 0, sizeof(ts));
++			sagit_touch_snapshot(&ts);
++			panic("SAGIT: mountroot(%s) err=%d dev %d/%d | "
++			    "tp loops=%d down=%d xy=%d,%d ev=%d hit=%d err=%d",
++			    rootdevice[0] ? rootdevice : "none", err,
++			    major(rootdev), minor(rootdev),
++			    (int)ts.loops, (int)ts.down,
++			    (int)ts.x, (int)ts.y,
++			    (int)ts.events, (int)ts.ints, (int)ts.errors);
+ 		}
+ #endif
+ 		if (0 == err) {
+@@ -1029,15 +1089,32 @@
+ 		printf("cannot mount root, errno = %d\n", err);
+ 	}
+ 
++	{
++		extern void IOLog(const char *, ...);
++		IOLog("SAGIT: mountroot ok, entering IOSecureBSDRoot\n");
++	}
+ 	IOSecureBSDRoot(rootdevice);
++	{
++		extern void IOLog(const char *, ...);
++		IOLog("SAGIT: IOSecureBSDRoot done\n");
++	}
+ 
+ 	mountlist.tqh_first->mnt_flag |= MNT_ROOTFS;
+ 
++	{
++		extern void IOLog(const char *, ...);
++		IOLog("SAGIT: entering VFS_ROOT\n");
++	}
+ 	bsd_init_kprintf("calling VFS_ROOT\n");
+ 	/* Get the vnode for '/'.  Set fdp->fd_fd.fd_cdir to reference it. */
+ 	if (VFS_ROOT(mountlist.tqh_first, &init_rootvnode, vfs_context_kernel())) {
+ 		panic("bsd_init: cannot find root vnode: %s", PE_boot_args());
+ 	}
++	{
++		extern void IOLog(const char *, ...);
++		IOLog("SAGIT: VFS_ROOT ok, root vnode %p\n",
++		    (void *)init_rootvnode);
++	}
+ 	(void)vnode_ref(init_rootvnode);
+ 	(void)vnode_put(init_rootvnode);
+ 
+diff --git a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
+--- a/osfmk/arm/arm_init.c
++++ b/osfmk/arm/arm_init.c
+@@ -541,6 +541,23 @@
+ 	sagit_early_mark(19, "serial_init returned");
+ 	kernel_startup_initialize_upto(STARTUP_SUB_KPRINTF);
+ 	kprintf("kprintf initialized\n");
++	/*
++	 * SAGIT DIAG (0081): what boot_args did this kernel really receive?
++	 *
++	 * The payload and the ADT both say phys base 0x100000000, size
++	 * 0xbd7c0000, but phystokv() here reported base 0x10000000 and size
++	 * 0xd7e0000. Either the pointer handed over by start.s is wrong, or the
++	 * struct was rewritten after the shim filled it in. Both the pointer and
++	 * the fields are printed so a single boot separates the two.
++	 */
++	kprintf("SAGIT BOOTARGS: p=%p rev=%u ver=%u virtBase=0x%llx "
++	    "physBase=0x%llx memSize=0x%llx memSizeActual=0x%llx topOfKernelData=0x%llx\n",
++	    (void *)args, args->Revision, args->Version,
++	    (unsigned long long)args->virtBase,
++	    (unsigned long long)args->physBase,
++	    (unsigned long long)args->memSize,
++	    (unsigned long long)args->memSizeActual,
++	    (unsigned long long)args->topOfKernelData);
+ 	sagit_early_mark(20, "kprintf startup complete");
+ 	if (serial_exists) {
+ 		sagit_early_disable();

@@ -1,0 +1,87 @@
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+index 5fee1d2..ab68411 100644
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -1445,6 +1445,13 @@ bsd_utaskbootstrap(void)
+ 	ipc_task_enable(get_threadtask(thread));
+ 	printf("SAGIT CL U7: ipc_task_enable done\n");
+ 
++#if defined(SAGIT)
++	{
++		extern void sagit_thread_pin_to_boot(thread_t);
++
++		sagit_thread_pin_to_boot(thread);
++	}
++#endif
+ 	task_clear_return_wait(get_threadtask(thread), TCRW_CLEAR_ALL_WAIT);
+ 	printf("SAGIT CL U8: task_clear_return_wait done\n");
+ 
+diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
+index 8e29586..3b963fa 100644
+--- a/osfmk/kern/sched_prim.c
++++ b/osfmk/kern/sched_prim.c
+@@ -1884,6 +1884,47 @@ thread_bind_internal(
+ 	return prev;
+ }
+ 
++#if defined(SAGIT)
++/*
++ * SAGIT: process 1's main thread ends up TH_RUN but never dispatched, so pin
++ * it to the boot processor while it is still waiting. thread_bind_internal()
++ * asserts runq == PROCESSOR_NULL, which is only true before the wakeup; it is
++ * also static to this file, hence the helper lives here.
++ */
++void
++sagit_thread_pin_to_boot(thread_t thread)
++{
++	processor_t prev = PROCESSOR_NULL;
++	processor_t now = PROCESSOR_NULL;
++	boolean_t bound = FALSE;
++	int pri = 0;
++	spl_t spl;
++
++	spl = splsched();
++	thread_lock(thread);
++	pri = thread->sched_pri;
++	if (thread->runq == PROCESSOR_NULL) {
++		prev = thread_bind_internal(thread, master_processor);
++		now = thread->bound_processor;
++		bound = TRUE;
++	}
++	thread_unlock(thread);
++	splx(spl);
++
++	/*
++	 * Console I/O is refused while interrupts are disabled:
++	 * osfmk/console/serial_console.c console_io_allowed() panics, so the
++	 * report is emitted after splx(), never inside the scheduling window.
++	 */
++	if (bound) {
++		printf("SAGIT PIN: bound to master %p (was %p), sched_pri %d\n",
++		    (void *)now, (void *)prev, pri);
++	} else {
++		printf("SAGIT PIN: already queued, left alone, sched_pri %d\n", pri);
++	}
++}
++#endif /* SAGIT */
++
+ /*
+  * thread_vm_bind_group_add:
+  *
+diff --git a/osfmk/kern/thread.c b/osfmk/kern/thread.c
+index 9ac9844..44f555d 100644
+--- a/osfmk/kern/thread.c
++++ b/osfmk/kern/thread.c
+@@ -1782,6 +1782,12 @@ sagit_thread_report(thread_t thread, const char *where)
+ 	printf("SAGIT %s: thread %p state 0x%x susp %d started %d ev 0x%llx\n",
+ 	    where, (void *)thread, thread->state, thread->suspend_count,
+ 	    thread->started, (unsigned long long)thread->wait_event);
++	printf("SAGIT %s: runq %p last_cpu %p bound %p sched_pri %d base_pri %d\n",
++	    where, (void *)thread->runq, (void *)thread->last_processor,
++	    (void *)thread->bound_processor, thread->sched_pri,
++	    thread->base_pri);
++	printf("SAGIT %s: cpus %u avail %u\n", where, processor_count,
++	    processor_avail_count);
+ 
+ 	if (thread->suspend_count > 0) {
+ 		printf("SAGIT %s: thread was held, resuming\n", where);

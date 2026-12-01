@@ -1,0 +1,23 @@
+diff --git a/bsd/kern/ubc_subr.c b/bsd/kern/ubc_subr.c
+index 36f0cb4..58b989a 100644
+--- a/bsd/kern/ubc_subr.c
++++ b/bsd/kern/ubc_subr.c
+@@ -4278,6 +4278,18 @@ accelerate_entitlement_queries(
+ {
+ 	kern_return_t ret = KERN_NOT_SUPPORTED;
+ 
++	/*
++	 * SAGIT: this port runs without the AMFI kext, so the bridge pointer is
++	 * still NULL here.  Dereferencing it faults at offsetof(amfi_t,
++	 * OSEntitlements.adjustContextWithoutMonitor) -- the data abort seen while
++	 * launchd is first exec'd (far 0x1a0, esr 0x96000007).  With no bridge
++	 * there is nothing to accelerate, and csb_entitlements stays NULL, which
++	 * is the same degraded state 0015 relies on for the runtime trust cache.
++	 */
++	if (amfi == NULL) {
++		return 0;
++	}
++
+ #if CODE_SIGNING_MONITOR
+ 	CEQueryContext_t ce_ctx = NULL;
+ 	const char *signing_id = NULL;

@@ -1,0 +1,235 @@
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+index ab68411..19102c8 100644
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -1455,6 +1455,14 @@ bsd_utaskbootstrap(void)
+ 	task_clear_return_wait(get_threadtask(thread), TCRW_CLEAR_ALL_WAIT);
+ 	printf("SAGIT CL U8: task_clear_return_wait done\n");
+ 
++#if defined(SAGIT)
++	{
++		extern void sagit_cpu_dump(void);
++
++		sagit_cpu_dump();
++	}
++#endif
++
+ #if defined(SAGIT)
+ 	{
+ 		extern void sagit_thread_report(thread_t, const char *);
+diff --git a/iokit/Kernel/arm/SweetCPU.cpp b/iokit/Kernel/arm/SweetCPU.cpp
+index a84b202..12f6763 100644
+--- a/iokit/Kernel/arm/SweetCPU.cpp
++++ b/iokit/Kernel/arm/SweetCPU.cpp
+@@ -24,6 +24,64 @@
+  */
+ extern unsigned int LowResetVectorBase;
+ extern vm_offset_t ml_static_vtop(vm_offset_t);
++
++
++/*
++* SAGIT secondary-CPU bring-up state. Each field is written by the CPU it
++* describes; sagit_cpu_dump() prints the whole picture from bsd_utaskbootstrap
++* so it stays on the last screen instead of scrolling away.
++*/
++#define SAGIT_MAX_CPU_STATUS 8
++
++struct sagit_cpu_status {
++	uint32_t seen;
++	uint32_t matched;
++	int32_t  reg_rc;
++	uint32_t psci_called;
++	uint64_t psci_rc;
++	uint64_t entry;
++	int32_t  start_rc;
++	uint32_t start_state;
++	uint32_t initcpu;
++};
++
++static struct sagit_cpu_status sagit_cpu_status[SAGIT_MAX_CPU_STATUS];
++
++/* osfmk/arm64/start.s: written by the released core while the MMU is off. */
++extern volatile uint32_t sagit_secondary_stage;
++
++/* kern/processor.h hides the scheduler counters behind MACH_KERNEL_PRIVATE. */
++extern uint32_t processor_avail_count;
++
++static struct sagit_cpu_status *
++sagit_cpu_slot(unsigned int cpu)
++{
++	return (cpu < SAGIT_MAX_CPU_STATUS) ? &sagit_cpu_status[cpu] : NULL;
++}
++
++/*
++* Called from bsd/kern/bsd_init.c, so it needs C linkage: without this the
++* definition gets C++ mangling and the C caller fails at link time.
++*/
++extern "C" void
++sagit_cpu_dump(void)
++{
++	IOLog("SAGIT CPUS: processors %d avail %d, secondaries reached stage %u\n",
++		processor_count, processor_avail_count, sagit_secondary_stage);
++
++	for (unsigned int i = 0; i < SAGIT_MAX_CPU_STATUS; i++) {
++		struct sagit_cpu_status *st = &sagit_cpu_status[i];
++
++		if (st->seen == 0) {
++			continue;
++		}
++		IOLog("SAGIT CPU%u: seen %u matched %u reg %d psci %u rc 0x%llx "
++			"entry 0x%llx start %d state %u init %u\n",
++			i, st->seen, st->matched, st->reg_rc, st->psci_called,
++			st->psci_rc, st->entry, st->start_rc, st->start_state,
++			st->initcpu);
++	}
++}
+ #endif
+ 
+ class SweetCPU : public IOCPU {
+@@ -51,6 +109,16 @@ SweetCPU::start(IOService *provider)
+ 	OSNumber *logical = OSDynamicCast(OSNumber, provider->getProperty("logical-cpu-id"));
+ 	OSData *reg = OSDynamicCast(OSData, provider->getProperty("reg"));
+ 	const ml_topology_cpu_t *cpu = NULL;
++	struct sagit_cpu_status *st = NULL;
++
++	if (logical != NULL) {
++		st = sagit_cpu_slot(logical->unsigned32BitValue());
++		if (st != NULL) {
++			st->seen = 1;
++			st->reg_rc = -1;
++			st->start_rc = -1;
++		}
++	}
+ 
+ 	if (logical == NULL || reg == NULL || reg->getLength() != sizeof(uint32_t)) {
+ 		return false;
+@@ -68,6 +136,9 @@ SweetCPU::start(IOService *provider)
+ 	if (cpu == NULL) {
+ 		return false;
+ 	}
++	if (st != NULL) {
++		st->matched = 1;
++	}
+ 
+ #if defined(SAGIT)
+ 	/*
+@@ -110,6 +181,9 @@ SweetCPU::start(IOService *provider)
+ 	info.l3_cache_size = cpu->l3_cache_size;
+ 	perfmon_interrupt_handler_func pmi_handler = NULL;
+ 	kern_return_t result = ml_processor_register(&info, &machProcessor, &ipi_handler, &pmi_handler);
++	if (st != NULL) {
++		st->reg_rc = result;
++	}
+ 	if (result != KERN_SUCCESS) {
+ 		panic("SAGIT CPU: ml_processor_register failed: %d", result);
+ 	}
+@@ -127,6 +201,10 @@ SweetCPU::start(IOService *provider)
+ 		IOLog("SAGIT CPU: starting secondary cpu %u (mpidr 0x%x)\n",
+ 		    cpu->cpu_id, cpu->phys_id);
+ 		result = processor_start(machProcessor);
++		if (st != NULL) {
++			st->start_rc = result;
++			st->start_state = (uint32_t)getCPUState();
++		}
+ 		IOLog("SAGIT CPU: secondary cpu %u processor_start -> %d state %d\n",
+ 		    cpu->cpu_id, result, (int)getCPUState());
+ 		registerService();
+@@ -160,8 +238,20 @@ SweetCPU::free(void)
+ void
+ SweetCPU::initCPU(bool boot)
+ {
++	struct sagit_cpu_status *st = sagit_cpu_slot(getCPUNumber());
++
++	if (st != NULL) {
++		st->initcpu = 1;
++	}
+ 	if (!boot) {
+-		panic("SAGIT CPU: resume is not implemented");
++		/*
++		 * Secondary core. There is no resume state to restore, and the SGI
++		 * self-test below validates the boot CPU's IPI path -- a fresh core
++		 * would just spin there until its deadline.
++		 */
++		ml_broadcast_cpu_event(CPU_BOOTED, getCPUNumber());
++		setCPUState(kIOCPUStateRunning);
++		return;
+ 	}
+ 	assert(cpu_number() == (int)getCPUNumber());
+ 	assert(ml_get_interrupts_enabled());
+@@ -262,6 +352,7 @@ SweetCPU::startCPU(vm_offset_t start_paddr __unused, vm_offset_t arg_paddr)
+ {
+ 	/* Enter at the reset vector, not at start_cpu: it builds x20/x21 itself. */
+ 	uint64_t entry = (uint64_t)ml_static_vtop((vm_offset_t)&LowResetVectorBase);
++	struct sagit_cpu_status *st = sagit_cpu_slot(getCPUNumber());
+ 	uint64_t rc;
+ 
+ 	rc = sagit_psci_smc(SAGIT_PSCI_CPU_ON_64, physId, entry,
+@@ -276,6 +367,11 @@ SweetCPU::startCPU(vm_offset_t start_paddr __unused, vm_offset_t arg_paddr)
+ 		IOLog("SAGIT CPU: PSCI CPU_ON(32) cpu %u -> 0x%llx\n",
+ 		    getCPUNumber(), rc);
+ 	}
++	if (st != NULL) {
++		st->psci_called = 1;
++		st->entry = entry;
++		st->psci_rc = rc;
++	}
+ 	if (rc == SAGIT_PSCI_ALREADY_ON) {
+ 		panic("SAGIT CPU: cpu %u already on, cannot redirect it",
+ 		    getCPUNumber());
+diff --git a/osfmk/arm64/start.s b/osfmk/arm64/start.s
+index 2b618d9..35616ba 100644
+--- a/osfmk/arm64/start.s
++++ b/osfmk/arm64/start.s
+@@ -130,6 +130,13 @@ LEXT(reset_vector)
+ 	msr		OSLAR_EL1, xzr
+ 	msr		DAIFSet, #(DAIFSC_ALL)				// Disable all interrupts
+ 
++	// SAGIT: tell the boot CPU how far this core got. MMU off, so the
++	// address below is physical and the store bypasses the caches.
++	adrp	x16, EXT(sagit_secondary_stage)@page
++	add	x16, x16, EXT(sagit_secondary_stage)@pageoff
++	mov	w17, #1
++	str	w17, [x16]
++
+ #if !(defined(KERNEL_INTEGRITY_KTRR) || defined(KERNEL_INTEGRITY_CTRR))
+ 	// Set low reset vector before attempting any loads
+ 	adrp    x0, EXT(LowExceptionVectorBase)@page
+@@ -162,6 +169,12 @@ Lnext_cpu_data_entry:
+ 	b.eq	Lskip_cpu_reset_handler				// Not found
+ 	b		Lcheck_cpu_data_entry	// loop
+ Lfound_cpu_data_entry:
++	// SAGIT: tell the boot CPU how far this core got. MMU off, so the
++	// address below is physical and the store bypasses the caches.
++	adrp	x16, EXT(sagit_secondary_stage)@page
++	add	x16, x16, EXT(sagit_secondary_stage)@pageoff
++	mov	w17, #2
++	str	w17, [x16]
+ 	adrp	x20, EXT(const_boot_args)@page
+ 	add		x20, x20, EXT(const_boot_args)@pageoff
+ 	ldr		x0, [x21, CPU_RESET_HANDLER]		// Call CPU reset handler
+@@ -191,6 +204,12 @@ Lfound_cpu_data_entry:
+ 	msr		TPIDR_EL1, x13
+ #endif /* __ARM_KERNEL_PROTECT__ */
+ 
++	// SAGIT: tell the boot CPU how far this core got. MMU off, so the
++	// address below is physical and the store bypasses the caches.
++	adrp	x16, EXT(sagit_secondary_stage)@page
++	add	x16, x16, EXT(sagit_secondary_stage)@pageoff
++	mov	w17, #3
++	str	w17, [x16]
+ 	blr		x0
+ Lskip_cpu_reset_handler:
+ 	b		.									// Hang if the handler is NULL or returns
+@@ -209,6 +228,12 @@ LEXT(SleepToken)
+ 	.globl  EXT(ResetHandlerData)
+ LEXT(ResetHandlerData)
+ 	.space  (rhdSize_NUM),0		// (filled with 0s)
++
++	.section __DATA,__data
++	.align	6
++	.globl	EXT(sagit_secondary_stage)
++LEXT(sagit_secondary_stage)
++	.space	64, 0
+ 	.text
+ 
+ 
