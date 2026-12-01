@@ -8,3 +8,5 @@ SAGIT SKIP CACHE INTEGRITY
 SAGIT MP: enter
 SAGIT PF: open
 SAGIT DIAG:
+SAGIT DIAG: ===== BEGIN =====
+sagit_diag_park

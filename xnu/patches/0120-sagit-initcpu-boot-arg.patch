@@ -1,0 +1,61 @@
+diff --git a/iokit/Kernel/arm/SweetCPU.cpp b/iokit/Kernel/arm/SweetCPU.cpp
+index 365dde3..049cb25 100644
+--- a/iokit/Kernel/arm/SweetCPU.cpp
++++ b/iokit/Kernel/arm/SweetCPU.cpp
+@@ -43,6 +43,7 @@ struct sagit_cpu_status {
+ 	int32_t  start_rc;
+ 	uint32_t start_state;
+ 	uint32_t initcpu;
++	uint32_t bootb;             /* raw initCPU(boot) argument */
+ 	uint32_t step;              /* waypoint reached, see the notes below */
+ 	uint32_t cpu_id;            /* topology entry this nub matched */
+ 	uint32_t boot_id;           /* topology->boot_cpu->cpu_id */
+@@ -128,9 +129,9 @@ sagit_cpu_dump(void)
+ 			st->psci_called, st->psci_rc, st->entry, st->start_rc,
+ 			st->start_state, st->initcpu);
+ 		IOLog("SAGIT CPU%u: cpu_id %u boot_id %u logical 0x%x reg 0x%x "
+-			"pstart %u pflag %u\n",
++			"pstart %u pflag %u bootb %u\n",
+ 			i, st->cpu_id, st->boot_id, st->logical, st->reg_val,
+-			sagit_pstart_step[i], sagit_pstart_flags[i]);
++			sagit_pstart_step[i], sagit_pstart_flags[i], st->bootb);
+ 	}
+ }
+ #endif
+@@ -308,16 +309,32 @@ SweetCPU::free(void)
+ void
+ SweetCPU::initCPU(bool boot)
+ {
++	const ml_topology_info_t *topology = ml_get_topology_info();
+ 	struct sagit_cpu_status *st = sagit_cpu_slot(getCPUNumber());
++	boolean_t is_boot_cpu;
+ 
+ 	if (st != NULL) {
+ 		st->initcpu = 1;
++		st->bootb = boot ? 1 : 0;
+ 	}
+-	if (!boot) {
++
++	/*
++	 * "boot" does not mean "I am the boot CPU": cpu_machine_init() derives it
++	 * as !(cpu_flags & StartedState), and that flag is only set after a CPU has
++	 * been through initCPU once.  A freshly released secondary therefore
++	 * arrives here with boot == TRUE -- v176 panicked on cpu 1 at the interrupt
++	 * assert below for exactly that reason.
++	 *
++	 * Boot-CPU-only work is gated on the topology instead of the flag.
++	 */
++	is_boot_cpu = (topology->boot_cpu == NULL) ||
++		    (getCPUNumber() == topology->boot_cpu->cpu_id);
++
++	if (!is_boot_cpu) {
+ 		/*
+-		 * Secondary core. There is no resume state to restore, and the SGI
+-		 * self-test below validates the boot CPU's IPI path -- a fresh core
+-		 * would just spin there until its deadline.
++		 * Secondary core.  Interrupts are still masked here by design --
++		 * cpu_machine_init() calls ml_init_interrupt() only after this returns --
++		 * so nothing on this path may touch the console.
+ 		 */
+ 		ml_broadcast_cpu_event(CPU_BOOTED, getCPUNumber());
+ 		setCPUState(kIOCPUStateRunning);

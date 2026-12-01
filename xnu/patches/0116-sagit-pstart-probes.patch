@@ -1,0 +1,152 @@
+diff --git a/iokit/Kernel/arm/SweetCPU.cpp b/iokit/Kernel/arm/SweetCPU.cpp
+index 29ecdb2..6c99a71 100644
+--- a/iokit/Kernel/arm/SweetCPU.cpp
++++ b/iokit/Kernel/arm/SweetCPU.cpp
+@@ -58,6 +58,11 @@ extern volatile uint32_t sagit_secondary_stage;
+ /* kern/processor.h hides the scheduler counters behind MACH_KERNEL_PRIVATE. */
+ extern uint32_t processor_avail_count;
+ 
++/* osfmk/kern/processor.c: last waypoint reached in processor_startup(). */
++extern "C" {
++extern uint32_t sagit_pstart_step[8];
++}
++
+ static struct sagit_cpu_status *
+ sagit_cpu_slot(unsigned int cpu)
+ {
+@@ -85,8 +90,10 @@ sagit_cpu_dump(void)
+ 			i, st->step, st->seen, st->matched, st->reg_rc,
+ 			st->psci_called, st->psci_rc, st->entry, st->start_rc,
+ 			st->start_state, st->initcpu);
+-		IOLog("SAGIT CPU%u: cpu_id %u boot_id %u logical 0x%x reg 0x%x\n",
+-			i, st->cpu_id, st->boot_id, st->logical, st->reg_val);
++		IOLog("SAGIT CPU%u: cpu_id %u boot_id %u logical 0x%x reg 0x%x "
++			"pstart %u\n",
++			i, st->cpu_id, st->boot_id, st->logical, st->reg_val,
++			sagit_pstart_step[i]);
+ 	}
+ }
+ #endif
+diff --git a/osfmk/kern/processor.c b/osfmk/kern/processor.c
+index aad9f3b..6bc78a1 100644
+--- a/osfmk/kern/processor.c
++++ b/osfmk/kern/processor.c
+@@ -772,6 +772,24 @@ processor_wait_for_start(processor_t processor)
+ LCK_GRP_DECLARE(processor_updown_grp, "processor_updown");
+ LCK_MTX_DECLARE(processor_updown_lock, &processor_updown_grp);
+ 
++#if defined(SAGIT)
++/*
++ * SAGIT: last waypoint reached inside processor_startup(), per CPU.  Plain
++ * stores only -- several of these points run with interrupts masked, where
++ * console output panics.  Read back by sagit_cpu_dump() in SweetCPU.cpp.
++ */
++#define SAGIT_PS_MAX_CPU 8
++uint32_t sagit_pstart_step[SAGIT_PS_MAX_CPU];
++#define SAGIT_PS_STEP(n) \
++	do { \
++		if ((processor->cpu_id) < SAGIT_PS_MAX_CPU) { \
++			sagit_pstart_step[processor->cpu_id] = (n); \
++		} \
++	} while (0)
++#else
++#define SAGIT_PS_STEP(n) do {} while (0)
++#endif /* SAGIT */
++
+ static kern_return_t
+ processor_startup(
+ 	processor_t                     processor,
+@@ -811,10 +829,13 @@ processor_startup(
+ 		return result;
+ 	}
+ 
++	SAGIT_PS_STEP(1);
++
+ 	bool scheduler_disable = false;
+ 
+ 	if ((processor->processor_primary != processor) && (sched_enable_smt == 0)) {
+ 		if (cpu_can_exit(processor->cpu_id)) {
++			SAGIT_PS_STEP(20);
+ 			lck_mtx_unlock(&processor_updown_lock);
+ 			return KERN_SUCCESS;
+ 		}
+@@ -825,6 +846,8 @@ processor_startup(
+ 		scheduler_disable = true;
+ 	}
+ 
++	SAGIT_PS_STEP(2);
++
+ 	s = splsched();
+ 	pset = processor->processor_set;
+ 	pset_lock(pset);
+@@ -838,6 +861,7 @@ processor_startup(
+ 		pset_unlock(pset);
+ 		splx(s);
+ 
++		SAGIT_PS_STEP(21);
+ 		processor_wait_for_start(processor);
+ 
+ 		lck_mtx_unlock(&processor_updown_lock);
+@@ -848,6 +872,7 @@ processor_startup(
+ 		pset_unlock(pset);
+ 		splx(s);
+ 
++		SAGIT_PS_STEP(22);
+ 		lck_mtx_unlock(&processor_updown_lock);
+ 		return KERN_FAILURE;
+ 	}
+@@ -857,12 +882,15 @@ processor_startup(
+ 	pset_unlock(pset);
+ 	splx(s);
+ 
++	SAGIT_PS_STEP(3);
++
+ 	/*
+ 	 *	Create the idle processor thread.
+ 	 */
+ 	if (processor->idle_thread == THREAD_NULL) {
+ 		result = idle_thread_create(processor);
+ 		if (result != KERN_SUCCESS) {
++			SAGIT_PS_STEP(23);
+ 			s = splsched();
+ 			pset_lock(pset);
+ 			pset_update_processor_state(pset, processor, PROCESSOR_OFF_LINE);
+@@ -874,6 +902,8 @@ processor_startup(
+ 		}
+ 	}
+ 
++	SAGIT_PS_STEP(4);
++
+ 	/*
+ 	 *	If there is no active thread, the processor
+ 	 *	has never been started.  Create a dedicated
+@@ -883,6 +913,7 @@ processor_startup(
+ 	    processor->startup_thread == THREAD_NULL) {
+ 		result = kernel_thread_create(processor_start_thread, NULL, MAXPRI_KERNEL, &thread);
+ 		if (result != KERN_SUCCESS) {
++			SAGIT_PS_STEP(24);
+ 			s = splsched();
+ 			pset_lock(pset);
+ 			pset_update_processor_state(pset, processor, PROCESSOR_OFF_LINE);
+@@ -905,14 +936,21 @@ processor_startup(
+ 		thread_deallocate(thread);
+ 	}
+ 
++	SAGIT_PS_STEP(5);
++
+ 	if (processor->processor_self == IP_NULL) {
+ 		ipc_processor_init(processor);
+ 	}
+ 
++	SAGIT_PS_STEP(6);
++
+ 	ml_cpu_power_enable(processor->cpu_id);
+ 	ml_cpu_begin_state_transition(processor->cpu_id);
+ 	ml_broadcast_cpu_event(CPU_BOOT_REQUESTED, processor->cpu_id);
++
++	SAGIT_PS_STEP(7);
+ 	result = cpu_start(processor->cpu_id);
++	SAGIT_PS_STEP(8);
+ #if defined (__arm__) || defined (__arm64__)
+ 	assert(result == KERN_SUCCESS);
+ #else
