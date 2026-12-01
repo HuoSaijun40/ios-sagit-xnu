@@ -1,0 +1,38 @@
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+index 37964ae..3270e06 100644
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -1410,6 +1410,33 @@ bsdinit_task(void)
+ 			vnode_put(pf_vp);
+ 		}
+ 	}
++
++		/*
++		 * SAGIT: dyld opens the cache *directory* and then opens
++		 * dyld_shared_cache_arm64 relative to that fd.  A plain lookup can
++		 * succeed while open() still fails (VNOP_OPEN or authorization), and
++		 * dyld reports that case silently: it only logs when the file was
++		 * found but then rejected.  Perform the same two opens the kernel way
++		 * so the console tells us which one dyld is failing on.
++		 */
++		{
++			static const char * const sagit_open_paths[] = {
++				"/System/Library/Caches/com.apple.dyld",
++				"/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64",
++			};
++			unsigned int oi;
++
++			for (oi = 0; oi < sizeof(sagit_open_paths) / sizeof(sagit_open_paths[0]); oi++) {
++				vnode_t ovp = NULLVP;
++				int oerr = vnode_open(sagit_open_paths[oi], 0, 0, 0, &ovp, pf_ctx);
++
++				printf("SAGIT PF: open %s -> %d\n", sagit_open_paths[oi], oerr);
++				if (oerr == 0 && ovp != NULLVP) {
++					vnode_close(ovp, 0, pf_ctx);
++				}
++			}
++		}
++
+ 	printf("SAGIT PF: END\n");
+ 	{
+ 		/*
