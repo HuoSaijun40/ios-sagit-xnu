@@ -180,6 +180,59 @@ jobs:
           echo "all HFS sources listed by 0052 are present"
           ls dxb/patches
 
+      - name: Dry-run the patch series
+        # dxb/build.sh applies patches with `git apply --check` + `git apply`
+        # and, on failure, only warns ("Skipping patch ...") -- the build then
+        # succeeds with that patch silently missing.  0123 hit exactly this:
+        # written against an imagined context, skipped without a word, and the
+        # uploaded kernel had no probe in it.  Replay the series against a
+        # throwaway copy with the same tool and fail here instead, before the
+        # ten-minute compile.
+        run: |
+          set -euo pipefail
+          T=$(mktemp -d)
+          # Copy the source without .git: git apply does not need a repository
+          # and the clone's objects are the bulk of the tree.
+          mkdir -p "$T/xnu"
+          (cd dxb/xnu && tar cf - --exclude=.git .) | (cd "$T/xnu" && tar xf -)
+          cd "$T/xnu"
+          # Mirror the sed edits build.sh does before it touches patches: a few
+          # of ours are cut against those edited lines, so skipping them here
+          # would produce false mismatches.
+          sed -i '' 's|^AVAILABILITY_PL="${SDKROOT}/${DRIVERKITROOT}|AVAILABILITY_PL="${FAKEROOT_DIR}|g' bsd/sys/make_symbol_aliasing.sh
+          sed -i '' 's|^#include.*BSD.xcconfig.*||g' libsyscall/Libsyscall.xcconfig
+          sed -i '' 's|^LDFLAGS_KERNEL_SDK\t= -L$(SDKROOT).*|LDFLAGS_KERNEL_SDK\t= -L$(FAKEROOT_DIR)/usr/local/lib/kernel -lfirehose_kernel|g' makedefs/MakeInc.def
+          sed -i '' 's|^\(INCFLAGS_SDK[[:space:]]*=\) -I$(SDKROOT)/usr/local/include/\(kernel\)\{0,1\}|\1 -I$(FAKEROOT_DIR)/usr/local/include/kernel|' makedefs/MakeInc.def
+          sed -i '' 's|export MIG := $(shell $(XCRUN) -sdk $(SDKROOT) -find mig)|export MIG := $(shell find $(FAKEROOT_DIR) -name "mig")|g' makedefs/MakeInc.cmd
+          sed -i '' 's|export MIGCOM := $(shell $(XCRUN) -sdk $(SDKROOT) -find migcom)|export MIGCOM := $(shell find $(FAKEROOT_DIR) -name "migcom")|g' makedefs/MakeInc.cmd
+          # dxb/xnu was already staged with the vendored HFS sources and the
+          # hfs_iokit.h guard by the previous step, so the copy carries them.
+          rc=0
+          n_ok=0
+          for p in "$GITHUB_WORKSPACE"/dxb/patches/*.patch; do
+            [ -e "$p" ] || continue
+            if out=$(git apply --check "$p" 2>&1); then
+              git apply "$p"
+              n_ok=$((n_ok + 1))
+            else
+              b=$(basename "$p")
+              case "$b" in
+                [0-9][0-9][0-9][0-9]-*)
+                  echo "::error::$b no longer applies to the cloned xnu -- the build would skip it silently"
+                  echo "$out" | head -5
+                  rc=1
+                  ;;
+                *)
+                  echo "skip (upstream/dxb own): $b"
+                  ;;
+              esac
+            fi
+          done
+          cd /
+          rm -rf "$T"
+          echo "applied $n_ok patch(es)"
+          [ "$rc" -eq 0 ] || { echo "::error::our patch series is stale -- fix the patch, not the phone"; exit 1; }
+
       - name: Deps
         run: |
           brew install jq gum bash cmake ninja
@@ -342,6 +395,41 @@ jobs:
           cp -R dxb/fakeroot/System/Library/Kernels/. out/ 2>/dev/null || true
           ls -la out
           (cd out && shasum -a 256 kernel.* > SHA256SUMS) || true
+
+      - name: Verify the patch series landed in the binary
+        # build.sh tolerates "Skipping patch ... patch does not apply" so a
+        # re-run over an already-patched tree works; the side effect is that a
+        # genuinely broken patch is skipped silently and the kernel still
+        # builds.  That is exactly how 0123 shipped a probe-less kernel once.
+        # Two independent checks: no reject files anywhere in the tree, and
+        # every format string listed in required-markers.txt present in the
+        # final binary.  Fail the job, not the phone.
+        if: always()
+        run: |
+          set -euo pipefail
+          # Reject files are a useful smoke signal but NOT a hard failure: some
+          # patches intentionally "create" a file we pre-stage from vendor/,
+          # and patch reports that as a skip.  Warn, then verify for real.
+          rej=$(find dxb/xnu -name '*.rej' 2>/dev/null || true)
+          if [ -n "$rej" ]; then
+            echo "::warning::patch rejects left behind (inspect if a marker is missing):"
+            echo "$rej"
+          fi
+          [ -f xnu/required-markers.txt ] || { echo "no required-markers.txt, skipping"; exit 0; }
+          K=$(ls out/kernel.* 2>/dev/null | head -1)
+          [ -n "$K" ] || { echo "::error::no kernel in out/"; exit 1; }
+          echo "checking $K"
+          miss=0
+          while IFS= read -r s; do
+            [ -n "$s" ] || continue
+            if grep -qaF -- "$s" "$K"; then
+              echo "ok   $s"
+            else
+              echo "::error::marker missing from the kernel: $s"
+              miss=$((miss + 1))
+            fi
+          done < xnu/required-markers.txt
+          [ "$miss" -eq 0 ] || { echo "::error::$miss required marker(s) missing -- a patch was skipped"; exit 1; }
 
       - uses: actions/upload-artifact@v4
         if: always()
