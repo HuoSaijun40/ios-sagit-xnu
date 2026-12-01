@@ -1,0 +1,43 @@
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+index 1072ee3..803146b 100644
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -1364,6 +1364,10 @@ bsdinit_task(void)
+ 			"/System/Cryptexes/OS/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64",
+ 			"/usr/lib/dyld",
+ 			"/sbin/launchd",
++			"/System/Library/dyld",
++			"/System/Library/dyld/dyld_shared_cache_arm64",
++			"/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64e",
++			"/private/preboot",
+ 		};
+ 		vfs_context_t pf_ctx = vfs_context_kernel();
+ 		unsigned int pf_i;
+@@ -1406,6 +1410,27 @@ bsdinit_task(void)
+ 			vnode_put(pf_vp);
+ 		}
+ 	}
++	printf("SAGIT PF: END
++");
++	{
++		/*
++		 * SAGIT: the SAGIT PF table above is printed right before launchd is
++		 * exec'd, and launchd immediately floods the console with its own
++		 * logging, so the table scrolls away before anyone can read it.
++		 * Booting with sagit_probe_only=1 parks the kernel here so the table
++		 * is the last thing on screen.  It never returns; that is the point.
++		 */
++		int sagit_probe_only = 0;
++
++		if (PE_parse_boot_argn("sagit_probe_only", &sagit_probe_only,
++		    sizeof(sagit_probe_only)) && sagit_probe_only != 0) {
++			printf("SAGIT PF: probe-only mode, parking before load_init_program
++");
++			for (;;) {
++				__asm__ __volatile__("nop");
++			}
++		}
++	}
+ 	load_init_program(p);
+ 	lock_trace = 1;
+ }
