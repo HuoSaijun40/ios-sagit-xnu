@@ -1,5 +1,5 @@
 diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
-index 1072ee3..803146b 100644
+index 1072ee3..37964ae 100644
 --- a/bsd/kern/bsd_init.c
 +++ b/bsd/kern/bsd_init.c
 @@ -1364,6 +1364,10 @@ bsdinit_task(void)
@@ -13,28 +13,26 @@ index 1072ee3..803146b 100644
  		};
  		vfs_context_t pf_ctx = vfs_context_kernel();
  		unsigned int pf_i;
-@@ -1406,6 +1410,27 @@ bsdinit_task(void)
+@@ -1406,6 +1410,25 @@ bsdinit_task(void)
  			vnode_put(pf_vp);
  		}
  	}
-+	printf("SAGIT PF: END
-+");
++	printf("SAGIT PF: END\n");
 +	{
 +		/*
-+		 * SAGIT: the SAGIT PF table above is printed right before launchd is
-+		 * exec'd, and launchd immediately floods the console with its own
-+		 * logging, so the table scrolls away before anyone can read it.
-+		 * Booting with sagit_probe_only=1 parks the kernel here so the table
-+		 * is the last thing on screen.  It never returns; that is the point.
++		 * SAGIT: the table above is printed right before launchd is exec'd,
++		 * and launchd immediately floods the console with its own logging,
++		 * so the table scrolls away before anyone can read it.  Booting with
++		 * sagit_probe_only=1 parks the kernel here so the table stays on
++		 * screen.  It never returns; that is the point.
 +		 */
 +		int sagit_probe_only = 0;
 +
 +		if (PE_parse_boot_argn("sagit_probe_only", &sagit_probe_only,
 +		    sizeof(sagit_probe_only)) && sagit_probe_only != 0) {
-+			printf("SAGIT PF: probe-only mode, parking before load_init_program
-+");
++			printf("SAGIT PF: probe-only mode, parking before load_init_program\n");
 +			for (;;) {
-+				__asm__ __volatile__("nop");
++				__asm__ __volatile__ ("nop");
 +			}
 +		}
 +	}
