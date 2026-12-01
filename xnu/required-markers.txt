@@ -4,3 +4,4 @@ bootb %u
 SAGIT PF:
 sagit_probe_only
 SAGIT PF: END
+SAGIT SKIP CACHE INTEGRITY
