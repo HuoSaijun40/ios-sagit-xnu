@@ -10,3 +10,4 @@ SAGIT PF: open
 SAGIT DIAG:
 SAGIT DIAG: ===== BEGIN =====
 sagit_diag_park
+SAGIT DIAG: %s magic=

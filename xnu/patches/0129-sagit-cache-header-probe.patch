@@ -1,0 +1,144 @@
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+index ffa209f..48338c9 100644
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -2017,6 +2017,116 @@ netboot_root(void)
+ #endif
+ 
+ #if defined(SAGIT)
++/*
++ * SAGIT: dyld maps the main cache plus every subcache listed in its
++ * subCacheArray, and a missing or unreadable subcache makes it give up with no
++ * message at all -- which is the same silent path described above.  Print the
++ * size of each subcache it might want, so a missing one is obvious.
++ */
++static const char * const sagit_subcache_paths[] = {
++	"/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64.01",
++	"/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64.02",
++	"/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64.03",
++	"/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64.04",
++	"/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64.05",
++	"/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64.06",
++	"/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64.07",
++	"/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64.08",
++};
++
++static long long
++sagit_cache_file_size(const char *path)
++{
++	vfs_context_t ctx = vfs_context_kernel();
++	vnode_t vp = NULLVP;
++	struct vnode_attr va;
++	long long len = -1;
++
++	if (vnode_lookup(path, 0, &vp, ctx) != 0 || vp == NULLVP) {
++		return -1;
++	}
++	VATTR_INIT(&va);
++	VATTR_WANTED(&va, va_data_size);
++	if (vnode_getattr(vp, &va, ctx) == 0) {
++		len = (long long)va.va_data_size;
++	}
++	vnode_put(vp);
++	return len;
++}
++
++/*
++ * SAGIT: dyld rejected the cache with "dyld cache '(null)' not loaded:
++ * (null)" -- no path, no reason.  That is what it prints when a *subcache*
++ * preflight fails, because mapSplitCacheSystemWide() returns false without
++ * copying the subcache's errorMessage up into the caller's results.  Re-run
++ * dyld's own header checks here and print the raw numbers instead.
++ *
++ * Offsets are from dyld_cache_header, which is append-only: magic[16], then
++ * mappingOffset/mappingCount at 0x10/0x14, codeSignatureOffset/Size at
++ * 0x28/0x30, platform at 0xd8.  A mapping entry is
++ * { address, size, fileOffset, maxProt, initProt }, i.e. five 8-byte fields,
++ * so maxProt sits at +24 and initProt at +28.
++ */
++static void
++sagit_probe_cache_header(const char *tag, const char *path)
++{
++	vfs_context_t ctx = vfs_context_kernel();
++	vnode_t vp = NULLVP;
++	struct vnode_attr va;
++	static uint8_t sagit_hdr[0x800];
++	long long len = -1;
++	int err;
++	int magic_ok = 0;
++	uint32_t mapping_off = 0, mapping_count = 0, platform = 0;
++	uint32_t m0_maxprot = 0, m0_initprot = 0;
++	uint64_t sig_off = 0, sig_size = 0, m0_fileoff = 0;
++
++	err = vnode_open(path, 0, 0, 0, &vp, ctx);
++	if (err != 0 || vp == NULLVP) {
++		printf("SAGIT DIAG: %s open err=%d\n", tag, err);
++		return;
++	}
++
++	/*
++	 * A static buffer instead of kalloc_data(): this also runs from the panic
++	 * path, and 2 KiB of __DATA is cheaper than a possible allocation stall.
++	 */
++	err = vn_rdwr_64(UIO_READ, vp, (uint64_t)(uintptr_t)sagit_hdr,
++	    (int64_t)sizeof(sagit_hdr), 0, UIO_SYSSPACE, 0, kauth_cred_get(),
++	    NULL, NULL);
++	if (err != 0) {
++		printf("SAGIT DIAG: %s read err=%d\n", tag, err);
++		vnode_close(vp, 0, ctx);
++		return;
++	}
++
++	VATTR_INIT(&va);
++	VATTR_WANTED(&va, va_data_size);
++	if (vnode_getattr(vp, &va, ctx) == 0) {
++		len = (long long)va.va_data_size;
++	}
++
++	magic_ok = (memcmp(sagit_hdr, "dyld_v1", 7) == 0);
++	memcpy(&mapping_off, sagit_hdr + 0x10, sizeof(mapping_off));
++	memcpy(&mapping_count, sagit_hdr + 0x14, sizeof(mapping_count));
++	memcpy(&sig_off, sagit_hdr + 0x28, sizeof(sig_off));
++	memcpy(&sig_size, sagit_hdr + 0x30, sizeof(sig_size));
++	memcpy(&platform, sagit_hdr + 0xd8, sizeof(platform));
++	if ((mapping_off + 40u) <= (uint32_t)sizeof(sagit_hdr)) {
++		memcpy(&m0_fileoff, sagit_hdr + mapping_off + 16, sizeof(m0_fileoff));
++		memcpy(&m0_maxprot, sagit_hdr + mapping_off + 24, sizeof(m0_maxprot));
++		memcpy(&m0_initprot, sagit_hdr + mapping_off + 28, sizeof(m0_initprot));
++	}
++
++	printf("SAGIT DIAG: %s magic=%d len=%lld mo=%u mc=%u plat=%u\n",
++	    tag, magic_ok, len, mapping_off, mapping_count, platform);
++	printf("SAGIT DIAG: %s cs=%lld cslen=%lld m0foff=%lld max=0x%x init=0x%x\n",
++	    tag, (long long)sig_off, (long long)sig_size, (long long)m0_fileoff,
++	    m0_maxprot, m0_initprot);
++
++	vnode_close(vp, 0, ctx);
++}
++
+ /*
+  * SAGIT: the panic screen starts at the "panic(cpu ...)" line, so anything
+  * printed immediately before it is already off the top of the framebuffer by
+@@ -2036,6 +2146,22 @@ sagit_diag_dump(void)
+ 	    sagit_diag_dir_err, sagit_diag_file_err, sagit_diag_size, sagit_diag_uid);
+ 	printf("SAGIT DIAG: map_and_slide calls=%d last=0x%x\n",
+ 	    sagit_mp_calls, sagit_mp_last_kr);
++
++	sagit_probe_cache_header("main",
++	    "/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64");
++	sagit_probe_cache_header("sub",
++	    "/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64.01");
++	printf("SAGIT DIAG: subs %lld %lld %lld %lld\n",
++	    sagit_cache_file_size(sagit_subcache_paths[0]),
++	    sagit_cache_file_size(sagit_subcache_paths[1]),
++	    sagit_cache_file_size(sagit_subcache_paths[2]),
++	    sagit_cache_file_size(sagit_subcache_paths[3]));
++	printf("SAGIT DIAG: subs %lld %lld %lld %lld\n",
++	    sagit_cache_file_size(sagit_subcache_paths[4]),
++	    sagit_cache_file_size(sagit_subcache_paths[5]),
++	    sagit_cache_file_size(sagit_subcache_paths[6]),
++	    sagit_cache_file_size(sagit_subcache_paths[7]));
++
+ 	printf("SAGIT DIAG: END\n");
+ 
+ 	if (PE_parse_boot_argn("sagit_diag_park", &sagit_diag_park,
