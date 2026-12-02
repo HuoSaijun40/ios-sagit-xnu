@@ -187,6 +187,22 @@ jobs:
                        root/System/Library/dyld root/System/Library/Caches/com.apple.dyld
           sudo ls -ldn root/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64
 
+      - name: Verify every subcache dyld will open
+        # The entry count above only proves the directory is not obviously
+        # truncated.  dyld instead opens every suffix listed in the *main*
+        # header's subCacheArray -- 42 of them on 16.7.16, and the names are
+        # not all plain ".NN": there is ".27.dylddata", ".28.dyldlinkedit",
+        # ".41.dylddata", ".42.dyldlinkedit".  preflightSubCacheFile() throws
+        # the reason away when one is missing, so the device only ever shows
+        #   dyld cache '(null)' not loaded: (null)
+        # and then panics on /usr/lib/libSystem.B.dylib.  Check the tree the
+        # way dyld reads it, here, where the names are still visible.
+        run: |
+          set -euo pipefail
+          cd work
+          sudo python3 ../tools/checkcache.py \
+            root/System/Library/Caches/com.apple.dyld
+
       - name: Create and mount the HFS+ volume
         run: |
           set -euo pipefail
@@ -233,6 +249,11 @@ jobs:
           done
           sudo ls -ldn "$MOUNT/System/Library/Caches/com.apple.dyld" \
                        "$MOUNT/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64"
+          # Same check against the finished volume: this is the tree the device
+          # will actually read, so a name ditto or HFS+ mangled shows up here
+          # rather than as a launchd panic on the phone.
+          sudo python3 tools/checkcache.py \
+            "$MOUNT/System/Library/Caches/com.apple.dyld"
           echo "=== ownership (must be numeric, not the runner user) ==="
           ls -ldn "$MOUNT" "$MOUNT/usr" "$MOUNT/private/var" 2>/dev/null || true
           sync
