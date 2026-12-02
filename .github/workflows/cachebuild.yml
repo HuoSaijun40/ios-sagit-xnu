@@ -1,0 +1,244 @@
+name: cachebuild
+
+# Rebuild dyld-cache.tar.zst straight from an iOS ipsw, on a macOS runner.
+#
+# Why this exists: iOS 16 keeps the dyld shared cache in the SystemCryptex
+# volume, so it is not part of the rootfs tarball and has to be packed
+# separately.  The first hand-made tarball shipped .28.dyldlinkedit and
+# .42.dyldlinkedit as zero-length files, almost certainly because it was
+# written with sparse-file detection: bsdtar on the runner restores such
+# entries as empty files.  dyld preads 0x4000 bytes from every subcache while
+# preflighting and throws the reason away when that fails, so the device only
+# ever showed
+#
+#   dyld cache '(null)' not loaded: (null)
+#   Library not loaded: /usr/lib/libSystem.B.dylib
+#
+# plus an "initproc failed to start" panic.
+#
+# tools/packcache.py writes a plain PAX stream (never sparse) and refuses to
+# produce an archive with any empty member, so this workflow cannot repeat that
+# mistake.  tools/checkcache.py then re-verifies the tree with dyld's own
+# rules, at both ends: the mounted cryptex and the packed archive.
+#
+# Output: an artifact holding dyld-cache.tar.zst; if you pass release_tag it is
+# uploaded to that release as well (--clobber), which is what iosroot.yml
+# downloads.
+
+on:
+  workflow_dispatch:
+    inputs:
+      ipsw_url:
+        description: >-
+          Direct download URL of the .ipsw (Apple CDN link or any mirror you
+          control).  The file must be the full restore image, ~5-6 GB.
+        required: true
+      ipsw_sha256:
+        description: >-
+          Expected sha256 of the ipsw.  Optional, but a mismatch here is much
+          cheaper to read than a broken cache later.
+        required: false
+        default: ""
+      release_tag:
+        description: >-
+          Release tag to upload dyld-cache.tar.zst to.  Leave empty to only
+          keep the workflow artifact.
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+concurrency:
+  group: cachebuild
+  cancel-in-progress: false
+
+jobs:
+  build-cache:
+    runs-on: macos-latest
+    # 6 GB download, a 2-3 GB dmg extraction, zstd -19 over ~3 GB.
+    timeout-minutes: 150
+
+    env:
+      IPSW: work/ios.ipsw
+      DMG: work/cryptex.dmg
+      OUT: work/dyld-cache.tar.zst
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Show host toolchain
+        run: |
+          set -x
+          sw_vers
+          uname -m
+          df -h /
+          which hdiutil unzip plutil python3 zstd || true
+          python3 --version
+          ls -l tools/packcache.py tools/checkcache.py
+
+      - name: Free disk
+        # The runner image is tight: the ipsw, the extracted dmg and the
+        # unpacked cache coexist for a while.
+        run: |
+          set -x
+          df -h /
+          sudo rm -rf /Library/Developer/CoreSimulator/Profiles/Runtimes/* 2>/dev/null || true
+          sudo rm -rf "/Applications/Xcode_*.app/Contents/Developer/Platforms/iPhoneOS.platform/DeviceSupport" 2>/dev/null || true
+          rm -rf ~/Library/Caches/* 2>/dev/null || true
+          df -h /
+
+      - name: Install zstd
+        # packcache.py streams the PAX archive into zstd; the runner does not
+        # always ship it.
+        run: |
+          if ! command -v zstd >/dev/null; then brew install zstd; fi
+          zstd --version
+
+      - name: Download the ipsw
+        run: |
+          set -euo pipefail
+          mkdir -p work
+          curl -fL --retry 5 --retry-delay 5 --retry-all-errors \
+            -o "$IPSW" "${{ inputs.ipsw_url }}"
+          ls -l "$IPSW"
+          echo "=== sha256 ==="
+          shasum -a 256 "$IPSW" | tee ipsw.sha256
+          want="${{ inputs.ipsw_sha256 }}"
+          if [ -n "$want" ]; then
+            got=$(cut -d' ' -f1 ipsw.sha256)
+            [ "$got" = "$want" ] || { echo "::error::ipsw sha256 mismatch"; exit 1; }
+            echo "sha256 matches"
+          fi
+
+      - name: Locate the SystemCryptex image
+        # The cache lives in the SystemCryptex volume, and an ipsw carries four
+        # or five dmgs.  BuildManifest names them, so read it instead of
+        # guessing by size.
+        run: |
+          set -euo pipefail
+          unzip -q -o "$IPSW" BuildManifest.plist
+          python3 - <<'PY'
+          import plistlib, sys
+          with open("BuildManifest.plist", "rb") as f:
+              m = plistlib.load(f)
+          want = ("SystemCryptex", "Cryptex1,SystemOS")
+          hits = []
+          for ident in m.get("BuildIdentities", []):
+              man = ident.get("Manifest", {})
+              for key in want:
+                  info = man.get(key, {}).get("Info", {})
+                  path = info.get("Path")
+                  if path and path not in hits:
+                      hits.append(path)
+                      print("%s -> %s" % (key, path))
+          if not hits:
+              print("no SystemCryptex entry; dmgs in this ipsw:")
+              for ident in m.get("BuildIdentities", [])[:1]:
+                  for key, ent in sorted(ident.get("Manifest", {}).items()):
+                      p = ent.get("Info", {}).get("Path", "")
+                      if p.endswith(".dmg"):
+                          print("  %s -> %s" % (key, p))
+              sys.exit(1)
+          with open("cryptex_dmg.txt", "w") as f:
+              f.write(hits[0])
+          print("using %s" % hits[0])
+          PY
+          cat cryptex_dmg.txt
+
+      - name: Extract that image
+        run: |
+          set -euo pipefail
+          DMGNAME=$(cat cryptex_dmg.txt)
+          unzip -q -o "$IPSW" "$DMGNAME"
+          mv "$DMGNAME" "$DMG"
+          ls -lh "$DMG"
+          # The 6 GB ipsw is not needed past this point; reclaim it before the
+          # cache is unpacked next to the dmg.
+          rm -f "$IPSW"
+          df -h /
+
+      - name: Mount it read-only
+        run: |
+          set -euo pipefail
+          # The cryptex image holds one APFS volume; read-only is all we need
+          # and it avoids touching a signed system image.
+          hdiutil attach -nobrowse -noautoopen -readonly "$DMG" | tee attach.txt
+          CACHE=$(find /Volumes -maxdepth 6 -type d -name com.apple.dyld 2>/dev/null | head -1)
+          [ -n "$CACHE" ] || {
+            echo "::error::no com.apple.dyld on the mounted image"
+            ls -l /Volumes
+            exit 1
+          }
+          echo "cache dir: $CACHE"
+          echo "CACHE=$CACHE" >> "$GITHUB_ENV"
+          du -sh "$CACHE"
+
+      - name: Show the subcaches (the .dyldlinkedit files must carry data)
+        run: |
+          set -euo pipefail
+          ls -l "$CACHE" | head -8
+          echo "=== the two that were empty in the old tarball ==="
+          ls -l "$CACHE"/dyld_shared_cache_arm64.28.dyldlinkedit \
+                "$CACHE"/dyld_shared_cache_arm64.42.dyldlinkedit
+          for f in "$CACHE"/dyld_shared_cache_arm64.28.dyldlinkedit \
+                   "$CACHE"/dyld_shared_cache_arm64.42.dyldlinkedit; do
+            size=$(stat -f%z "$f")
+            if [ "$size" -eq 0 ]; then
+              echo "::error::$f is empty on the cryptex volume itself; the ipsw is not the problem"
+              exit 1
+            fi
+          done
+          echo "both linkedit caches have data"
+
+      - name: Pack with packcache.py
+        # Verifies the source against dyld's preflight rules, writes a PAX
+        # stream (no sparse entries), then re-reads the archive and fails on any
+        # empty member.
+        run: |
+          set -euo pipefail
+          python3 tools/packcache.py "$CACHE" "$OUT"
+          ls -lh "$OUT"
+          shasum -a 256 "$OUT" | tee "$OUT.sha256"
+
+      - name: Unmount
+        if: always()
+        run: |
+          set +e
+          if [ -f attach.txt ]; then
+            grep -o '/Volumes/.*' attach.txt | while read -r v; do
+              hdiutil detach "$v" -force || true
+            done
+            grep -o '/dev/disk[0-9]*' attach.txt | sort -u | while read -r d; do
+              hdiutil detach "$d" -force || true
+            done
+          fi
+          rm -f "$DMG"
+          df -h /
+
+      - name: Upload the artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dyld-cache
+          path: |
+            work/dyld-cache.tar.zst
+            work/dyld-cache.tar.zst.sha256
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0     # already zstd-compressed
+
+      - name: Publish to the release (optional)
+        if: ${{ inputs.release_tag != '' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release upload "${{ inputs.release_tag }}" "$OUT" --clobber
+          echo "uploaded $(basename "$OUT") to release ${{ inputs.release_tag }}"
+
+      - name: Report
+        if: always()
+        run: |
+          df -h /
+          ls -lh work/ || true
+          [ -f "$OUT.sha256" ] && cat "$OUT.sha256" || true
