@@ -64,6 +64,13 @@ def check_file(path):
     """Return (list of problems, info dict)."""
     problems = []
     info = {"size": os.path.getsize(path)}
+    if info["size"] == 0:
+        # Seen for .28.dyldlinkedit / .42.dyldlinkedit when the cache tarball
+        # was produced with sparse-file detection: the archive stores the file
+        # as a hole, and bsdtar then extracts it as a zero-length file.  dyld
+        # preads 0x4000 bytes from every subcache, so this fails its preflight.
+        problems.append("file is empty (sparse tar entry extracted as 0 bytes?)")
+        return problems, info
     if info["size"] < HDR_READ:
         problems.append("file shorter than %#x" % HDR_READ)
         return problems, info
