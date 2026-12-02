@@ -10,4 +10,5 @@ SAGIT PF: open
 SAGIT DIAG:
 SAGIT DIAG: ===== BEGIN =====
 sagit_diag_park
-SAGIT DIAG: %s magic=
+SAGIT DIAG: %s len=
+SAGIT DIAG: bad=0x%x
