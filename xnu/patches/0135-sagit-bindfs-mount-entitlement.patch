@@ -1,0 +1,43 @@
+diff --git a/bsd/miscfs/bindfs/bind_vfsops.c b/bsd/miscfs/bindfs/bind_vfsops.c
+index 412f9ec..7195910 100644
+--- a/bsd/miscfs/bindfs/bind_vfsops.c
++++ b/bsd/miscfs/bindfs/bind_vfsops.c
+@@ -104,6 +104,12 @@ bindfs_vfs_getlowerattr(mount_t mp, struct vfs_attr * vfap, vfs_context_t ctx)
+ /*
+  * Mount bind layer
+  */
++#if defined(SAGIT)
++/* CI greps the kernel for this to prove the entitlement bypass landed. */
++__attribute__((used)) static const char sagit_bindfs_marker[] =
++    "SAGIT BINDFS MOUNT";
++#endif
++
+ static int
+ bindfs_mount(struct mount * mp, __unused vnode_t devvp, user_addr_t user_data, vfs_context_t ctx)
+ {
+@@ -139,10 +145,25 @@ bindfs_mount(struct mount * mp, __unused vnode_t devvp, user_addr_t user_data, v
+ 		return ENOTSUP;
+ 	}
+ 
++	/*
++	 * SAGIT: this port runs without AMFI, so no process carries entitlements
++	 * and every IOCurrentTaskHasEntitlement() query answers false.  mount(8)
++	 * then gets EPERM when it bind-mounts the firmware directory:
++	 *
++	 *   mount: failed to mount /private/preboot/<uuid>/usr/standalone/firmware
++	 *          -> /usr/standalone/firmware - Operation not permitted(1)
++	 *   launchd <Emergency>: Boot task failed: mount-phase-1 - exited due to
++	 *          exit(77)
++	 *
++	 * The caller is launchd's mount running as root on an Apple-signed rootfs,
++	 * and bindfs_unmount() already accepts root, so let the mount through.
++	 */
++#if !defined(SAGIT)
+ 	/* check entitlement */
+ 	if (!IOCurrentTaskHasEntitlement(BINDFS_ENTITLEMENT)) {
+ 		return EPERM;
+ 	}
++#endif
+ 
+ 	/*
+ 	 * Get argument
