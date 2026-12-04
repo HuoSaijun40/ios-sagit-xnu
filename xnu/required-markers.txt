@@ -15,3 +15,4 @@ SAGIT DIAG: bad=0x%x
 SAGIT DIAG: arr off=0x%x cnt=%u
 SAGIT DIAG: arr miss=%u first=
 SAGIT PLATFORM BINARY
+SAGIT CS IDENTITY
