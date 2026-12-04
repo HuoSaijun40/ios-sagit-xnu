@@ -1,0 +1,66 @@
+diff --git a/bsd/kern/kern_cs.c b/bsd/kern/kern_cs.c
+index 43b1ea6..360d563 100644
+--- a/bsd/kern/kern_cs.c
++++ b/bsd/kern/kern_cs.c
+@@ -866,9 +866,30 @@ csvnode_get_teamid(struct vnode *vp, off_t offset)
+  * Description: This function returns the value
+  *		of the platform_binary field for proc p
+  */
++#if defined(SAGIT)
++/* CI greps the kernel for this to prove the patch below landed. */
++__attribute__((used)) static const char sagit_platform_marker[] =
++    "SAGIT PLATFORM BINARY";
++#endif
++
+ int
+ csproc_get_platform_binary(struct proc *p)
+ {
++#if defined(SAGIT)
++	/*
++	 * SAGIT: on iOS the platform-binary bit comes from AMFI (trust cache) and
++	 * this port has no AMFI kext, so every process looks non-platform here.
++	 * launchd then refuses to run its boot tasks and the kernel panics with
++	 *
++	 *   userspace panic: boot task is not a platform binary (fsck, /sbin/fsck)
++	 *
++	 * Everything on this rootfs is an Apple-signed system binary, so report
++	 * platform binary unconditionally -- which is also what AMFI does when its
++	 * enforcement is disabled.
++	 */
++#pragma unused(p)
++	return 1;
++#else
+ 	struct cs_blob *csblob;
+ 
+ 	csblob = csproc_get_blob(p);
+@@ -876,6 +897,7 @@ csproc_get_platform_binary(struct proc *p)
+ 	/* If there is no csblob this returns 0 because
+ 	 *  it is true that it is not a platform binary */
+ 	return (csblob == NULL) ? 0 : csblob->csb_platform_binary;
++#endif
+ }
+ 
+ int
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index 73e1825..190bb28 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -1669,6 +1669,18 @@ grade:
+ 	 * that doesn't go through the upcall path as a platform binary if its
+ 	 * enforcement is disabled).
+ 	 */
++#if defined(SAGIT)
++	/*
++	 * SAGIT: load_result.platform_binary is set by AMFI, and this port has no
++	 * AMFI kext, so nothing would ever be marked a platform binary and launchd
++	 * panics with "boot task is not a platform binary (fsck, /sbin/fsck)".
++	 * AMFI marks every exec as a platform binary when its enforcement is
++	 * disabled, so mirror that; csproc_get_platform_binary() reports the same
++	 * for the csops path.
++	 */
++	load_result.platform_binary = TRUE;
++#endif
++
+ 	if (load_result.platform_binary) {
+ 		if (cs_debug) {
+ 			printf("setting platform binary on task: pid = %d\n", proc_getpid(p));
