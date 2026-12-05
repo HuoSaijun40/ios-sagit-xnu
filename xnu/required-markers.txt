@@ -24,3 +24,6 @@ SAGIT CS: %s csflags=0x%x
 SAGIT AMFI:
 SAGIT NO IOMEDIA
 SAGIT EXIT:
+SAGIT FAULT:
+SAGIT HFS:
+blk %u num %u who %s
