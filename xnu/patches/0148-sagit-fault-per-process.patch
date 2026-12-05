@@ -1,0 +1,82 @@
+diff --git a/bsd/uxkern/ux_exception.c b/bsd/uxkern/ux_exception.c
+index 8a98194..f5aed7a 100644
+--- a/bsd/uxkern/ux_exception.c
++++ b/bsd/uxkern/ux_exception.c
+@@ -107,6 +107,50 @@ ux_exception(int                        exception,
+ 	return 0;
+ }
+ 
++#if defined(SAGIT)
++/*
++ * Fault log budget, per process rather than global.
++ *
++ * A single daemon in a respawn loop burns a global budget by itself -- the
++ * first run with this probe spent a dozen lines on locationd alone (same
++ * address, new pid each time) and would have hidden every process that only
++ * faulted once.  Key the budget by process name so each one gets its own few
++ * lines, with a larger global ceiling as a backstop.
++ */
++#define SAGIT_FAULT_SLOTS       24
++#define SAGIT_FAULT_PER_PROC    8
++#define SAGIT_FAULT_TOTAL       240
++
++struct sagit_fault_slot {
++	char	name[2 * MAXCOMLEN + 1];
++	int	count;
++};
++
++static struct sagit_fault_slot sagit_fault_slots[SAGIT_FAULT_SLOTS];
++static int sagit_fault_total;
++
++/* Existing slot for this name, else the first free one, else NULL. */
++static struct sagit_fault_slot *
++sagit_fault_slot_for(const char *name)
++{
++	struct sagit_fault_slot *free_slot = NULL;
++	int i;
++
++	for (i = 0; i < SAGIT_FAULT_SLOTS; i++) {
++		struct sagit_fault_slot *slot = &sagit_fault_slots[i];
++
++		if (slot->count > 0) {
++			if (strncmp(slot->name, name, sizeof(slot->name) - 1) == 0) {
++				return slot;
++			}
++		} else if (free_slot == NULL) {
++			free_slot = slot;
++		}
++	}
++	return free_slot;
++}
++#endif
++
+ /*
+  * Sends the corresponding UNIX signal to a thread that has triggered a Mach exception.
+  */
+@@ -128,14 +172,20 @@ handle_ux_exception(thread_t                    thread,
+ 	/*
+ 	 * Name the process that faulted and where.  launchd only reports "service
+ 	 * exited" through os_log, and an exit status alone cannot tell a NULL
+-	 * dereference from a sandbox kill; this line can.  Capped so a daemon in a
+-	 * crash loop does not bury the rest of the console.
++	 * dereference from a sandbox kill; this line can.
+ 	 */
+ 	{
+-		static int sagit_fault_logged = 0;
+-
+-		if (sagit_fault_logged < 60) {
+-			sagit_fault_logged++;
++		struct sagit_fault_slot *slot = sagit_fault_slot_for(p->p_name);
++
++		if (sagit_fault_total < SAGIT_FAULT_TOTAL &&
++		    (slot == NULL || slot->count < SAGIT_FAULT_PER_PROC)) {
++			if (slot != NULL) {
++				if (slot->count == 0) {
++					strlcpy(slot->name, p->p_name, sizeof(slot->name));
++				}
++				slot->count++;
++			}
++			sagit_fault_total++;
+ 			printf("SAGIT FAULT: %s pid %d exc %d code %lld sub %lld\n",
+ 			    p->p_name, proc_getpid(p), exception,
+ 			    (long long)code, (long long)subcode);

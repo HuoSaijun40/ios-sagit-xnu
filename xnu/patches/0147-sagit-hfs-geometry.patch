@@ -1,0 +1,50 @@
+diff --git a/bsd/sagit_hfs/core/VolumeAllocation.c b/bsd/sagit_hfs/core/VolumeAllocation.c
+index 3049d31..bd982a0 100644
+--- a/bsd/sagit_hfs/core/VolumeAllocation.c
++++ b/bsd/sagit_hfs/core/VolumeAllocation.c
+@@ -353,7 +353,8 @@ sagit_note_free(u_int32_t blk, u_int32_t num, const char *who)
+ }
+ 
+ static void
+-sagit_dump_free_ring(const char *tag, u_int32_t blk, u_int32_t num, const char *who)
++sagit_dump_free_ring(const char *tag, ExtendedVCB *vcb, u_int32_t blk,
++    u_int32_t num, const char *who)
+ {
+ 	static int dumps;
+ 	unsigned int i;
+@@ -363,8 +364,15 @@ sagit_dump_free_ring(const char *tag, u_int32_t blk, u_int32_t num, const char *
+ 	}
+ 	dumps++;
+ 
+-	printf("SAGIT HFS: %s blk %u num %u who %s (dump %d)\n",
+-	    tag, blk, num, who, dumps);
++	/*
++	 * The geometry travels with the report because the interesting failure is
++	 * a block number at or past the end of the volume: totalBlocks / allocLimit
++	 * decide whether the bounds check should have caught it before the bitmap
++	 * check did.
++	 */
++	printf("SAGIT HFS: %s blk %u num %u who %s total %u limit %u bmio %u (dump %d)\n",
++	    tag, blk, num, who, vcb->totalBlocks, vcb->allocLimit,
++	    vcb->vcbVBMIOSize, dumps);
+ 	for (i = 0; i < SAGIT_FREE_RING_LEN; i++) {
+ 		struct sagit_free_rec *rec =
+ 		    &sagit_free_ring[(sagit_free_ring_pos + i) % SAGIT_FREE_RING_LEN];
+@@ -3211,7 +3219,7 @@ OSErr BlockMarkFreeInternal(
+ 		__builtin_unreachable();
+ #else
+ 		printf ("hfs: BlockMarkFreeInternal() trying to free non-existent blocks starting at %u (numBlock=%u) on volume %s\n", startingBlock, numBlocks, vcb->vcbVN);
+-		sagit_dump_free_ring("non-existent free", startingBlock, numBlocks, who);
++		sagit_dump_free_ring("non-existent free", vcb, startingBlock, numBlocks, who);
+ 		hfs_mark_inconsistent(vcb, HFS_INCONSISTENCY_DETECTED);
+ 		err = EIO;
+ 		goto Exit;
+@@ -3422,7 +3430,7 @@ Corruption:
+ #else
+ 	printf ("hfs: BlockMarkFreeInternal() trying to free unallocated blocks on volume %s <%u, %u> who %s\n",
+ 			vcb->vcbVN, startingBlock_in, numBlocks_in, who);
+-	sagit_dump_free_ring("unallocated free", startingBlock_in, numBlocks_in, who);
++	sagit_dump_free_ring("unallocated free", vcb, startingBlock_in, numBlocks_in, who);
+ 	hfs_mark_inconsistent(vcb, HFS_INCONSISTENCY_DETECTED);
+ 	err = EIO;
+ 	goto Exit;
