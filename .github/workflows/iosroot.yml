@@ -187,6 +187,35 @@ jobs:
                        root/System/Library/dyld root/System/Library/Caches/com.apple.dyld
           sudo ls -ldn root/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64
 
+      - name: Prepare the iOS tree for this port
+        # Everything the reference port (ios-sweet) had to add to its image
+        # before launchd's boot tasks went through, plus the mount helper this
+        # port needs because its root is HFS.  Batching them avoids another
+        # 12 GiB build + flash per discovery:
+        #
+        #   mount_hfs helper    mount -u / execs it, else "mount: / failed with
+        #                       72" (EX_OSFILE) kills mount-phase-1
+        #   preboot firmware dir  mount -P 1 bindfs-mounts
+        #                       /private/preboot/<sha384>/usr/standalone/firmware
+        #   systembag.kb        keybagd --init, else it reboots into recovery
+        #   logd stores         /private/var/db/{diagnostics,uuidtext} owner 272
+        #   container roots     /private/var/containers/* (data volume paths)
+        #   launchd.plist       _PanicOnCrash off on every job (a crashing
+        #                       daemon must not panic the phone), CommCenter
+        #                       removed (no baseband: it crash-loops)
+        #   mobile prefs        DataMigration already done, Setup skipped,
+        #                       SpringBoard watchdogs off, mini-buddy off
+        #   audio               VirtualAudio plugin and MediaToolbox's recorder
+        #                       sub-server off (both crash-loop mediaserverd)
+        #   activation          mobileactivationd data ark seeded as Activated
+        #
+        # tools/rootprep.py prints what it found and changed and only warns when
+        # an optional path is absent, so a partial tree still builds.
+        run: |
+          set -euo pipefail
+          cd work
+          sudo python3 ../tools/rootprep.py root
+
       - name: Verify every subcache dyld will open
         # The entry count above only proves the directory is not obviously
         # truncated.  dyld instead opens every suffix listed in the *main*
