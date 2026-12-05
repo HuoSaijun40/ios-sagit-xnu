@@ -1,0 +1,146 @@
+diff --git a/bsd/sagit_hfs/core/VolumeAllocation.c b/bsd/sagit_hfs/core/VolumeAllocation.c
+index f050c72..3049d31 100644
+--- a/bsd/sagit_hfs/core/VolumeAllocation.c
++++ b/bsd/sagit_hfs/core/VolumeAllocation.c
+@@ -316,7 +316,66 @@ static OSErr BlockMarkFreeInternal(
+ 		ExtendedVCB	*vcb,
+ 		u_int32_t	startingBlock,
+ 		u_int32_t	numBlocks, 
+-		Boolean 	do_validate);
++		Boolean 	do_validate,
++		const char	*who);
++
++/*
++ * Free-path trace (sagit).  The volume bitmap only drifts when some path frees
++ * a range whose bits are already clear; the message at the point of detection
++ * names the volume and the range, but not the caller, and by then the history
++ * that would explain it is gone.  Keep the last few frees in a small ring and
++ * dump it once the inconsistency is detected.
++ *
++ * Diagnostic only: no allocation behaviour changes.  The ring is deliberately
++ * unlocked (a torn record is still readable and this path cannot be hot).
++ */
++#define SAGIT_FREE_RING_LEN 16
++
++struct sagit_free_rec {
++	u_int32_t	blk;
++	u_int32_t	num;
++	const char	*who;
++};
++
++static struct sagit_free_rec sagit_free_ring[SAGIT_FREE_RING_LEN];
++static unsigned int sagit_free_ring_pos;
++
++static void
++sagit_note_free(u_int32_t blk, u_int32_t num, const char *who)
++{
++	struct sagit_free_rec *rec =
++	    &sagit_free_ring[sagit_free_ring_pos % SAGIT_FREE_RING_LEN];
++
++	rec->blk = blk;
++	rec->num = num;
++	rec->who = who;
++	sagit_free_ring_pos++;
++}
++
++static void
++sagit_dump_free_ring(const char *tag, u_int32_t blk, u_int32_t num, const char *who)
++{
++	static int dumps;
++	unsigned int i;
++
++	if (dumps >= 8) {
++		return;
++	}
++	dumps++;
++
++	printf("SAGIT HFS: %s blk %u num %u who %s (dump %d)\n",
++	    tag, blk, num, who, dumps);
++	for (i = 0; i < SAGIT_FREE_RING_LEN; i++) {
++		struct sagit_free_rec *rec =
++		    &sagit_free_ring[(sagit_free_ring_pos + i) % SAGIT_FREE_RING_LEN];
++
++		if (rec->who != NULL) {
++			printf("SAGIT HFS:   blk %u num %u who %s\n",
++			    rec->blk, rec->num, rec->who);
++		}
++	}
++}
++
+ 
+ 
+ static OSErr ReadBitmapRange (struct hfsmount *hfsmp, uint32_t offset, uint32_t iosize,
+@@ -1617,7 +1676,7 @@ OSErr BlockDeallocate (
+ 
+ 	(void) hfs_release_summary (hfsmp, firstBlock, numBlocks);
+ 
+-	err = BlockMarkFreeInternal(vcb, firstBlock, numBlocks, true);
++	err = BlockMarkFreeInternal(vcb, firstBlock, numBlocks, true, "dealloc");
+ 
+ 	if (err) {
+ 		goto Exit;
+@@ -3001,7 +3060,7 @@ OSErr BlockMarkFree(
+ 		u_int32_t		startingBlock,
+ 		register u_int32_t	numBlocks)
+ {
+-	return BlockMarkFreeInternal(vcb, startingBlock, numBlocks, true);
++	return BlockMarkFreeInternal(vcb, startingBlock, numBlocks, true, "blkfree");
+ }
+ 
+ 
+@@ -3054,7 +3113,7 @@ OSErr BlockMarkFreeUnused(ExtendedVCB *vcb, u_int32_t startingBlock, register u_
+ 	if (curNumBlocks > numBlocks) {
+ 		curNumBlocks = numBlocks;
+ 	}
+-	error = BlockMarkFreeInternal(vcb, startingBlock, curNumBlocks, false);
++	error = BlockMarkFreeInternal(vcb, startingBlock, curNumBlocks, false, "unused");
+ 	if (error) {
+ 		return error;
+ 	}
+@@ -3081,7 +3140,7 @@ OSErr BlockMarkFreeUnused(ExtendedVCB *vcb, u_int32_t startingBlock, register u_
+ 			curNumBlocks = numBlocks;
+ 		}
+ 		if (hfs_isallocated(hfsmp, startingBlock, curNumBlocks) == true) {
+-			error = BlockMarkFreeInternal(vcb, startingBlock, curNumBlocks, false);
++			error = BlockMarkFreeInternal(vcb, startingBlock, curNumBlocks, false, "unused");
+ 			if (error) {
+ 				return error;
+ 			}
+@@ -3117,7 +3176,8 @@ OSErr BlockMarkFreeInternal(
+ 		ExtendedVCB		*vcb,
+ 		u_int32_t		startingBlock_in,
+ 		register u_int32_t	numBlocks_in,
+-		Boolean 		do_validate)
++		Boolean 		do_validate,
++		const char		*who)
+ {
+ 	OSErr		err;
+ 	u_int32_t	startingBlock = startingBlock_in;
+@@ -3151,12 +3211,15 @@ OSErr BlockMarkFreeInternal(
+ 		__builtin_unreachable();
+ #else
+ 		printf ("hfs: BlockMarkFreeInternal() trying to free non-existent blocks starting at %u (numBlock=%u) on volume %s\n", startingBlock, numBlocks, vcb->vcbVN);
++		sagit_dump_free_ring("non-existent free", startingBlock, numBlocks, who);
+ 		hfs_mark_inconsistent(vcb, HFS_INCONSISTENCY_DETECTED);
+ 		err = EIO;
+ 		goto Exit;
+ #endif
+ 	}
+ 
++	sagit_note_free(startingBlock, numBlocks, who);
++
+ 	//
+ 	//	Pre-read the bitmap block containing the first word of allocation
+ 	//
+@@ -3357,8 +3420,9 @@ Corruption:
+ 	panic("hfs: BlockMarkFreeInternal: blocks not allocated!");
+ 	__builtin_unreachable();
+ #else
+-	printf ("hfs: BlockMarkFreeInternal() trying to free unallocated blocks on volume %s <%u, %u>\n",
+-			vcb->vcbVN, startingBlock_in, numBlocks_in);
++	printf ("hfs: BlockMarkFreeInternal() trying to free unallocated blocks on volume %s <%u, %u> who %s\n",
++			vcb->vcbVN, startingBlock_in, numBlocks_in, who);
++	sagit_dump_free_ring("unallocated free", startingBlock_in, numBlocks_in, who);
+ 	hfs_mark_inconsistent(vcb, HFS_INCONSISTENCY_DETECTED);
+ 	err = EIO;
+ 	goto Exit;
