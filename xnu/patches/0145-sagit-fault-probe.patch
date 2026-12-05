@@ -1,0 +1,61 @@
+diff --git a/bsd/uxkern/ux_exception.c b/bsd/uxkern/ux_exception.c
+index 1780c2a..8a98194 100644
+--- a/bsd/uxkern/ux_exception.c
++++ b/bsd/uxkern/ux_exception.c
+@@ -124,6 +124,25 @@ handle_ux_exception(thread_t                    thread,
+ 		return KERN_FAILURE;
+ 	}
+ 
++#if defined(SAGIT)
++	/*
++	 * Name the process that faulted and where.  launchd only reports "service
++	 * exited" through os_log, and an exit status alone cannot tell a NULL
++	 * dereference from a sandbox kill; this line can.  Capped so a daemon in a
++	 * crash loop does not bury the rest of the console.
++	 */
++	{
++		static int sagit_fault_logged = 0;
++
++		if (sagit_fault_logged < 60) {
++			sagit_fault_logged++;
++			printf("SAGIT FAULT: %s pid %d exc %d code %lld sub %lld\n",
++			    p->p_name, proc_getpid(p), exception,
++			    (long long)code, (long long)subcode);
++		}
++	}
++#endif
++
+ 	/* Translate exception and code to signal type */
+ 	int ux_signal = ux_exception(exception, code, subcode);
+ 
+diff --git a/iokit/Kernel/arm/SweetKeyStore.cpp b/iokit/Kernel/arm/SweetKeyStore.cpp
+index 0ac7c77..000bc99 100644
+--- a/iokit/Kernel/arm/SweetKeyStore.cpp
++++ b/iokit/Kernel/arm/SweetKeyStore.cpp
+@@ -224,10 +224,22 @@ AppleKeyStoreUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
+ 		break;
+ 	}
+ 
+-	char name[32];
+-	proc_selfname(name, sizeof(name));
+-	IOLog("SAGIT AKS: %s sel %u arg0 %llu in %u/%u out %u/%u -> 0x%x\n", name, selector,
+-	    arg0, in_scalars, in_struct, out_scalars, out_struct, ret);
++	/*
++	 * Per-call logging is how a new selector shows up, but every daemon that
++	 * touches the keybag calls this, which buries the console once launchd
++	 * starts respawning crashing jobs.  Off unless sagit_verbose=1.
++	 */
++	{
++		extern "C" int sagit_verbose;
++
++		if (sagit_verbose) {
++			char name[32];
++			proc_selfname(name, sizeof(name));
++			IOLog("SAGIT AKS: %s sel %u arg0 %llu in %u/%u out %u/%u -> 0x%x\n",
++			    name, selector, arg0, in_scalars, in_struct, out_scalars,
++			    out_struct, ret);
++		}
++	}
+ 	return ret;
+ }
+ #endif /* SAGIT */
