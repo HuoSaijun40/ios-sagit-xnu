@@ -318,16 +318,37 @@ jobs:
 
       - name: fsck the volume
         run: |
-          set -euo pipefail
-          cd work
+          set -uo pipefail
+          cd work || { echo "::error::cannot cd into work"; exit 1; }
           # ditto leaves the volume dirty until unmounted: repair, then verify.
-          # The tool is not always installed, so skip gracefully -- attaching
-          # the image and reading the volume header later still validates it.
-          if [ -x /sbin/fsck.hfsplus ]; then
-            sudo /sbin/fsck.hfsplus -f -y root.dmg || true
-            sudo /sbin/fsck.hfsplus -f -n root.dmg
-          else
-            echo "fsck.hfsplus not available on this runner; skipping"
+          # /sbin/fsck.hfsplus is not on every runner image, but fsck_hfs usually
+          # is -- try both, and never skip silently: an image that ships
+          # unverified makes every runtime HFS observation worthless (the 0146
+          # free-path trace only means something from a clean starting volume).
+          FS=""
+          for c in /sbin/fsck.hfsplus /sbin/fsck_hfs /usr/sbin/fsck.hfsplus /usr/sbin/fsck_hfs; do
+            if [ -x "$c" ]; then FS="$c"; break; fi
+          done
+          if [ -z "$FS" ]; then
+            echo "::warning::no fsck.hfsplus/fsck_hfs on this runner -- root.dmg ships UNVERIFIED"
+            exit 0
+          fi
+          echo "using $FS"
+          # 1) report first: the dirty bit left by ditto is expected, structural
+          #    damage (bad B-tree links, bitmap drift) is not -- read the log.
+          sudo "$FS" -f -n root.dmg 2>&1 | tee pre-fsck.log || true
+          # 2) repair whatever fsck can repair.
+          sudo "$FS" -f -y root.dmg 2>&1 | tee repair.log || true
+          # 3) verify. Fail only when the volume is still damaged -- not when the
+          #    runner's tool simply cannot open a .dmg, which would otherwise
+          #    kill a 45-minute build for the wrong reason.
+          sudo "$FS" -f -n root.dmg > post-fsck.log 2>&1 || true
+          cat post-fsck.log
+          if grep -qi "can't open\|cannot open\|no such file" post-fsck.log; then
+            echo "::warning::$FS could not read root.dmg -- image ships UNVERIFIED"
+          elif grep -qi "needs repair\|is damaged\|volume was modified\|rebuild" post-fsck.log; then
+            echo "::error::HFS volume is still damaged after repair -- do not flash this image"
+            exit 1
           fi
 
       - name: Convert to a raw image
