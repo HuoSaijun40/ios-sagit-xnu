@@ -27,3 +27,4 @@ SAGIT EXIT:
 SAGIT FAULT:
 SAGIT HFS:
 blk %u num %u who %s
+SAGIT HFS: bad node blk
