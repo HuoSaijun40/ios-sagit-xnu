@@ -333,20 +333,36 @@ jobs:
             echo "::warning::no fsck.hfsplus/fsck_hfs on this runner -- root.dmg ships UNVERIFIED"
             exit 0
           fi
-          echo "using $FS"
-          # 1) report first: the dirty bit left by ditto is expected, structural
-          #    damage (bad B-tree links, bitmap drift) is not -- read the log.
-          sudo "$FS" -f -n root.dmg 2>&1 | tee pre-fsck.log || true
+          # fsck needs a device node.  Handing it root.dmg fails with
+          # "Can't get device block size (Inappropriate ioctl for device)" and
+          # checks nothing at all -- which is exactly what the 2026-12-06 build
+          # did.  With -layout NONE the image is a bare volume, so the first
+          # device line hdiutil prints is the volume itself.
+          if ! hdiutil attach -nomount -nobrowse root.dmg > fsck-dev.txt; then
+            echo "::error::hdiutil attach of root.dmg failed"; cat fsck-dev.txt; exit 1
+          fi
+          cat fsck-dev.txt
+          DEV=$(awk 'NR==1{print $1}' fsck-dev.txt)
+          if [ -z "$DEV" ]; then
+            echo "::error::no device node from hdiutil attach"; exit 1
+          fi
+          echo "using $FS on $DEV"
+          # 1) report first: the dirty bit left by ditto is expected (notice),
+          #    structural damage -- bad B-tree links, bitmap drift -- is not.
+          sudo "$FS" -f -n "$DEV" > pre-fsck.log 2>&1 || true
+          cat pre-fsck.log
+          if grep -qi "needs repair\|invalid\|damaged\|rebuild" pre-fsck.log; then
+            echo "::notice::volume was already inconsistent when the build finished (see pre-fsck.log)"
+          fi
           # 2) repair whatever fsck can repair.
-          sudo "$FS" -f -y root.dmg 2>&1 | tee repair.log || true
-          # 3) verify. Fail only when the volume is still damaged -- not when the
-          #    runner's tool simply cannot open a .dmg, which would otherwise
-          #    kill a 45-minute build for the wrong reason.
-          sudo "$FS" -f -n root.dmg > post-fsck.log 2>&1 || true
+          sudo "$FS" -f -y "$DEV" > repair.log 2>&1 || true
+          cat repair.log
+          # 3) verify. Fail only when the volume is still damaged -- an
+          #    unreadable device would have failed at attach, above.
+          sudo "$FS" -f -n "$DEV" > post-fsck.log 2>&1 || true
           cat post-fsck.log
-          if grep -qi "can't open\|cannot open\|no such file" post-fsck.log; then
-            echo "::warning::$FS could not read root.dmg -- image ships UNVERIFIED"
-          elif grep -qi "needs repair\|is damaged\|volume was modified\|rebuild" post-fsck.log; then
+          hdiutil detach "$DEV" -force || sudo umount -f "$DEV" || true
+          if grep -qi "needs repair\|is damaged\|rebuild" post-fsck.log; then
             echo "::error::HFS volume is still damaged after repair -- do not flash this image"
             exit 1
           fi
