@@ -22,3 +22,4 @@ SAGIT AKS:
 SAGIT: userspace panic ignored
 SAGIT CS: %s csflags=0x%x
 SAGIT AMFI:
+SAGIT NO IOMEDIA
