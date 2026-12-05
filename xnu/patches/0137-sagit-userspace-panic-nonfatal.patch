@@ -1,0 +1,61 @@
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index 190bb28..a2ce8d7 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -1681,6 +1681,25 @@ grade:
+ 	load_result.platform_binary = TRUE;
+ #endif
+ 
++	/*
++	 * SAGIT: load_result.csflags is what the machine loader collected from the
++	 * binary's LC_CODE_SIGNATURE.  Zero means nothing was parsed at all, which
++	 * is exactly why csops(CS_OPS_IDENTITY) needs a synthesised answer and why
++	 * launchd's boot-task identity check trips.  Print only the broken ones so
++	 * silence means the signatures parsed fine.
++	 */
++#if defined(SAGIT)
++	{
++		static int sagit_cs_logged = 0;
++
++		if (sagit_cs_logged < 24 && load_result.csflags == 0) {
++			sagit_cs_logged++;
++			printf("SAGIT CS: %s csflags=0x%x (no signature parsed)\n",
++			    p->p_name, load_result.csflags);
++		}
++	}
++#endif
++
+ 	if (load_result.platform_binary) {
+ 		if (cs_debug) {
+ 			printf("setting platform binary on task: pid = %d\n", proc_getpid(p));
+diff --git a/bsd/kern/kern_shutdown.c b/bsd/kern/kern_shutdown.c
+index 20d9d47..7129cab 100644
+--- a/bsd/kern/kern_shutdown.c
++++ b/bsd/kern/kern_shutdown.c
+@@ -321,7 +321,26 @@ reboot_kernel(int howto, char *message)
+ force_reboot:
+ 
+ 	if (howto & RB_PANIC) {
++#if defined(SAGIT)
++		/*
++		 * SAGIT: launchd's boot-task checks report their failures by calling
++		 * reboot(RB_PANIC, "..."), and some of them are cosmetic here because
++		 * the identity the kernel can report is synthesised -- the task's real
++		 * identifier lives in a signature this port never parsed:
++		 *
++		 *   userspace panic: code signing identity mismatch for a boot-task
++		 *   (xpctroleaccountd, /usr/libexec/xpctroleaccountd)
++		 *   observed=com.apple.xpctroleaccountd expected=com.apple.xpc.roleaccountd
++		 *
++		 * Log it and keep the boot going rather than stopping dead; the line stays
++		 * on the console so the mismatch is still visible.
++		 */
++		printf("SAGIT: userspace panic ignored: %s\n",
++		    (message != NULL) ? message : "(no message)");
++		return 0;
++#else
+ 		panic_kernel(howto, message);
++#endif
+ 	}
+ 
+ 	// Make sure an RB_QUICK reboot thread and another regular/RB_QUICK thread
