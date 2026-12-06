@@ -1,0 +1,127 @@
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 32d4f1a..ec9b88e 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -61,7 +61,15 @@ enum {
+ #define SWEET_FB_NOTIFY_TYPES           8
+ #define SWEET_FB_NOTIFY_VSYNC           5
+ #define SWEET_FB_VSYNC_US               16667
+-#define SWEET_FB_DOT_PITCH              395     /* ppi, 6.67" 1080x2400 */
++#define SWEET_FB_DOT_PITCH              458     /* ppi, as the iPhone X panel */
++/*
++ * The userland only carries layout data for real iPhone screens, and this is
++ * an iPhone10,3 image: present the display as the iPhone X panel (1125x2436,
++ * 375x812 points at 3x) and show the centred part of it on the 1080x1920
++ * panel.  Boot-arg sweetfb_native=1 reports the real panel size instead.
++ */
++#define SWEET_FB_LOGICAL_W              1125
++#define SWEET_FB_LOGICAL_H              2436
+ #define SWEET_FB_FORMAT_BGRA            0x42475241
+ 
+ /*
+@@ -96,6 +104,8 @@ class AppleCLCD : public IOMobileFramebuffer {
+ public:
+ 	uint64_t      fPhys;
+ 	uint32_t      fWidth, fHeight, fRowBytes;
++	uint32_t      fLogicalW, fLogicalH;     /* size reported to userland */
++	int32_t       fOffX, fOffY;             /* logical origin of the panel */
+ 	uintptr_t     fPixels;          /* kernel mapping of the panel memory */
+ 	IOMemoryMap  *fMap;
+ 	SweetSurface *fSurface;         /* the panel memory as an IOSurface */
+@@ -160,6 +170,20 @@ AppleCLCD::start(IOService *provider)
+ 	if (fRowBytes < fWidth * 4) {
+ 		fRowBytes = fWidth * 4;
+ 	}
++	{
++		int native = 0;
++
++		PE_parse_boot_argn("sweetfb_native", &native, sizeof(native));
++		fLogicalW = fWidth;
++		fLogicalH = fHeight;
++		if (!native && fWidth <= SWEET_FB_LOGICAL_W &&
++		    fHeight <= SWEET_FB_LOGICAL_H) {
++			fLogicalW = SWEET_FB_LOGICAL_W;
++			fLogicalH = SWEET_FB_LOGICAL_H;
++		}
++		fOffX = (int32_t)(fLogicalW - fWidth) / 2;
++		fOffY = (int32_t)(fLogicalH - fHeight) / 2;
++	}
+ 	fLock = IOLockAlloc();
+ 	fClients = OSArray::withCapacity(4);
+ 	fSurface = sweet_surface_create_physical(fPhys, fWidth, fHeight, fRowBytes, SWEET_FB_FORMAT_BGRA);
+@@ -289,6 +313,19 @@ AppleCLCD::swap(const uint8_t *rec)
+ 		if (dx < 0 || dy < 0) {
+ 			dx = dy = 0;
+ 		}
++		/* Logical (presented) display coordinates -> panel coordinates. */
++		dx -= fOffX;
++		dy -= fOffY;
++		if (dx < 0) {
++			sx -= dx;
++			w += dx;
++			dx = 0;
++		}
++		if (dy < 0) {
++			sy -= dy;
++			h += dy;
++			dy = 0;
++		}
+ 		if (w > (int32_t)s->width - sx) {
+ 			w = (int32_t)s->width - sx;
+ 		}
+@@ -424,8 +461,8 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+ 		outCount = 1;
+ 		break;
+ 	case kSweetFBGetDisplaySize:
+-		out[0] = fFB->fWidth;
+-		out[1] = fFB->fHeight;
++		out[0] = fFB->fLogicalW;
++		out[1] = fFB->fLogicalH;
+ 		outCount = 2;
+ 		break;
+ 	case kSweetFBIsMainDisplay:
+diff --git a/iokit/Kernel/arm/hid/SweetHID.cpp b/iokit/Kernel/arm/hid/SweetHID.cpp
+index ad21575..1a89722 100644
+--- a/iokit/Kernel/arm/hid/SweetHID.cpp
++++ b/iokit/Kernel/arm/hid/SweetHID.cpp
+@@ -371,6 +371,7 @@ protected:
+ 	virtual UInt32 getProductID() APPLE_KEXT_OVERRIDE { return 2; }
+ private:
+ 	IOLock *fLock;
++	int fLogicalW, fLogicalH, fOffX, fOffY;
+ 	bool fDown[SWEET_TOUCH_FINGERS];
+ 	IOFixed fX[SWEET_TOUCH_FINGERS];
+ 	IOFixed fY[SWEET_TOUCH_FINGERS];
+@@ -434,6 +435,20 @@ SweetHIDTouch::start(IOService *provider)
+ 	if (!fLock || !IOHIDEventService::start(provider)) {
+ 		return false;
+ 	}
++	{
++		/*
++		 * The digitizer covers the panel, but userland works in the logical
++		 * (presented) display size; SweetFramebuffer.cpp explains why that is
++		 * the iPhone X panel.  Keep the two in step.
++		 */
++		int native = 0;
++
++		PE_parse_boot_argn("sweetfb_native", &native, sizeof(native));
++		fLogicalW = native ? 1080 : 1125;
++		fLogicalH = native ? 1920 : 2436;
++		fOffX = (fLogicalW - 1080) / 2;
++		fOffY = (fLogicalH - 1920) / 2;
++	}
+ 	/* The digitizer covers the main display (backboardd maps it 1:1). */
+ 	setProperty("DisplayIntegrated", kOSBooleanTrue);
+ 	setProperty("SurfaceWidth", (unsigned long long)(64 << 16), 32);	/* mm, 16.16 */
+@@ -459,8 +474,9 @@ SweetHIDTouch::touch(int finger, bool down, int x, int y)
+ 
+ 	IOLockLock(fLock);
+ 	bool was = fDown[finger];
+-	IOFixed nx = (IOFixed)(((int64_t)x << 16) / 1080);
+-	IOFixed ny = (IOFixed)(((int64_t)y << 16) / 1920);
++	/* Panel pixels -> the presented display (see SweetFramebuffer.cpp). */
++	IOFixed nx = (IOFixed)(((int64_t)(x + fOffX) << 16) / fLogicalW);
++	IOFixed ny = (IOFixed)(((int64_t)(y + fOffY) << 16) / fLogicalH);
+ 	bool moved = down && (nx != fX[finger] || ny != fY[finger]);
+ 	if (was == down && !moved) {
+ 		IOLockUnlock(fLock);
