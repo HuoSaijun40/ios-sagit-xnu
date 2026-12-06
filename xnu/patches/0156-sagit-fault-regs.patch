@@ -1,0 +1,102 @@
+diff --git a/bsd/uxkern/ux_exception.c b/bsd/uxkern/ux_exception.c
+index e1f1107..d1f1be0 100644
+--- a/bsd/uxkern/ux_exception.c
++++ b/bsd/uxkern/ux_exception.c
+@@ -46,6 +46,7 @@
+ #include <sys/ux_exception.h>
+ 
+ #include <mach/vm_types.h>              /* mach_vm_address_t */
++#include <mach/arm/thread_status.h>     /* arm_thread_state64_t */
+ #include <libkern/copyio.h>             /* copyin */
+ 
+ /*
+@@ -165,6 +166,80 @@ sagit_fault_slot_for(const char *name)
+  */
+ extern mach_vm_address_t machine_thread_pc(thread_t thread);
+ 
++/*
++ * Same reason: the prototype lives behind MACH_KERNEL_PRIVATE too, but this one
++ * hands back the whole saved register file, which is what identifies the object
++ * that came back NULL.
++ */
++extern kern_return_t machine_thread_get_state(thread_t thread,
++    thread_flavor_t flavor, thread_state_t state,
++    mach_msg_type_number_t *count);
++
++/*
++ * Print the argument registers and whatever strings they point at.
++ *
++ * The three NULL sites all dereference a pointer that some call handed back,
++ * and no symbol table exists to ask which call that was.  The registers are the
++ * next best thing: x0..x3 at the fault usually still hold the failing call's
++ * arguments (or the object it returned), and a string at one of them names the
++ * player (a path, a service name, an ObjC class via its isa).
++ */
++static void
++sagit_fault_dump_regs(thread_t thread)
++{
++	arm_thread_state64_t	state;
++	mach_msg_type_number_t	count = ARM_THREAD_STATE64_COUNT;
++	char			buf[48];
++	uint64_t		ptr;
++	int			i, j, k, len, ok;
++
++	if (machine_thread_get_state(thread, ARM_THREAD_STATE64,
++	    (thread_state_t)&state, &count) != KERN_SUCCESS) {
++		return;
++	}
++
++	printf("SAGIT FAULT: regs x0 0x%llx x1 0x%llx x2 0x%llx x3 0x%llx "
++	    "x4 0x%llx x5 0x%llx x19 0x%llx x20 0x%llx\n",
++	    (long long)state.x[0], (long long)state.x[1], (long long)state.x[2],
++	    (long long)state.x[3], (long long)state.x[4], (long long)state.x[5],
++	    (long long)state.x[19], (long long)state.x[20]);
++
++	for (i = 0; i < 4; i++) {
++		ptr = state.x[i];
++		/* Two hops: the value itself, then one dereference (isa/pointer). */
++		for (j = 0; j < 2; j++) {
++			if (ptr < 0x1000 || ptr >= 0xffff000000000000ULL) {
++				break;
++			}
++			memset(buf, 0, sizeof(buf));
++			if (copyin((user_addr_t)ptr, buf, sizeof(buf) - 1) != 0) {
++				break;
++			}
++			ok = 1;
++			len = 0;
++			for (k = 0; k < (int)sizeof(buf) - 1 && buf[k] != 0; k++) {
++				if (buf[k] < 0x20 || buf[k] > 0x7e) {
++					ok = 0;
++					break;
++				}
++				len++;
++			}
++			if (ok && len >= 4) {
++				buf[len] = 0;
++				printf("SAGIT FAULT: x%d%s \"%s\"\n", i,
++				    j == 0 ? "" : "->", buf);
++				break;
++			}
++			if (j == 0) {
++				if (copyin((user_addr_t)ptr, &ptr,
++				    sizeof(ptr)) != 0) {
++					break;
++				}
++			}
++		}
++	}
++}
++
+ /*
+  * adrp + add / adrp + ldr pairs in the code window are how a literal string
+  * gets into an argument register -- that is where the assertion message comes
+@@ -291,6 +366,8 @@ sagit_fault_dump_code(thread_t thread, uint64_t subcode, int exception)
+ 	}
+ 	printf("\n");
+ 
++	sagit_fault_dump_regs(thread);
++
+ 	if (eb == 0 && sagit_fault_dump_literals(at, before,
+ 	    SAGIT_CODE_BEFORE) == 0) {
+ 		/* No string to show, so the raw words are the only evidence left. */

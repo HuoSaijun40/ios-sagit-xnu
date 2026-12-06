@@ -1,0 +1,23 @@
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+index 46733ee..ad2becb 100644
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -515,6 +515,18 @@ bsd_init(void)
+ #endif
+ #endif
+ 
++#if defined(SAGIT)
++	/*
++	 * Which kernel is running?
++	 *
++	 * Everything in this port is identified by console output, so a run that
++	 * "does nothing" is ambiguous: it may simply be an older image.  Print a
++	 * stamp as the first line of bsd_init so any photo of the log says which
++	 * build produced it.  Bump the tag when the patch series changes.
++	 */
++	printf("SAGIT KERNEL: patch series through 0155 (cs keep-valid)\n");
++#endif
++
+ #if defined(SAGIT)
+ /*
+  * Binary-search the bsd_init() failure: panic after this many init groups.
