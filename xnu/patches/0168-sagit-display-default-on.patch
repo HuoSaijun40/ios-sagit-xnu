@@ -1,0 +1,18 @@
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index c333a1c..5dbba3c 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -175,11 +175,11 @@ AppleCLCD::start(IOService *provider)
+ 	 * display port landed.  Boot with sagitfb=1 to turn it back on.
+ 	 */
+ 	{
+-		int enable = 0;
++		int enable = 1;      /* on by default: the panic did not reproduce */
+ 
+ 		PE_parse_boot_argn("sagitfb", &enable, sizeof(enable));
+ 		if (!enable) {
+-			printf("SWEET FB: disabled (boot-arg sagitfb=1 enables)\n");
++			printf("SWEET FB: disabled (boot-arg sagitfb=0)\n");
+ 			return false;
+ 		}
+ 	}
