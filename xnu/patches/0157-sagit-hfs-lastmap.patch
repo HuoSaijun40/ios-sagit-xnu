@@ -1,0 +1,60 @@
+diff --git a/bsd/sagit_hfs/core/FileExtentMapping.c b/bsd/sagit_hfs/core/FileExtentMapping.c
+index 54a6c59..82ad47b 100644
+--- a/bsd/sagit_hfs/core/FileExtentMapping.c
++++ b/bsd/sagit_hfs/core/FileExtentMapping.c
+@@ -364,6 +364,16 @@ static OSErr DeleteExtentRecord(
+ //
+ //_________________________________________________________________________________
+ 
++/*
++ * Which file did the mapping last look at?  The free trace in VolumeAllocation.c
++ * reports the block range and the caller tag but not the file, and the console
++ * shows "map past eof fileID N" immediately before every repeated dealloc, so
++ * carrying the last mapped fileID across lets the two lines be joined without
++ * threading a new argument through BlockDeallocate's nineteen callers.
++ */
++uint32_t sagit_hfs_map_fileid;
++int64_t  sagit_hfs_map_ffblocks;
++
+ OSErr MapFileBlockC (
+ 	ExtendedVCB		*vcb,				// volume that file resides on
+ 	FCB				*fcb,				// FCB of file
+@@ -390,6 +400,9 @@ OSErr MapFileBlockC (
+ 	allocBlockSize = vcb->blockSize;
+ 	sectorSize = VCBTOHFS(vcb)->hfs_logical_block_size;
+ 
++	sagit_hfs_map_fileid = fcb->ff_cp->c_fileid;
++	sagit_hfs_map_ffblocks = (int64_t)fcb->ff_blocks;
++
+ 	err = SearchExtentFile(vcb, fcb, offset, &foundKey, foundData, &foundIndex, &hint, &nextFABN);
+ 	if (err == noErr) {
+ 		startBlock = foundData[foundIndex].startBlock;
+diff --git a/bsd/sagit_hfs/core/VolumeAllocation.c b/bsd/sagit_hfs/core/VolumeAllocation.c
+index bd982a0..9276696 100644
+--- a/bsd/sagit_hfs/core/VolumeAllocation.c
++++ b/bsd/sagit_hfs/core/VolumeAllocation.c
+@@ -331,6 +331,10 @@ static OSErr BlockMarkFreeInternal(
+  */
+ #define SAGIT_FREE_RING_LEN 16
+ 
++/* Last file MapFileBlockC looked at; see the comment over there. */
++extern uint32_t sagit_hfs_map_fileid;
++extern int64_t  sagit_hfs_map_ffblocks;
++
+ struct sagit_free_rec {
+ 	u_int32_t	blk;
+ 	u_int32_t	num;
+@@ -370,9 +374,11 @@ sagit_dump_free_ring(const char *tag, ExtendedVCB *vcb, u_int32_t blk,
+ 	 * decide whether the bounds check should have caught it before the bitmap
+ 	 * check did.
+ 	 */
+-	printf("SAGIT HFS: %s blk %u num %u who %s total %u limit %u bmio %u (dump %d)\n",
++	printf("SAGIT HFS: %s blk %u num %u who %s total %u limit %u bmio %u "
++	    "lastmap %u ff %lld (dump %d)\n",
+ 	    tag, blk, num, who, vcb->totalBlocks, vcb->allocLimit,
+-	    vcb->vcbVBMIOSize, dumps);
++	    vcb->vcbVBMIOSize, sagit_hfs_map_fileid,
++	    (long long)sagit_hfs_map_ffblocks, dumps);
+ 	for (i = 0; i < SAGIT_FREE_RING_LEN; i++) {
+ 		struct sagit_free_rec *rec =
+ 		    &sagit_free_ring[(sagit_free_ring_pos + i) % SAGIT_FREE_RING_LEN];
