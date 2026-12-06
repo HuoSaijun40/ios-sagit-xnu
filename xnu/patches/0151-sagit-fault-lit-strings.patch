@@ -1,0 +1,159 @@
+diff --git a/bsd/uxkern/ux_exception.c b/bsd/uxkern/ux_exception.c
+index 59e1c91..e1f1107 100644
+--- a/bsd/uxkern/ux_exception.c
++++ b/bsd/uxkern/ux_exception.c
+@@ -124,6 +124,10 @@ ux_exception(int                        exception,
+ #define SAGIT_FAULT_PER_PROC    8
+ #define SAGIT_FAULT_TOTAL       240
+ 
++/* Code window around the faulting instruction: 12 words back, 8 forward. */
++#define SAGIT_CODE_BEFORE       12
++#define SAGIT_CODE_AFTER        8
++
+ struct sagit_fault_slot {
+ 	char	name[2 * MAXCOMLEN + 1];
+ 	int	count;
+@@ -161,14 +165,90 @@ sagit_fault_slot_for(const char *name)
+  */
+ extern mach_vm_address_t machine_thread_pc(thread_t thread);
+ 
++/*
++ * adrp + add / adrp + ldr pairs in the code window are how a literal string
++ * gets into an argument register -- that is where the assertion message comes
++ * from.  Read those strings out and print them: there is no symbol table on
++ * this port, so this is the only way to see *which* assertion fired.
++ * Returns how many strings it printed.
++ */
++static int
++sagit_fault_dump_literals(uint64_t at_pc, const uint32_t *w, int n)
++{
++	char		buf[64];
++	uint64_t	ptr;
++	int64_t		page, target, imm;
++	int		i, j, len, found, printed = 0;
++	uint32_t	a, b;
++	int		rd;
++
++	for (i = 0; i + 1 < n; i++) {
++		a = w[i];
++		b = w[i + 1];
++
++		if ((a & 0x9f000000U) != 0x90000000U) {         /* adrp */
++			continue;
++		}
++		rd = (int)(a & 31);
++		imm = (int64_t)((((a >> 5) & 0x7ffff) << 2) | ((a >> 29) & 3));
++		if (imm & (1 << 20)) {
++			imm -= (1 << 21);
++		}
++		page = (int64_t)((at_pc + (uint64_t)(i - n) * 4) & ~0xfffULL) +
++		    (imm << 12);
++
++		if ((b & 0xffc00000U) == 0x91000000U &&          /* add xd, xn, #imm12 */
++		    (int)((b >> 5) & 31) == rd && (int)(b & 31) == rd) {
++			target = page + (int64_t)((b >> 10) & 0xfff);
++		} else if ((b & 0xffc00000U) == 0xf9400000U &&   /* ldr xd, [xn, #imm] */
++		    (int)((b >> 5) & 31) == rd) {
++			target = page + (int64_t)(((b >> 10) & 0xfff) * 8);
++			if (target <= 0 || target >= 0xffff000000000000LL) {
++				continue;
++			}
++			if (copyin((user_addr_t)target, &ptr, sizeof(ptr)) != 0) {
++				continue;
++			}
++			target = (int64_t)ptr;
++		} else {
++			continue;
++		}
++
++		if (target <= 0 || target >= 0xffff000000000000LL) {
++			continue;
++		}
++		memset(buf, 0, sizeof(buf));
++		if (copyin((user_addr_t)target, buf, sizeof(buf) - 1) != 0) {
++			continue;
++		}
++
++		found = 1;
++		len = 0;
++		for (j = 0; j < (int)sizeof(buf) - 1 && buf[j] != 0; j++) {
++			if (buf[j] < 0x20 || buf[j] > 0x7e) {
++				found = 0;
++				break;
++			}
++			len++;
++		}
++		if (!found || len < 6) {
++			continue;
++		}
++		buf[len] = 0;
++		printf("SAGIT FAULT: lit 0x%llx \"%s\"\n", (long long)target, buf);
++		printed++;
++	}
++	return printed;
++}
++
+ /*
+  * Read the bytes around the faulting instruction straight out of the process.
+  *
+  * There is no symbol table for the userland binaries on this port, and the
+  * daemon's own text is slid per exec (that is why the same assertion shows up
+  * at a different address for every respawn, with only the low page offset
+- * stable).  Dumping the instruction words lets the assertion or the NULL-check
+- * be identified from the encoding alone, without the image.
++ * stable).  Dumping the instruction words plus the literals they point at lets
++ * the assertion or the NULL-check be identified without the image.
+  *
+  * For EXC_BREAKPOINT the subcode already is the trapping instruction address.
+  * For EXC_BAD_ACCESS it is the address that faulted, which says nothing, so
+@@ -177,11 +257,10 @@ extern mach_vm_address_t machine_thread_pc(thread_t thread);
+ static void
+ sagit_fault_dump_code(thread_t thread, uint64_t subcode, int exception)
+ {
+-	uint32_t		words[8];
+-	user_addr_t		at;
+-	uint64_t		pc;
+-	int			err;
+-	int			i;
++	uint32_t		before[SAGIT_CODE_BEFORE];
++	uint32_t		after[SAGIT_CODE_AFTER];
++	uint64_t		pc, at;
++	int			i, eb, ea;
+ 
+ 	/* Only the three that this probe is for; leave exotic exceptions alone. */
+ 	if (exception != EXC_BREAKPOINT && exception != EXC_BAD_ACCESS &&
+@@ -200,16 +279,27 @@ sagit_fault_dump_code(thread_t thread, uint64_t subcode, int exception)
+ 		return;
+ 	}
+ 
+-	at = (user_addr_t)((pc - 16) & ~3ULL);
+-	err = copyin(at, words, sizeof(words));
+-	printf("SAGIT FAULT: pc 0x%llx code@0x%llx%s", (long long)pc,
+-	    (long long)at, err == 0 ? "" : " (copyin failed)");
+-	if (err == 0) {
+-		for (i = 0; i < 8; i++) {
+-			printf(" %08x", words[i]);
++	at = pc & ~3ULL;
++	eb = copyin((user_addr_t)(at - sizeof(before)), before, sizeof(before));
++	ea = copyin((user_addr_t)at, after, sizeof(after));
++
++	printf("SAGIT FAULT: pc 0x%llx", (long long)pc);
++	if (ea == 0) {
++		for (i = 0; i < SAGIT_CODE_AFTER; i++) {
++			printf(" %08x", after[i]);
+ 		}
+ 	}
+ 	printf("\n");
++
++	if (eb == 0 && sagit_fault_dump_literals(at, before,
++	    SAGIT_CODE_BEFORE) == 0) {
++		/* No string to show, so the raw words are the only evidence left. */
++		printf("SAGIT FAULT: before");
++		for (i = 0; i < SAGIT_CODE_BEFORE; i++) {
++			printf(" %08x", before[i]);
++		}
++		printf("\n");
++	}
+ }
+ #endif
+ 
