@@ -1,0 +1,25 @@
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 5dbba3c..cd88afd 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -74,13 +74,14 @@ enum {
+ #define SWEET_FB_FORMAT_BGRA            0x42475241
+ 
+ /*
+- * mi 6 (sagit) fallback display: the ABL leaves its continuous-splash buffer
+- * in cont_splash_mem and keeps the JDI panel (dsi_jdi_fhd_r63452_cmd,
+- * 1080x1920) scanning it out, but our shim builds boot_args itself and does not
+- * fill PE_Video, so PE_current_console() comes back empty.  Use the region the
+- * device tree declares for exactly this purpose.
++ * mi 6 (sagit) fallback display.  The shim always fills PE_Video from FB_BASE
++ * (shim/fb.h, 0x9d400000, 1080x1920, stride 4320) and that is the buffer the
++ * ABL panel is already scanning -- the console text being visible on the phone
++ * proves it -- so this fallback should never be used.  It matches the same
++ * address anyway, rather than the cont_splash_mem 0x9d600000 from the Linux
++ * device tree, which is a different reservation.
+  */
+-#define SAGIT_FB_PHYS                   0x9d600000ULL
++#define SAGIT_FB_PHYS                   0x9d400000ULL
+ #define SAGIT_FB_WIDTH                  1080
+ #define SAGIT_FB_HEIGHT                 1920
+ #define SAGIT_FB_ROWBYTES               (SAGIT_FB_WIDTH * 4)
