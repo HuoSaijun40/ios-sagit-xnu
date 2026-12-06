@@ -1,0 +1,77 @@
+diff --git a/bsd/sagit_hfs/core/VolumeAllocation.c b/bsd/sagit_hfs/core/VolumeAllocation.c
+index 6698ffd..8ee4de4 100644
+--- a/bsd/sagit_hfs/core/VolumeAllocation.c
++++ b/bsd/sagit_hfs/core/VolumeAllocation.c
+@@ -361,12 +361,23 @@ sagit_dump_free_ring(const char *tag, ExtendedVCB *vcb, u_int32_t blk,
+     u_int32_t num, const char *who)
+ {
+ 	static int dumps;
++	static u_int32_t last_blk, last_num;
+ 	unsigned int i;
+ 
+-	if (dumps >= 8) {
++	/*
++	 * Same range again?  Then the ring holds nothing new -- the caller is
++	 * looping on the same free, and the console needs the space.  Report the
++	 * distinct ranges only, and a handful of those.
++	 */
++	if (dumps > 0 && blk == last_blk && num == last_num) {
++		return;
++	}
++	if (dumps >= 3) {
+ 		return;
+ 	}
+ 	dumps++;
++	last_blk = blk;
++	last_num = num;
+ 
+ 	/*
+ 	 * The geometry travels with the report because the interesting failure is
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index c01b269..70dd297 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -98,9 +98,11 @@ class AppleCLCD : public IOMobileFramebuffer {
+ 
+ 	IOWorkLoop         *fWorkLoop;
+ 	IOTimerEventSource *fVsync;
++	IOTimerEventSource *fLate;      /* re-prints the bring-up summary later */
+ 	uint64_t            fVsyncCount;
+ 
+ 	static void vsyncFired(OSObject *owner, IOTimerEventSource *sender);
++	static void lateFired(OSObject *owner, IOTimerEventSource *sender);
+ 
+ public:
+ 	uint64_t      fPhys;
+@@ -225,9 +227,31 @@ AppleCLCD::start(IOService *provider)
+ 	registerService();
+ 	printf("SWEET FB: AppleCLCD %ux%u stride %u at 0x%llx, default surface %u\n",
+ 	    fWidth, fHeight, fRowBytes, fPhys, fSurface->id);
++
++	/*
++	 * That line scrolls away long before anyone can photograph it, so print it
++	 * once more after the boot tasks have settled: a one-shot timer costs
++	 * nothing and lands in a quiet part of the log.
++	 */
++	fLate = IOTimerEventSource::timerEventSource(this, &AppleCLCD::lateFired);
++	if (fLate != NULL && fWorkLoop->addEventSource(fLate) == kIOReturnSuccess) {
++		fLate->setTimeoutMS(30000);
++	}
+ 	return true;
+ }
+ 
++void
++AppleCLCD::lateFired(OSObject *owner, IOTimerEventSource *sender)
++{
++	AppleCLCD *fb = (AppleCLCD *)owner;
++
++	printf("SWEET FB: summary %ux%u stride %u at 0x%llx surface %u, "
++	    "presented as %ux%u, vsyncs %llu\n",
++	    fb->fWidth, fb->fHeight, fb->fRowBytes, (long long)fb->fPhys,
++	    fb->fSurface ? fb->fSurface->id : 0, fb->fLogicalW, fb->fLogicalH,
++	    fb->fVsyncCount);
++}
++
+ void
+ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ {
