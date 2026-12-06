@@ -1,0 +1,49 @@
+diff --git a/iokit/Kernel/IOService.cpp b/iokit/Kernel/IOService.cpp
+index 1aa95ba..2632564 100644
+--- a/iokit/Kernel/IOService.cpp
++++ b/iokit/Kernel/IOService.cpp
+@@ -6544,6 +6544,7 @@ IOService::waitForService( OSDictionary * matching,
+ {
+ 	IOService * result;
+ 	uint64_t    timeoutNS;
++	const char *sagit_class = NULL;
+ 
+ 	if (timeout) {
+ 		timeoutNS = timeout->tv_sec;
+@@ -6553,8 +6554,36 @@ IOService::waitForService( OSDictionary * matching,
+ 		timeoutNS = UINT64_MAX;
+ 	}
+ 
++	/*
++	 * Which services does userland wait for and not find?  SpringBoard dies on
++	 * "Failed to find the main CDLDisplay", and the only way to know what the
++	 * display stack expects without its sources is to watch the lookups that
++	 * come back empty.  Record the class name before the dictionary is
++	 * released.
++	 */
++	{
++		OSObject * cls = matching ? matching->getObject(gIOProviderClassKey) : NULL;
++
++		if (cls) {
++			OSSymbol * sym = OSDynamicCast(OSSymbol, cls);
++
++			if (sym) {
++				sagit_class = sym->getCStringNoCopy();
++			}
++		}
++	}
++
+ 	result = waitForMatchingService(matching, timeoutNS);
+ 
++	if (result == NULL) {
++		static int sagit_wfs_logged;
++
++		if (sagit_wfs_logged < 24) {
++			sagit_wfs_logged++;
++			printf("SAGIT IOKit: waitForService(%s) found nothing\n",
++			    sagit_class ? sagit_class : "?");		}
++	}
++
+ 	matching->release();
+ 	if (result) {
+ 		result->release();

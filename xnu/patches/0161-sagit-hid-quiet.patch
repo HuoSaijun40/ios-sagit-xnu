@@ -1,0 +1,25 @@
+diff --git a/iokit/Kernel/arm/hid/SweetHID.cpp b/iokit/Kernel/arm/hid/SweetHID.cpp
+index 277e06c..ad21575 100644
+--- a/iokit/Kernel/arm/hid/SweetHID.cpp
++++ b/iokit/Kernel/arm/hid/SweetHID.cpp
+@@ -128,7 +128,19 @@ IOHIDEventService::open(IOService *client, IOOptionBits options, void *context,
+ 		ok = super::open(client, options, data);
+ 	}
+ 	OSSafeReleaseNULL(data);
+-	IOLog("SWEET HID: %s open by %s -> %d\n", getName(), client ? client->getName() : "?", ok);
++	/*
++	 * Only the first few opens are interesting: every SpringBoard relaunch
++	 * opens this again, and the console does not need to say so each time.
++	 */
++	{
++		static int sweet_open_logged;
++
++		if (sweet_open_logged < 4) {
++			sweet_open_logged++;
++			IOLog("SWEET HID: %s open by %s -> %d\n", getName(),
++			    client ? client->getName() : "?", ok);
++		}
++	}
+ 	return ok;
+ }
+ 

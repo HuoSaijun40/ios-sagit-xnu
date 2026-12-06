@@ -1,0 +1,103 @@
+diff --git a/bsd/uxkern/ux_exception.c b/bsd/uxkern/ux_exception.c
+index d1f1be0..8359fc7 100644
+--- a/bsd/uxkern/ux_exception.c
++++ b/bsd/uxkern/ux_exception.c
+@@ -158,6 +158,51 @@ sagit_fault_slot_for(const char *name)
+ 	return free_slot;
+ }
+ 
++/*
++ * Fault sites already described in full.
++ *
++ * A daemon that relaunches in a loop faults at the same instruction every time,
++ * only the ASLR base changes, so the full block (pc + registers + literals +
++ * the 12 words before) was being repeated eight times per process and burying
++ * everything else.  Describe a site once, then print one short line per repeat.
++ * The key is the page offset -- for a breakpoint that is the trapping
++ * instruction, for a bad access it is the field offset (0x0/0x54/0x68).
++ */
++#define SAGIT_SITE_SLOTS        10
++
++struct sagit_site {
++	char	name[2 * MAXCOMLEN + 1];
++	int64_t	key;
++	int	count;
++};
++
++static struct sagit_site sagit_sites[SAGIT_SITE_SLOTS];
++
++static struct sagit_site *
++sagit_site_for(const char *name, int64_t key)
++{
++	struct sagit_site *free_slot = NULL;
++	int i;
++
++	for (i = 0; i < SAGIT_SITE_SLOTS; i++) {
++		struct sagit_site *site = &sagit_sites[i];
++
++		if (site->count > 0) {
++			if (site->key == key &&
++			    strncmp(site->name, name, sizeof(site->name) - 1) == 0) {
++				return site;
++			}
++		} else if (free_slot == NULL) {
++			free_slot = site;
++		}
++	}
++	if (free_slot != NULL) {
++		strlcpy(free_slot->name, name, sizeof(free_slot->name));
++		free_slot->key = key;
++	}
++	return free_slot;
++}
++
+ /*
+  * machine_thread_pc() lives in osfmk/arm64/status.c but kern/thread.h hides
+  * every machine_thread_* prototype behind #ifdef MACH_KERNEL_PRIVATE, which a
+@@ -415,10 +460,21 @@ handle_ux_exception(thread_t                    thread,
+ 				slot->count++;
+ 			}
+ 			sagit_fault_total++;
+-			printf("SAGIT FAULT: %s pid %d exc %d code %lld sub %lld\n",
+-			    p->p_name, proc_getpid(p), exception,
+-			    (long long)code, (long long)subcode);
+-			sagit_fault_dump_code(thread, (uint64_t)subcode, exception);
++			{
++				struct sagit_site *site =
++				    sagit_site_for(p->p_name, (int64_t)(subcode & 0xfff));
++
++				if (site == NULL || ++site->count == 1) {
++					printf("SAGIT FAULT: %s pid %d exc %d code %lld sub %lld\n",
++					    p->p_name, proc_getpid(p), exception,
++					    (long long)code, (long long)subcode);
++					sagit_fault_dump_code(thread, (uint64_t)subcode, exception);
++				} else {
++					/* Same site again: one line is enough. */
++					printf("SAGIT FAULT: %s pc 0x%llx repeat x%d\n",
++					    p->p_name, (long long)subcode, site->count);
++				}
++			}
+ 		}
+ 	}
+ #endif
+diff --git a/osfmk/vm/vm_shared_region.c b/osfmk/vm/vm_shared_region.c
+index db1d613..610489b 100644
+--- a/osfmk/vm/vm_shared_region.c
++++ b/osfmk/vm/vm_shared_region.c
+@@ -137,7 +137,15 @@
+ int shared_region_version = 3;
+ 
+ /* trace level, output is sent to the system log file */
+-int shared_region_trace_level = SHARED_REGION_TRACE_ERROR_LVL;
++/*
++ * Default to silent (sagit).  At ERROR_LVL every shared cache region that is
++ * not in a trust cache prints a line, and on this port *nothing* is in a trust
++ * cache, so the console gets hundreds of identical lines before init runs and
++ * the interesting output scrolls away.  Raise it back at runtime with
++ * `sysctl vm.shared_region_trace_level=1` when the mapping itself is the
++ * question.
++ */
++int shared_region_trace_level = SHARED_REGION_TRACE_NONE_LVL;
+ 
+ /* should local (non-chroot) shared regions persist when no task uses them ? */
+ int shared_region_persistence = 0;      /* no by default */
