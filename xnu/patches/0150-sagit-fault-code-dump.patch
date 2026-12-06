@@ -1,22 +1,29 @@
 diff --git a/bsd/uxkern/ux_exception.c b/bsd/uxkern/ux_exception.c
-index f5aed7a..941a655 100644
+index f5aed7a..59e1c91 100644
 --- a/bsd/uxkern/ux_exception.c
 +++ b/bsd/uxkern/ux_exception.c
-@@ -45,6 +45,10 @@
+@@ -45,6 +45,9 @@
  
  #include <sys/ux_exception.h>
  
-+#include <kern/thread.h>                /* machine_thread_get_state */
++#include <mach/vm_types.h>              /* mach_vm_address_t */
 +#include <libkern/copyio.h>             /* copyin */
-+#include <mach/arm/thread_status.h>     /* arm_thread_state64_t */
 +
  /*
   * Translate Mach exceptions to UNIX signals.
   *
-@@ -149,6 +153,63 @@ sagit_fault_slot_for(const char *name)
+@@ -149,6 +152,65 @@ sagit_fault_slot_for(const char *name)
  	}
  	return free_slot;
  }
++
++/*
++ * machine_thread_pc() lives in osfmk/arm64/status.c but kern/thread.h hides
++ * every machine_thread_* prototype behind #ifdef MACH_KERNEL_PRIVATE, which a
++ * bsd translation unit does not define -- including the header is not enough,
++ * the call still fails as "undeclared function".  Declare the one we need.
++ */
++extern mach_vm_address_t machine_thread_pc(thread_t thread);
 +
 +/*
 + * Read the bytes around the faulting instruction straight out of the process.
@@ -35,8 +42,6 @@ index f5aed7a..941a655 100644
 +sagit_fault_dump_code(thread_t thread, uint64_t subcode, int exception)
 +{
 +	uint32_t		words[8];
-+	arm_thread_state64_t	state;
-+	mach_msg_type_number_t	count = ARM_THREAD_STATE64_COUNT;
 +	user_addr_t		at;
 +	uint64_t		pc;
 +	int			err;
@@ -51,14 +56,10 @@ index f5aed7a..941a655 100644
 +	if (exception == EXC_BREAKPOINT) {
 +		pc = subcode;
 +	} else {
-+		if (machine_thread_get_state(thread, ARM_THREAD_STATE64,
-+		    (thread_state_t)&state, &count) != KERN_SUCCESS) {
-+			return;
-+		}
-+		pc = state.__pc;
++		pc = (uint64_t)machine_thread_pc(thread);
 +	}
 +
-+	/* Kernel half of the address space means get_state gave us the handler. */
++	/* Kernel half of the address space means we got the handler, not the fault. */
 +	if (pc < 0x1000 || pc >= 0xffff000000000000ULL) {
 +		return;
 +	}
@@ -77,7 +78,7 @@ index f5aed7a..941a655 100644
  #endif
  
  /*
-@@ -189,6 +250,7 @@ handle_ux_exception(thread_t                    thread,
+@@ -189,6 +251,7 @@ handle_ux_exception(thread_t                    thread,
  			printf("SAGIT FAULT: %s pid %d exc %d code %lld sub %lld\n",
  			    p->p_name, proc_getpid(p), exception,
  			    (long long)code, (long long)subcode);
