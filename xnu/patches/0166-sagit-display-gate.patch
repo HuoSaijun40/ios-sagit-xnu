@@ -1,0 +1,45 @@
+diff --git a/bsd/uxkern/ux_exception.c b/bsd/uxkern/ux_exception.c
+index 8359fc7..f6ec0bc 100644
+--- a/bsd/uxkern/ux_exception.c
++++ b/bsd/uxkern/ux_exception.c
+@@ -244,10 +244,13 @@ sagit_fault_dump_regs(thread_t thread)
+ 	}
+ 
+ 	printf("SAGIT FAULT: regs x0 0x%llx x1 0x%llx x2 0x%llx x3 0x%llx "
+-	    "x4 0x%llx x5 0x%llx x19 0x%llx x20 0x%llx\n",
++	    "x4 0x%llx x5 0x%llx x19 0x%llx x20 0x%llx x21 0x%llx x22 0x%llx "
++	    "x23 0x%llx x24 0x%llx\n",
+ 	    (long long)state.x[0], (long long)state.x[1], (long long)state.x[2],
+ 	    (long long)state.x[3], (long long)state.x[4], (long long)state.x[5],
+-	    (long long)state.x[19], (long long)state.x[20]);
++	    (long long)state.x[19], (long long)state.x[20],
++	    (long long)state.x[21], (long long)state.x[22],
++	    (long long)state.x[23], (long long)state.x[24]);
+ 
+ 	for (i = 0; i < 4; i++) {
+ 		ptr = state.x[i];
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 70dd297..b2f6dd1 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -168,6 +168,20 @@ AppleCLCD::start(IOService *provider)
+ 	PE_Video video;
+ 
+ 	printf("SWEET FB: AppleCLCD start\n");
++	/*
++	 * Off by default while we bisect: this driver wires and maps the splash
++	 * physical range, and launchd_cache_loader started dying right after the
++	 * display port landed.  Boot with sagitfb=1 to turn it back on.
++	 */
++	{
++		int enable = 0;
++
++		PE_parse_boot_argn("sagitfb", &enable, sizeof(enable));
++		if (!enable) {
++			printf("SWEET FB: disabled (boot-arg sagitfb=1 enables)\n");
++			return false;
++		}
++	}
+ 	if (!IOService::start(provider)) {
+ 		printf("SWEET FB: super start failed\n");
+ 		return false;
