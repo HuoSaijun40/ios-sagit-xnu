@@ -1,0 +1,19 @@
+diff --git a/bsd/uxkern/ux_exception.c b/bsd/uxkern/ux_exception.c
+index f6ec0bc..1ad46f8 100644
+--- a/bsd/uxkern/ux_exception.c
++++ b/bsd/uxkern/ux_exception.c
+@@ -467,7 +467,13 @@ handle_ux_exception(thread_t                    thread,
+ 				struct sagit_site *site =
+ 				    sagit_site_for(p->p_name, (int64_t)(subcode & 0xfff));
+ 
+-				if (site == NULL || ++site->count == 1) {
++				/*
++				 * Full block on the first hit and again every fourth time:
++				 * the assertion string is the only clue to *which* check
++				 * fired, and it must survive the dedupe.
++				 */
++				if (site == NULL || ++site->count == 1 ||
++				    (site->count % 4) == 0) {
+ 					printf("SAGIT FAULT: %s pid %d exc %d code %lld sub %lld\n",
+ 					    p->p_name, proc_getpid(p), exception,
+ 					    (long long)code, (long long)subcode);
