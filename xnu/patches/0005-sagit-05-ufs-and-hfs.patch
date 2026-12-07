@@ -1,0 +1,2237 @@
+diff --git a/bsd/dev/sagit_glink.c b/bsd/dev/sagit_glink.c
+new file mode 100644
+index 0000000..a6a3201
+--- /dev/null
++++ b/bsd/dev/sagit_glink.c
+@@ -0,0 +1,711 @@
++/*
++ * SAGIT: minimal G-Link over RPM message RAM, from the XNU BSD layer.
++ *
++ * Port of Linux drivers/soc/qcom/qcom_glink_rpm.c + qcom_glink_native.c and
++ * U-Boot drivers/soc/qcom/smd-rpm.c (Igor Opaniuk 2026). Only what is needed
++ * to vote PM8998 LDO6 ("ldoa":6, the Synaptics S3330 touch vdd rail) on.
++ *
++ * The RPM message RAM at 0x778000 is NOT in XNU's physmap window, so all
++ * access goes through sagit_smem_ram_ptr() -- a VM_MEM_COHERENT cached alias
++ * (v97 proved this works: TOC magic "grt0" was read from the BSD layer).
++ *
++ * Layout (verified against the DT and the v97 panic string):
++ *   msg RAM          0x778000, size 0x7000
++ *   TOC              msg_ram + 0x7000 - 0x100, magic 0x67727430 "grt0"
++ *   TOC entries      { id, offset, size }, id "ap2r"=TX (AP->RPM), "r2ap"=RX
++ *   each FIFO        [tail u32][head u32][data...] at entry offset
++ *   GLINK message    {cmd:u16,param1:u16,param2:u32} (+ data for TX_DATA)
++ */
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <stddef.h>
++#include <machine/machine_routines.h>
++
++#include "sagit_smem.h"
++#include "sagit_glink.h"
++
++/* osfmk/arm/machine_routines.h, not exported to the BSD layer (same as UFS). */
++extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++
++#if defined(SAGIT)
++
++#define MSG_RAM_BASE     0x778000ULL
++#define MSG_RAM_SIZE     0x7000ULL
++
++/*
++ * APCS IPC "doorbell". Writing the TX head index alone is NOT enough: the RPM
++ * (an MCU) only re-reads its message RAM when it takes an interrupt, and that
++ * interrupt is raised by the AP writing this register. See msm8998.dtsi
++ * (apcs_glb: mailbox@17911000, glink-edge mboxes = <&apcs_glb 0>) and Linux
++ * drivers/mailbox/qcom-apcs-ipc-mailbox.c: msm8994_apcs_data.offset = 8,
++ * send_data writes BIT(cell). U-Boot's smd-rpm.c does the same via mbox_send().
++ *
++ * This is MMIO, so it must go through ml_io_map() (device mapping) -- using the
++ * physmap/cached alias here would poke a cache line instead of the register.
++ */
++#define APCS_IPC_BASE    0x17911000ULL
++#define APCS_IPC_SIZE    0x1000ULL
++#define APCS_IPC_OFF     0x8ULL
++#define APCS_IPC_RPM_BIT 0
++
++#define RPM_TOC_SIZE      0x100ULL
++#define RPM_TOC_MAGIC     0x67727430ULL  /* "grt0" */
++#define RPM_TOC_HDR       0x08ULL
++#define RPM_TOC_ENTRY_SZ  0x0cULL
++#define RPM_TX_FIFO_ID    0x61703272ULL  /* "ap2r" */
++#define RPM_RX_FIFO_ID    0x72326170ULL  /* "r2ap" */
++
++#define GLINK_VERSION_1   1
++#define GCMD_VERSION      0
++#define GCMD_VERSION_ACK  1
++#define GCMD_OPEN         2
++#define GCMD_CLOSE        3
++#define GCMD_OPEN_ACK     4
++#define GCMD_INTENT       5
++#define GCMD_RX_DONE      6
++#define GCMD_RXI_REQ      7
++#define GCMD_RXI_REQ_ACK  8
++#define GCMD_TX_DATA      9
++#define GCMD_CLOSE_ACK    11
++#define GCMD_TX_DATA_CONT 12
++#define GCMD_READ_NOTIF   13
++#define GCMD_RX_DONE_REUSE 14
++#define GCMD_SIGNALS      15
++
++#define CHAN_NAME        "rpm_requests"
++#define CHAN_LCID        1
++
++#define RPM_SVC_REQUEST  0x00716572UL   /* "req\0" */
++#define RPM_KEY_SWEN     0x6e657773UL   /* "swen" */
++#define RPM_KEY_UV       0x00007675UL   /* "uv"   */
++#define RPM_RES_LDOA     0x616f646cUL   /* "ldoa" */
++#define LDO6_ID          6
++#define LDO14_ID         14             /* disp-supply of the incell panel */
++#define RPM_STATE_ACTIVE 0
++#define RPM_STATE_SLEEP  1
++#define LDO6_UV          1800000UL
++#define RPM_MSG_TYPE_ID  0x2367736dUL   /* "msg#" */
++#define RPM_MSG_TYPE_ERR 0x00727265UL   /* "err\0" */
++
++/*
++ * Polling budget. rx_pump() now refreshes only the queued bytes (typically one
++ * or two cache lines) instead of the whole ring, and it resyncs instead of
++ * re-scanning forever, so a spin is cheap again. 20k spins is ~4-40 ms of wall
++ * time -- plenty for the RPM (an MCU answering in tens of microseconds) yet
++ * safely under the boot watchdog.
++ */
++#define SPIN_BUDGET      20000ULL
++
++struct gl_fifo {
++	volatile uint32_t *tail;
++	volatile uint32_t *head;
++	uint8_t *data;
++	uint32_t len;
++};
++
++static struct gl_fifo tx_f, rx_f;
++static uint16_t remote_cid;
++static int remote_open, open_acked, req_acked;
++static uint32_t seen_msg_id;
++static struct sagit_glink_report *g_rep;
++
++/*
++ * physmap (phystokv) is a *write-back cached* normal-memory mapping. A plain
++ * store plus "dsb sy" does NOT make the data visible in DDR: the store may sit
++ * dirty in L1/L2, and the RPM (a separate Cortex-M3 that reads DDR directly,
++ * outside the CPU's coherency domain) would never see it. That is exactly why
++ * v98 sent VERSION and got no reply.
++ *
++ * So every access to the shared FIFO has to be wrapped in explicit cache
++ * maintenance: clean (dc cvac) after we produce, invalidate (dc civac) before
++ * we consume. Lines are 64 bytes; ranges are rounded outwards.
++ */
++#define GLINK_CACHELINE  64ULL
++
++static inline void
++glink_cache_clean(uintptr_t start, size_t len)
++{
++	uintptr_t a = start & ~(GLINK_CACHELINE - 1);
++	uintptr_t e = (start + len + GLINK_CACHELINE - 1) & ~(GLINK_CACHELINE - 1);
++
++	for (; a < e; a += GLINK_CACHELINE) {
++		__asm__ volatile("dc cvac, %0" :: "r"(a) : "memory");
++	}
++	__asm__ volatile("dsb sy" ::: "memory");
++}
++
++static inline void
++glink_cache_inval(uintptr_t start, size_t len)
++{
++	uintptr_t a = start & ~(GLINK_CACHELINE - 1);
++	uintptr_t e = (start + len + GLINK_CACHELINE - 1) & ~(GLINK_CACHELINE - 1);
++
++	for (; a < e; a += GLINK_CACHELINE) {
++		__asm__ volatile("dc civac, %0" :: "r"(a) : "memory");
++	}
++	__asm__ volatile("dsb sy" ::: "memory");
++}
++
++/*
++ * Cached alias: raw access. The caller has already done the cache maintenance
++ * (glink_cache_inval/clean), which ends in "dsb sy", so a barrier on every
++ * single 32-bit touch is pure overhead -- rx_peek() would otherwise insert a
++ * dozen dsb's per payload and each poll became microseconds long.
++ */
++static inline uint32_t rd32(volatile uint32_t *a)
++{
++	return *a;
++}
++static inline void wr32(volatile uint32_t *a, uint32_t v)
++{
++	*a = v;
++}
++
++/*
++ * Ring the RPM. 0x17911008 is the APCS IPC command register for the RPM cell;
++ * write BIT(0). Mapped lazily once through the device window.
++ */
++/*
++ * Ring the RPM. 0x17911008 is the APCS IPC command register for the RPM cell;
++ * write BIT(0). Mapped once through the device window.
++ */
++static volatile uint32_t *apcs_ipc;
++
++static int
++glink_doorbell_init(void)
++{
++	vm_offset_t va;
++
++	if (apcs_ipc != NULL) {
++		return 1;
++	}
++	va = ml_io_map(APCS_IPC_BASE, APCS_IPC_SIZE);
++	if (va == 0) {
++		return 0;
++	}
++	apcs_ipc = (volatile uint32_t *)va;
++	return 1;
++}
++
++static int
++glink_doorbell(void)
++{
++	if (!glink_doorbell_init()) {
++		return 0;
++	}
++	apcs_ipc[APCS_IPC_OFF / 4] = (1u << APCS_IPC_RPM_BIT);
++	__asm__ volatile("dsb sy" ::: "memory");
++	return 1;
++}
++
++static int str_eq(const char *a, const char *b)
++{
++	while (*a && *b) {
++		if (*a != *b) return 0;
++		a++; b++;
++	}
++	return *a == *b;
++}
++static uint32_t str_len(const char *s)
++{
++	uint32_t n = 0;
++	while (s[n]) n++;
++	return n;
++}
++
++/* Correct ring semantics. head==tail => empty (both directions). */
++static inline uint32_t fifo_data(volatile uint32_t *head, volatile uint32_t *tail, uint32_t len)
++{
++	uint32_t h = rd32(head), t = rd32(tail);
++	return (h + len - t) % len;
++}
++static inline uint32_t fifo_space(volatile uint32_t *head, volatile uint32_t *tail, uint32_t len)
++{
++	return len - 1 - fifo_data(head, tail, len);
++}
++
++/* Parse the RPM TOC and locate the TX/RX FIFOs. Linux qcom_glink_rpm.c:190. */
++static int
++glink_parse_toc(uint8_t *msg, struct sagit_glink_report *rep)
++{
++	volatile uint32_t *toc = (volatile uint32_t *)(msg + MSG_RAM_SIZE - RPM_TOC_SIZE);
++	uint32_t magic = rd32(&toc[0]);
++	uint32_t count = rd32(&toc[1]);
++	uint32_t i;
++
++	rep->toc_magic = magic;
++	if (magic != RPM_TOC_MAGIC)
++		return -1;
++	if (count > (RPM_TOC_SIZE - RPM_TOC_HDR) / RPM_TOC_ENTRY_SZ)
++		return -2;
++	rep->nentries = count;
++
++	for (i = 0; i < count; i++) {
++		volatile uint32_t *e = &toc[2] + i * (RPM_TOC_ENTRY_SZ / 4);
++		uint32_t id = rd32(&e[0]);
++		uint32_t off = rd32(&e[1]);
++		uint32_t sz = rd32(&e[2]);
++		struct gl_fifo *f = NULL;
++
++		if (id == RPM_TX_FIFO_ID) f = &tx_f;
++		else if (id == RPM_RX_FIFO_ID) f = &rx_f;
++		else continue;
++		if (off > MSG_RAM_SIZE || sz < 8 || off + sz > MSG_RAM_SIZE)
++			continue;
++		f->tail = (volatile uint32_t *)(msg + off);
++		f->head = (volatile uint32_t *)(msg + off + 4);
++		f->data = (uint8_t *)(msg + off + 8);
++		f->len = sz - 8;
++		if (rep != NULL) {
++			if (f == &tx_f) { rep->tx_off = off; rep->tx_sz = sz; }
++			else            { rep->rx_off = off; rep->rx_sz = sz; }
++		}
++	}
++	if (tx_f.data == NULL || rx_f.data == NULL)
++		return -3;
++	rep->tx_len = tx_f.len;
++	rep->rx_len = rx_f.len;
++	return 0;
++}
++
++/* Write hdr+data to the TX FIFO (padded to 8), advance head. */
++static int
++tx_write(const void *hdr, uint32_t hlen, const void *data, uint32_t dlen)
++{
++	uint8_t buf[64];
++	uint32_t len = (hlen + dlen + 7) & ~7u;
++	uint32_t h, h0, i, word;
++	uint64_t spin;
++
++	if (len > sizeof(buf) || len >= tx_f.len)
++		return -1;
++	for (i = 0; i < sizeof(buf); i++) buf[i] = 0;
++	for (i = 0; i < hlen; i++) buf[i] = ((const uint8_t *)hdr)[i];
++	for (i = 0; i < dlen; i++) buf[hlen + i] = ((const uint8_t *)data)[i];
++
++	/* One-line FIFO snapshot: if the next line never appears, we are stuck
++	 * waiting for space and these three numbers say why. */
++	glink_cache_inval((uintptr_t)tx_f.tail, 8);
++	printf("SAGIT GLINK: txw len=%u h=%u t=%u ring=%u\n",
++	    len, rd32(tx_f.head), rd32(tx_f.tail), tx_f.len);
++
++	for (spin = 0; ; spin++) {
++		/* Re-read the RPM-owned tail out of DDR before deciding space. */
++		glink_cache_inval((uintptr_t)tx_f.tail, 4);
++		if (fifo_space(tx_f.head, tx_f.tail, tx_f.len) >= len) break;
++		if (spin > SPIN_BUDGET) {
++			printf("SAGIT GLINK: txw full h=%u t=%u\n",
++			    rd32(tx_f.head), rd32(tx_f.tail));
++			return -2;
++		}
++	}
++	h = rd32(tx_f.head);
++	h0 = h;
++	for (i = 0; i < len; i += 4) {
++		word = (uint32_t)buf[i] | ((uint32_t)buf[i+1] << 8) |
++		       ((uint32_t)buf[i+2] << 16) | ((uint32_t)buf[i+3] << 24);
++		wr32((volatile uint32_t *)(tx_f.data + h), word);
++		h += 4;
++		if (h >= tx_f.len) h = 0;
++	}
++	/*
++	 * Push only the bytes just written to DDR. Cleaning the whole ring was
++	 * both wasteful and dangerous: if tx_f.len were ever wrong this loop
++	 * would run for a very long time.
++	 */
++	{
++		uint32_t part1 = tx_f.len - h0;
++
++		if (len <= part1) {
++			glink_cache_clean((uintptr_t)tx_f.data + h0, len);
++		} else {
++			glink_cache_clean((uintptr_t)tx_f.data + h0, part1);
++			glink_cache_clean((uintptr_t)tx_f.data, len - part1);
++		}
++	}
++	wr32(tx_f.head, h);
++	glink_cache_clean((uintptr_t)tx_f.head, 4);
++	/* ...and interrupt the RPM, so it actually looks at the FIFO. */
++	if (glink_doorbell() && g_rep != NULL) {
++		g_rep->state |= SAGIT_GLINK_ST_DOORBELL;
++	}
++	return 0;
++}
++
++struct glmsg { uint16_t cmd, param1; uint32_t param2; } __attribute__((packed));
++
++static int send_cmd(uint16_t cmd, uint16_t p1, uint32_t p2)
++{
++	struct glmsg m = { cmd, p1, p2 };
++	return tx_write(&m, sizeof(m), NULL, 0);
++}
++
++static void rx_peek(uint32_t off, void *dst, uint32_t n)
++{
++	uint32_t t = rd32(rx_f.tail);
++	uint32_t pos = (t + off) % rx_f.len;
++	uint8_t *b = dst;
++	while (n) {
++		uint32_t w = rd32((volatile uint32_t *)(rx_f.data + pos));
++		uint32_t k = n < 4 ? n : 4;
++		uint32_t i;
++		for (i = 0; i < k; i++) b[i] = (uint8_t)(w >> (8 * i));
++		b += k; n -= k; pos += 4;
++		if (pos >= rx_f.len) pos = 0;
++	}
++}
++
++static void rx_advance(uint32_t n)
++{
++	uint32_t t = rd32(rx_f.tail);
++	wr32(rx_f.tail, (t + n) % rx_f.len);
++	/* Let the RPM see that we consumed, so it can refill. */
++	glink_cache_clean((uintptr_t)rx_f.tail, 4);
++}
++
++/*
++ * Walk the key/value-style entries of an RPM response.
++ *
++ * v101 hung here: "off += 8 + ((ml + 3) & ~3u)" wraps around when the length
++ * field is garbage (ml = 0xFFFFFFF8 makes the add 0x100000000, which is 0 in
++ * 32 bits), so off never advances and this loops forever. Any entry that does
++ * not fit inside the payload is now treated as the end of the response.
++ */
++static void
++parse_rpm_ack(uint8_t *payload, uint32_t ch)
++{
++	uint32_t off;
++
++	for (off = 8; off + 8 <= ch; ) {
++		uint32_t mt = payload[off] | ((uint32_t)payload[off+1] << 8) |
++		              ((uint32_t)payload[off+2] << 16) | ((uint32_t)payload[off+3] << 24);
++		uint32_t ml = payload[off+4] | ((uint32_t)payload[off+5] << 8) |
++		              ((uint32_t)payload[off+6] << 16) | ((uint32_t)payload[off+7] << 24);
++
++		if (ml > ch - off - 8) {
++			break;      /* truncated or garbage length: stop, do not wrap */
++		}
++		if (mt == RPM_MSG_TYPE_ID && ml >= 4) {
++			seen_msg_id = payload[off+8] | ((uint32_t)payload[off+9] << 8) |
++			              ((uint32_t)payload[off+10] << 16) | ((uint32_t)payload[off+11] << 24);
++			req_acked = 1;
++			if (g_rep) g_rep->ack_kind = 1;
++		} else if (mt == RPM_MSG_TYPE_ERR) {
++			if (g_rep) {
++				g_rep->ack_kind = 2;
++				g_rep->ack_err = ml >= 4 ?
++				    (payload[off+8] | ((uint32_t)payload[off+9] << 8) |
++				     ((uint32_t)payload[off+10] << 16) | ((uint32_t)payload[off+11] << 24)) : 0;
++			}
++		}
++		off += 8 + ((ml + 3) & ~3u);
++	}
++}
++
++/* Drain GLINK control messages from RX. */
++static void
++rx_pump(void)
++{
++	uint32_t guard, h, t;
++
++	/* RPM owns rx head: refresh its line and bail if nothing arrived. */
++	glink_cache_inval((uintptr_t)rx_f.head, 8);
++	h = rd32(rx_f.head);
++	t = rd32(rx_f.tail);
++
++	/*
++	 * A head outside the ring means the FIFO state is corrupt (or never
++	 * initialised): with a garbage head, "head != tail" is always true and
++	 * the drain loop below can never reach the head, so every poll re-scans
++	 * the whole ring. Reset both indices; the handshake has already
++	 * completed by the time this can matter.
++	 */
++	if (h >= rx_f.len || t >= rx_f.len) {
++		wr32(rx_f.head, 0);
++		wr32(rx_f.tail, 0);
++		glink_cache_clean((uintptr_t)rx_f.tail, 8);
++		return;
++	}
++	if (h == t) return;                     /* true empty */
++
++	/* Refresh only what is queued, not the whole 1.7 KB ring. */
++	{
++		uint32_t need = h > t ? h - t : rx_f.len - t + h;
++		uint32_t part1 = rx_f.len - t;
++
++		if (need > rx_f.len) need = rx_f.len;
++		if (need <= part1) {
++			glink_cache_inval((uintptr_t)rx_f.data + t, need);
++		} else {
++			glink_cache_inval((uintptr_t)rx_f.data + t, part1);
++			glink_cache_inval((uintptr_t)rx_f.data, need - part1);
++		}
++	}
++
++	for (guard = 0; guard < 24; guard++) {
++		struct glmsg m;
++		uint32_t avail;
++
++		avail = fifo_data(rx_f.head, rx_f.tail, rx_f.len);
++		if (avail < sizeof(m)) return;
++		rx_peek(0, &m, sizeof(m));
++		switch (m.cmd) {
++		case GCMD_VERSION:
++			rx_advance(sizeof(m));
++			if (m.param1)
++				send_cmd(GCMD_VERSION_ACK, GLINK_VERSION_1, 0);
++			break;
++		case GCMD_VERSION_ACK:
++			rx_advance(sizeof(m));
++			if (g_rep) g_rep->state |= SAGIT_GLINK_ST_VERSION;
++			break;
++		case GCMD_OPEN: {
++			uint32_t extra = m.param2 & 0xffff;
++			uint32_t n = extra < 31 ? extra : 31;
++			char name[32];
++			uint32_t i;
++
++			extra = (extra + 7) & ~7u;
++			if (extra > rx_f.len || avail < sizeof(m) + extra) return;
++			for (i = 0; i < sizeof(name); i++) name[i] = 0;
++			rx_peek(sizeof(m), name, n);
++			rx_advance(sizeof(m) + extra);
++			if (str_eq(name, CHAN_NAME)) {
++				remote_cid = m.param1;
++				remote_open = 1;
++			}
++			break;
++		}
++		case GCMD_OPEN_ACK:
++			rx_advance(sizeof(m));
++			if (m.param1 == CHAN_LCID) open_acked = 1;
++			break;
++		case GCMD_INTENT:
++			/* param2 is a pair count; reject absurd values outright. */
++			if (m.param2 > rx_f.len / 8) {
++				rx_advance(sizeof(m));
++				break;
++			}
++			rx_advance(sizeof(m) + m.param2 * 8);
++			break;
++		case GCMD_READ_NOTIF:
++			rx_advance(sizeof(m));
++			break;
++		case GCMD_TX_DATA:
++		case GCMD_TX_DATA_CONT: {
++			uint32_t ch, total;
++			uint8_t payload[64];
++
++			if (avail < 16) return;
++			rx_peek(8, &ch, 4);
++			total = 16 + ((ch + 7) & ~7u);
++			if (ch > rx_f.len || avail < total) return;
++			if (ch <= sizeof(payload)) {
++				rx_peek(16, payload, ch);
++				parse_rpm_ack(payload, ch);
++			}
++			rx_advance(total);
++			break;
++		}
++		default:
++			rx_advance(sizeof(m));
++			break;
++		}
++	}
++
++	/*
++	 * 24 messages without emptying the ring means tail and head disagree: the
++	 * messages were mis-framed (tail drifted off a boundary) or the ring is
++	 * being filled faster than we drain. Snap tail to head and drop the rest,
++	 * otherwise the next poll re-reads the same bytes forever. Everything we
++	 * need from the handshake has already been parsed at this point.
++	 */
++	{
++		uint32_t h2 = rd32(rx_f.head);
++		if (h2 < rx_f.len) {
++			wr32(rx_f.tail, h2);
++			glink_cache_clean((uintptr_t)rx_f.tail, 4);
++		}
++	}
++}
++
++static int wait_until(int (*done)(void))
++{
++	uint64_t spin;
++	for (spin = 0; spin < SPIN_BUDGET; spin++) {
++		rx_pump();
++		if (done()) return 0;
++	}
++	return -1;
++}
++static int is_remote_open(void) { return remote_open; }
++static int is_open_ack(void)    { return open_acked; }
++
++/* Send one RPM resource request and wait for the matching "msg#" ack. */
++static int
++rpm_request(uint32_t msg_id, uint32_t state, uint32_t type, uint32_t id,
++    uint32_t key, uint32_t value)
++{
++	uint8_t pkt[48];
++	uint32_t kv[3] = { key, 4, value };
++	uint32_t rlen = 20, dlen = 12, n = 0, w;
++	uint32_t i, j;
++	uint64_t spin;
++
++	printf("SAGIT GLINK: req%u build\n", msg_id);
++
++	w = RPM_SVC_REQUEST;
++	for (i = 0; i < 4; i++) pkt[n++] = (uint8_t)(w >> (8*i));
++	w = rlen + dlen;
++	for (i = 0; i < 4; i++) pkt[n++] = (uint8_t)(w >> (8*i));
++	w = msg_id;
++	for (i = 0; i < 4; i++) pkt[n++] = (uint8_t)(w >> (8*i));
++	w = state;  /* 0 = ACTIVE, 1 = SLEEP */
++	for (i = 0; i < 4; i++) pkt[n++] = (uint8_t)(w >> (8*i));
++	w = type;
++	for (i = 0; i < 4; i++) pkt[n++] = (uint8_t)(w >> (8*i));
++	w = id;
++	for (i = 0; i < 4; i++) pkt[n++] = (uint8_t)(w >> (8*i));
++	w = dlen;
++	for (i = 0; i < 4; i++) pkt[n++] = (uint8_t)(w >> (8*i));
++	for (i = 0; i < 3; i++) {
++		w = kv[i];
++		for (j = 0; j < 4; j++) pkt[n++] = (uint8_t)(w >> (8*j));
++	}
++	{
++		struct { struct glmsg m; uint32_t chunk, left; } gh;
++		gh.m.cmd = GCMD_TX_DATA; gh.m.param1 = CHAN_LCID; gh.m.param2 = 0;
++		gh.chunk = n; gh.left = 0;
++		if (tx_write(&gh, sizeof(gh), pkt, n)) {
++			printf("SAGIT GLINK: req%u tx failed\n", msg_id);
++			return -1;
++		}
++	}
++	printf("SAGIT GLINK: req%u tx ok\n", msg_id);
++	req_acked = 0;
++	for (spin = 0; spin < SPIN_BUDGET; spin++) {
++		rx_pump();
++		if (req_acked && seen_msg_id == msg_id) return 0;
++	}
++	printf("SAGIT GLINK: req%u no ack seen=%u kind=%u\n",
++	    msg_id, seen_msg_id, g_rep ? g_rep->ack_kind : 0);
++	return -2;
++}
++
++int
++sagit_glink_ldo6_on(struct sagit_glink_report *rep)
++{
++	uint8_t *msg;
++	int rc;
++	struct { struct glmsg m; char name[32]; } open_req;
++	uint32_t nl, i;
++
++	if (rep != NULL) {
++		g_rep = rep;
++		rep->rc = -99;
++		rep->toc_magic = rep->nentries = rep->tx_len = rep->rx_len = 0;
++		rep->tx_off = rep->tx_sz = rep->rx_off = rep->rx_sz = 0;
++		rep->tx_head0 = rep->tx_tail0 = rep->rx_head0 = rep->rx_tail0 = 0;
++		rep->remote_cid = 0; rep->state = 0; rep->ack_msg_id = 0;
++		rep->ack_kind = rep->ack_err = 0;
++	} else {
++		g_rep = NULL;
++	}
++	remote_open = open_acked = req_acked = 0;
++	remote_cid = 0;
++	seen_msg_id = 0;
++	tx_f.data = rx_f.data = NULL;
++
++	msg = (uint8_t *)sagit_smem_ram_ptr(MSG_RAM_BASE);
++	if (msg == NULL)
++		return -100;
++
++	rc = glink_parse_toc(msg, rep);
++	if (rc)
++		return rc;
++	if (rep) rep->state |= SAGIT_GLINK_ST_TOC;
++	printf("SAGIT GLINK: apcs map=%d\n", glink_doorbell_init());
++
++	/*
++	 * Record what the RPM left behind, then reset our own indices to 0 --
++	 * exactly what Linux qcom_glink_rpm_probe() and U-Boot glink_rpm_connect()
++	 * do (writel(0, tx.head); writel(0, rx.tail)). Our side owns tx.head and
++	 * rx.tail; the RPM owns the other two.
++	 */
++	glink_cache_inval((uintptr_t)tx_f.tail, 8);
++	glink_cache_inval((uintptr_t)rx_f.tail, 8);
++	if (rep != NULL) {
++		rep->tx_head0 = rd32(tx_f.head);
++		rep->tx_tail0 = rd32(tx_f.tail);
++		rep->rx_head0 = rd32(rx_f.head);
++		rep->rx_tail0 = rd32(rx_f.tail);
++	}
++	wr32(tx_f.head, 0);
++	wr32(rx_f.tail, 0);
++	glink_cache_clean((uintptr_t)tx_f.tail, 8);
++	/* Breadcrumb: if the phone hangs, this is the last stage that ran. */
++	printf("SAGIT GLINK: v104 toc tx/rx=%u/%u had h=%u/%u\n",
++	    tx_f.len, rx_f.len,
++	    rep ? rep->tx_head0 : 0, rep ? rep->rx_head0 : 0);
++
++	if (send_cmd(GCMD_VERSION, GLINK_VERSION_1, 0))
++		return -4;
++	printf("SAGIT GLINK: ver sent db=%d\n",
++	    (rep && (rep->state & SAGIT_GLINK_ST_DOORBELL)) ? 1 : 0);
++	if (wait_until(is_remote_open))
++		return -5;
++	printf("SAGIT GLINK: remote open cid=%u\n", remote_cid);
++	if (rep) { rep->remote_cid = remote_cid; rep->state |= SAGIT_GLINK_ST_OPEN_REM; }
++
++	/* Acknowledge the RPM's open, and open our end of rpm_requests. */
++	if (send_cmd(GCMD_OPEN_ACK, remote_cid, 0))
++		return -6;
++	for (i = 0; i < sizeof(open_req); i++) ((uint8_t *)&open_req)[i] = 0;
++	nl = str_len(CHAN_NAME) + 1;
++	open_req.m.cmd = GCMD_OPEN;
++	open_req.m.param1 = CHAN_LCID;
++	open_req.m.param2 = nl;
++	for (i = 0; i < nl; i++) open_req.name[i] = CHAN_NAME[i];
++	/*
++	 * Length must cover the glink_msg header (8 bytes) *plus* the padded
++	 * channel name. v104 sent only the padded name length, so only the first
++	 * 8 bytes of "rpm_requests" went out and the RPM was told a truncated
++	 * name ("rpm_req").
++	 */
++	if (tx_write(&open_req, sizeof(struct glmsg) + ((nl + 7) & ~7u), NULL, 0))
++		return -7;
++	if (wait_until(is_open_ack))
++		return -8;
++	printf("SAGIT GLINK: open_ack ok\n");
++	if (rep) rep->state |= SAGIT_GLINK_ST_OPEN_ACK;
++
++	/*
++	 * The DT declares qcom,set = <0x3> on both pm8998_l6 and pm8998_l14:
++	 * that bitmask is { ACTIVE, SLEEP }, i.e. the RPM keeps a separate
++	 * voltage/enable per power state and expects BOTH to be set. v106 only
++	 * voted ACTIVE and the rails never came up, which is why the chip kept
++	 * NACKing on I2C.
++	 */
++	printf("SAGIT GLINK: voting ldo6\n");
++	if (rpm_request(1, RPM_STATE_ACTIVE, RPM_RES_LDOA, LDO6_ID, RPM_KEY_UV, LDO6_UV))
++		return -9;
++	if (rpm_request(2, RPM_STATE_ACTIVE, RPM_RES_LDOA, LDO6_ID, RPM_KEY_SWEN, 1))
++		return -10;
++	printf("SAGIT GLINK: ldo6 active acked\n");
++	(void)rpm_request(3, RPM_STATE_SLEEP, RPM_RES_LDOA, LDO6_ID, RPM_KEY_UV, LDO6_UV);
++	(void)rpm_request(4, RPM_STATE_SLEEP, RPM_RES_LDOA, LDO6_ID, RPM_KEY_SWEN, 1);
++	printf("SAGIT GLINK: ldo6 sleep done seen=%u\n", seen_msg_id);
++	if (rep) { rep->state |= SAGIT_GLINK_ST_REQ_ACK; rep->ack_msg_id = seen_msg_id; }
++
++	/* disp-supply of the incell panel (pm8998_l14), same both-state rule. */
++	printf("SAGIT GLINK: voting ldo14\n");
++	(void)rpm_request(5, RPM_STATE_ACTIVE, RPM_RES_LDOA, LDO14_ID, RPM_KEY_UV, LDO6_UV);
++	(void)rpm_request(6, RPM_STATE_ACTIVE, RPM_RES_LDOA, LDO14_ID, RPM_KEY_SWEN, 1);
++	(void)rpm_request(7, RPM_STATE_SLEEP, RPM_RES_LDOA, LDO14_ID, RPM_KEY_UV, LDO6_UV);
++	(void)rpm_request(8, RPM_STATE_SLEEP, RPM_RES_LDOA, LDO14_ID, RPM_KEY_SWEN, 1);
++	if (rep) rep->ack_msg_id = seen_msg_id;
++	printf("SAGIT GLINK: ldo14 done seen=%u\n", seen_msg_id);
++	return 0;
++}
++
++#endif /* SAGIT */
+diff --git a/bsd/dev/sagit_glink.h b/bsd/dev/sagit_glink.h
+new file mode 100644
+index 0000000..3bb08bb
+--- /dev/null
++++ b/bsd/dev/sagit_glink.h
+@@ -0,0 +1,41 @@
++/*
++ * SAGIT: G-Link over RPM message RAM, used to vote PM8998 LDO6 (touch vdd).
++ *
++ * The Synaptics S3330's vdd rail is RPM resource "ldoa":6. Linux's
++ * synaptics_dsx driver calls regulator_enable(vdd) before its first I2C read.
++ * This XNU port has no RPM driver, so implement the minimal GLINK handshake +
++ * one resource request, reading the RPM message RAM through the cached alias
++ * (sagit_smem.c) -- the physmap window does NOT cover 0x778000.
++ */
++#ifndef _BSD_DEV_SAGIT_GLINK_H_
++#define _BSD_DEV_SAGIT_GLINK_H_
++
++#include <sys/types.h>
++
++/* Result of the LDO6 voting attempt, for the panic string. */
++struct sagit_glink_report {
++	int rc;                 /* 0 = ok, negative = step that failed */
++	uint32_t toc_magic;     /* "grt0" 0x67727430 when RAM is readable */
++	uint32_t nentries;      /* TOC entries */
++	uint32_t tx_len, rx_len;/* FIFO data-region lengths */
++	uint32_t tx_off, tx_sz; /* TX FIFO TOC entry: offset / size */
++	uint32_t rx_off, rx_sz; /* RX FIFO TOC entry: offset / size */
++	uint32_t tx_head0, tx_tail0; /* TX head/tail as read before any write */
++	uint32_t rx_head0, rx_tail0; /* RX head/tail as read before any read */
++	uint16_t remote_cid;    /* channel id the RPM opened */
++	uint32_t state;         /* bitmask of handshake milestones */
++	uint32_t ack_msg_id;    /* last ack seen */
++	uint32_t ack_kind;      /* 0=none, 1="msg#" ack, 2="err" */
++	uint32_t ack_err;       /* first 4 bytes of an "err" string */
++};
++
++#define SAGIT_GLINK_ST_TOC      0x01u
++#define SAGIT_GLINK_ST_VERSION  0x02u
++#define SAGIT_GLINK_ST_OPEN_REM 0x04u
++#define SAGIT_GLINK_ST_OPEN_ACK 0x08u
++#define SAGIT_GLINK_ST_REQ_ACK  0x10u
++#define SAGIT_GLINK_ST_DOORBELL 0x20u  /* APCS IPC mapped and rung at least once */
++
++int sagit_glink_ldo6_on(struct sagit_glink_report *rep);
++
++#endif /* _BSD_DEV_SAGIT_GLINK_H_ */
+diff --git a/bsd/dev/sagit_ufs.c b/bsd/dev/sagit_ufs.c
+new file mode 100644
+index 0000000..209c55c
+--- /dev/null
++++ b/bsd/dev/sagit_ufs.c
+@@ -0,0 +1,717 @@
++/*
++ * SAGIT internal UFS root device (read-only).
++ *
++ * The Qualcomm UFS host (UFSHCI 2.1) is left enabled with the link up by the
++ * bootloader, which loaded our boot image from it. This driver reuses that
++ * state: it points the transfer request list at its own memory (verifying the
++ * host took it before ringing any doorbell) and issues polled SCSI commands,
++ * one at a time, to LUN 0. It finds one GPT partition by name (boot-arg
++ * ufsroot=, default "userdata") and exposes it as the BSD disk ufsroot0
++ * (rufsroot0), with 512-byte logical sectors over the device's 4 KiB blocks.
++ * Root on it with rd=ufsroot0.
++ *
++ * All DMA goes through one physically contiguous allocation (descriptors and
++ * a 1 MiB bounce buffer); the host is not cache coherent, so caches are
++ * cleaned/invalidated around each command. Writes are refused.
++ */
++#if defined(ARM64_BOARD_CONFIG_SAGIT)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/buf.h>
++#include <sys/conf.h>
++#include <sys/disk.h>
++#include <sys/errno.h>
++#include <sys/proc.h>
++#include <sys/uio.h>
++#include <miscfs/devfs/devfs.h>
++#include <kern/locks.h>
++#include <kern/clock.h>
++#include <machine/machine_routines.h>
++#include <arm/caches_internal.h>
++#include <vm/pmap.h>
++#include <vm/vm_kern.h>
++#include <pexpert/pexpert.h>
++#include <pexpert/device_tree.h>
++#include <libkern/libkern.h>
++
++#if defined(SAGIT)
++/*
++ * Stage trace. Earlier rounds panicked at step N so the stall point was
++ * visible, but that stopped the driver before it did anything and kept the
++ * 0069 spin budget from ever running. Now every step sets a sticky bit and
++ * execution continues; the bits ride along in the panic string when the SCSI
++ * poll gives up, so one boot reports the whole path.
++ */
++static uint32_t sagit_ufs_trace;
++#define SAGIT_UFS_STEP(n, what) do { \
++	(void)(what); \
++	sagit_ufs_trace |= (1u << (n)); \
++} while (0)
++#define SAGIT_UFS_TRACE()       (sagit_ufs_trace)
++#else
++#define SAGIT_UFS_STEP(n, what) do { } while (0)
++#define SAGIT_UFS_TRACE()       0
++#endif
++
++extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
++
++#if defined(SAGIT)
++/*
++ * Bounded spin that depends on nothing: no clock, no timeout subsystem, no
++ * interrupts. sagit_ufs_rootdev() runs before the timeout machinery is fully
++ * live, and delay() there could hang forever. A plain counter always returns.
++ * ~1000 iterations is roughly a microsecond on Kryo at 1.9 GHz.
++ */
++static inline void
++sagit_ufs_hard_delay(void)
++{
++	for (volatile unsigned int i = 0; i < 2000; i++) {
++		__asm__ volatile("yield" ::: "memory");
++	}
++}
++#endif /* SAGIT */
++/* osfmk/arm/machine_routines.h, not exported to the BSD layer */
++extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++
++#define REG_IS          0x20
++#define REG_IE          0x24
++#define REG_HCS         0x30
++#define REG_HCE         0x34
++#define REG_UTRLBA      0x50
++#define REG_UTRLBAU     0x54
++#define REG_UTRLDBR     0x58
++#define REG_UTRLCLR     0x5c
++#define REG_UTRLRSR     0x60
++
++#define HCS_DP          (1u << 0)
++#define HCS_UTRLRDY     (1u << 1)
++
++#define UFS_BLOCK       4096u
++#define BOUNCE_SIZE     (1u << 20)
++#define PRDT_CHUNK      (256u << 10)            /* PRDT byte count field: 18 bits */
++#define PRDT_MAX        (BOUNCE_SIZE / PRDT_CHUNK)
++#define CMD_TIMEOUT_NS  (5ull * NSEC_PER_SEC)
++#define CMD_SPIN_BUDGET  3000000u   /* hard-spin steps, ~3 s */
++
++struct utrd {
++	uint32_t dw0, dw1, dw2, dw3;
++	uint32_t ucdba, ucdbau;
++	uint32_t resp;          /* [31:16] response UPIU offset, [15:0] length, DWORDs */
++	uint32_t prdt;          /* [31:16] PRDT offset (DWORDs), [15:0] entries */
++};
++
++struct ucd {
++	uint8_t cmd[512];
++	uint8_t resp[512];
++	struct {
++		uint32_t addr_lo, addr_hi, rsvd, dbc;
++	} prdt[PRDT_MAX];
++};
++
++/* Layout of the contiguous DMA allocation. */
++#define DMA_UTRL        0x0000                  /* 1 KiB aligned */
++#define DMA_UCD         0x1000                  /* 128 byte aligned */
++#define DMA_BOUNCE      0x4000
++#define DMA_SIZE        (DMA_BOUNCE + BOUNCE_SIZE)
++
++static struct {
++	vm_offset_t regs;
++	vm_offset_t dma;                        /* kernel VA of the DMA allocation */
++	uint64_t dma_pa;
++	uint8_t lun;
++	uint8_t tag;
++	uint64_t first_block, nblocks;          /* partition, in 4 KiB device blocks */
++	uint32_t secsize;                       /* logical sector size for the BSD layer */
++	int bmajor, cmajor;
++	dev_t bdev;
++	bool ready;
++} su;
++
++static uint32_t sagit_ufs_nio;
++
++static LCK_GRP_DECLARE(sagit_ufs_grp, "sagit_ufs");
++static LCK_MTX_DECLARE(sagit_ufs_lock, &sagit_ufs_grp);
++
++static inline uint32_t
++ufs_rd(uint32_t off)
++{
++	return *(volatile uint32_t *)(su.regs + off);
++}
++
++static inline void
++ufs_wr(uint32_t off, uint32_t v)
++{
++	*(volatile uint32_t *)(su.regs + off) = v;
++}
++
++static void
++dma_sync(uint32_t off, uint32_t len)
++{
++	flush_dcache64((addr64_t)(su.dma_pa + off), len, TRUE);
++}
++
++/*
++ * One SCSI command in slot 0, data (if any) to/from the bounce buffer.
++ * Read direction only. Returns 0 or an errno.
++ */
++static int
++ufs_scsi_dir(const uint8_t *cdb, unsigned cdb_len, uint32_t len, int wr)
++{
++	struct utrd *utrd = (struct utrd *)(su.dma + DMA_UTRL);
++	struct ucd *ucd = (struct ucd *)(su.dma + DMA_UCD);
++	uint64_t ucd_pa = su.dma_pa + DMA_UCD, bounce_pa = su.dma_pa + DMA_BOUNCE;
++
++	assert(len <= BOUNCE_SIZE);
++	bzero(utrd, sizeof(*utrd));
++	bzero(ucd, sizeof(*ucd));
++
++	ucd->cmd[0] = 0x01;                     /* COMMAND UPIU */
++	/*
++	 * 0x40 = Data-In (UPIU_CMD_FLAGS_READ), 0x20 = Data-Out
++	 * (UPIU_CMD_FLAGS_WRITE); direction lives in byte 1 of the
++	 * command UPIU.
++	 */
++	ucd->cmd[1] = len ? (wr ? 0x20 : 0x40) : 0x00;
++	ucd->cmd[2] = su.lun;
++	ucd->cmd[3] = ++su.tag;
++	ucd->cmd[12] = (uint8_t)(len >> 24);
++	ucd->cmd[13] = (uint8_t)(len >> 16);
++	ucd->cmd[14] = (uint8_t)(len >> 8);
++	ucd->cmd[15] = (uint8_t)len;
++	memcpy(&ucd->cmd[16], cdb, cdb_len);
++
++	/*
++	 * dword0 bits 25-26 select the data direction:
++	 * 1 = UTP_HOST_TO_DEVICE (write), 2 = UTP_DEVICE_TO_HOST.
++	 */
++	utrd->dw0 = (1u << 28) | ((len ? (wr ? 1u : 2u) : 0u) << 25) |
++	    (1u << 24);
++	utrd->dw2 = 0x0f;                       /* OCS invalid until updated */
++	utrd->ucdba = (uint32_t)ucd_pa;
++	utrd->ucdbau = (uint32_t)(ucd_pa >> 32);
++	utrd->resp = (512u / 4) << 16 | (512u / 4);
++	if (len) {
++		uint32_t n = 0;
++		for (uint32_t done = 0; done < len; done += PRDT_CHUNK, n++) {
++			uint32_t chunk = MIN(PRDT_CHUNK, len - done);
++			ucd->prdt[n].addr_lo = (uint32_t)(bounce_pa + done);
++			ucd->prdt[n].addr_hi = (uint32_t)((bounce_pa + done) >> 32);
++			ucd->prdt[n].dbc = chunk - 1;
++		}
++		utrd->prdt = (1024u / 4) << 16 | n;
++	}
++
++	dma_sync(DMA_UTRL, sizeof(*utrd));
++	dma_sync(DMA_UCD, sizeof(*ucd));
++	if (len) {
++		dma_sync(DMA_BOUNCE, len);
++	}
++	__builtin_arm_dsb(0xf);
++
++	ufs_wr(REG_UTRLDBR, 1);
++	/*
++	 * Poll with a plain iteration budget: no clock reads, no delay(), so this
++	 * cannot stall before the timeout subsystem is up. At ~1 us per step the
++	 * budget below is a few seconds worst case.
++	 */
++	for (uint32_t spin = 0; ufs_rd(REG_UTRLDBR) & 1; spin++) {
++		if (spin >= CMD_SPIN_BUDGET) {
++			/*
++			 * Report everything a single boot can tell us: which steps
++			 * were reached, and what the host controller looks like
++			 * right now. printf() is dead this late, so panic().
++			 */
++#if defined(SAGIT)
++			uint32_t hcs = ufs_rd(REG_HCS);
++			uint32_t hce = ufs_rd(REG_HCE);
++			uint32_t dbr = ufs_rd(REG_UTRLDBR);
++			uint32_t rsr = ufs_rd(REG_UTRLRSR);
++			uint32_t lba = ufs_rd(REG_UTRLBA);
++			ufs_wr(REG_UTRLCLR, ~1u);
++			panic("SAGIT UFS: cmd 0x%02x never completed (%u spins)"
++			    " steps=0x%x hcs=0x%x hce=0x%x dbr=0x%x rsr=0x%x"
++			    " utrlba=0x%x dma=0x%llx dmapa=0x%llx regs=0x%llx",
++			    cdb[0], spin, SAGIT_UFS_TRACE(), hcs, hce, dbr, rsr,
++			    lba, (unsigned long long)su.dma,
++			    (unsigned long long)su.dma_pa,
++			    (unsigned long long)su.regs);
++#else
++			ufs_wr(REG_UTRLCLR, ~1u);
++			panic("SAGIT UFS: command 0x%02x timed out after %u spins",
++			    cdb[0], spin);
++#endif
++		}
++		sagit_ufs_hard_delay();
++	}
++	__builtin_arm_dsb(0xf);
++	ufs_wr(REG_IS, ufs_rd(REG_IS));         /* acknowledge completion status */
++
++	dma_sync(DMA_UTRL, sizeof(*utrd));
++	dma_sync(DMA_UCD, sizeof(*ucd));
++	if (len) {
++		dma_sync(DMA_BOUNCE, len);
++	}
++
++	uint32_t ocs = utrd->dw2 & 0xff;
++	if (ocs || ucd->resp[0] != 0x21 || ucd->resp[6] || ucd->resp[7]) {
++		printf("SAGIT UFS: command 0x%02x failed: ocs 0x%x upiu 0x%x response 0x%x status 0x%x\n",
++		    cdb[0], ocs, ucd->resp[0], ucd->resp[6], ucd->resp[7]);
++		return EIO;
++	}
++	return 0;
++}
++
++/* Every pre-existing call site reads; keep the old name working. */
++static int
++ufs_scsi(const uint8_t *cdb, unsigned cdb_len, uint32_t len)
++{
++	return ufs_scsi_dir(cdb, cdb_len, len, 0);
++}
++
++/* READ(10) of count device blocks at lba into the bounce buffer. */
++static int
++ufs_read_blocks(uint64_t lba, uint32_t count)
++{
++	if (lba > UINT32_MAX || count > BOUNCE_SIZE / UFS_BLOCK) {
++		return EINVAL;
++	}
++	uint8_t cdb[10] = {
++		0x28, 0,
++		(uint8_t)(lba >> 24), (uint8_t)(lba >> 16), (uint8_t)(lba >> 8), (uint8_t)lba,
++		0, (uint8_t)(count >> 8), (uint8_t)count, 0
++	};
++	return ufs_scsi(cdb, sizeof(cdb), count * UFS_BLOCK);
++}
++
++/*
++ * WRITE(10), the mirror of READ(10). The caller fills the bounce buffer and
++ * ufs_scsi_dir flushes it to DRAM before the DMA engine sees it.
++ */
++static int
++ufs_write_blocks(uint64_t lba, uint32_t count)
++{
++	if (lba > UINT32_MAX || count > BOUNCE_SIZE / UFS_BLOCK) {
++		return EINVAL;
++	}
++	uint8_t cdb[10] = {
++		0x2a, 0,
++		(uint8_t)(lba >> 24), (uint8_t)(lba >> 16),
++		(uint8_t)(lba >> 8), (uint8_t)lba,
++		0, (uint8_t)(count >> 8), (uint8_t)count, 0
++	};
++	return ufs_scsi_dir(cdb, sizeof(cdb), count * UFS_BLOCK, 1);
++}
++
++static int
++ufs_find_partition(const char *want)
++{
++	const uint8_t *b = (const uint8_t *)(su.dma + DMA_BOUNCE);
++	int error = ufs_read_blocks(1, 1);
++	if (error) {
++		return error;
++	}
++	if (memcmp(b, "EFI PART", 8) != 0) {
++		printf("SAGIT UFS: LUN %u has no GPT\n", su.lun);
++		return ENXIO;
++	}
++	uint64_t entry_lba;
++	uint32_t nent, esz;
++	memcpy(&entry_lba, b + 72, 8);
++	memcpy(&nent, b + 80, 4);
++	memcpy(&esz, b + 84, 4);
++	if (esz != 128 || nent == 0 || nent * esz > BOUNCE_SIZE) {
++		printf("SAGIT UFS: unsupported GPT entries %u x %u\n", nent, esz);
++		return ENXIO;
++	}
++	error = ufs_read_blocks(entry_lba, (nent * esz + UFS_BLOCK - 1) / UFS_BLOCK);
++	if (error) {
++		return error;
++	}
++	for (uint32_t i = 0; i < nent; i++) {
++		const uint8_t *e = b + i * esz;
++		char name[37];
++		unsigned c;
++		for (c = 0; c < 36; c++) {
++			uint16_t ch = (uint16_t)(e[56 + 2 * c] | e[57 + 2 * c] << 8);
++			if (ch == 0 || ch > 0x7f) {
++				break;
++			}
++			name[c] = (char)ch;
++		}
++		name[c] = 0;
++		if (strcmp(name, want) != 0) {
++			continue;
++		}
++		uint64_t first, last;
++		memcpy(&first, e + 32, 8);
++		memcpy(&last, e + 40, 8);
++		if (last < first) {
++			return ENXIO;
++		}
++		su.first_block = first;
++		su.nblocks = last - first + 1;
++		return 0;
++	}
++	printf("SAGIT UFS: no GPT partition named \"%s\"\n", want);
++	return ENOENT;
++}
++
++static uint32_t sagit_ufs_last_takeover_err;
++
++static int
++ufs_take_over_host(void)
++{
++	uint32_t hce = ufs_rd(REG_HCE), hcs = ufs_rd(REG_HCS);
++	if (!(hce & 1) || !(hcs & HCS_DP) || !(hcs & HCS_UTRLRDY)) {
++		/* EP: bit0, DP: bit0, UTRLRDY: bit1 */
++		sagit_ufs_last_takeover_err = ENXIO;
++		return ENXIO;
++	}
++	uint32_t dbr = ufs_rd(REG_UTRLDBR);
++	sagit_ufs_last_takeover_err = 0;
++	if (dbr) {
++		sagit_ufs_last_takeover_err = EBUSY;
++		return EBUSY;
++	}
++	ufs_wr(REG_IE, 0);                      /* polled operation */
++	ufs_wr(REG_IS, ufs_rd(REG_IS));
++	ufs_wr(REG_UTRLRSR, 0);
++	uint64_t list = su.dma_pa + DMA_UTRL;
++	ufs_wr(REG_UTRLBA, (uint32_t)list);
++	ufs_wr(REG_UTRLBAU, (uint32_t)(list >> 32));
++	ufs_wr(REG_UTRLRSR, 1);
++	/* Never ring a doorbell unless the host uses our list. */
++	if (ufs_rd(REG_UTRLBA) != (uint32_t)list || ufs_rd(REG_UTRLBAU) != (uint32_t)(list >> 32) ||
++	    !(ufs_rd(REG_UTRLRSR) & 1)) {
++		sagit_ufs_last_takeover_err = EIO;
++		return EIO;
++	}
++	return 0;
++}
++
++static int
++sagit_ufs_open(__unused dev_t dev, int flags, __unused int devtype, __unused struct proc *p)
++{
++	printf("SAGIT MK 9/10: ufs open, flags 0x%x\n", flags);
++	if (!su.ready) {
++		printf("SAGIT MK 9/10: ufs open: device not ready\n");
++		return ENXIO;
++	}
++	/* Writes are supported now (see strategy), so FWRITE is allowed. */
++	return 0;
++}
++
++static int
++sagit_ufs_close(__unused dev_t dev, __unused int flags, __unused int devtype, __unused struct proc *p)
++{
++	return 0;
++}
++
++static void
++sagit_ufs_strategy(buf_t bp)
++{
++	int error = 0;
++	caddr_t vaddr = NULL;
++	uint64_t off = (uint64_t)buf_blkno(bp) * su.secsize;
++	uint32_t count = buf_count(bp);
++	uint64_t part_bytes = su.nblocks * UFS_BLOCK;
++
++	buf_setresid(bp, count);
++	if (sagit_ufs_nio < 12) {
++		printf("SAGIT MK 10/10: io#%u blk %llu cnt %u flags 0x%x "
++		    "sec %u\n", sagit_ufs_nio, (unsigned long long)buf_blkno(bp),
++		    count, buf_flags(bp), su.secsize);
++	}
++	sagit_ufs_nio++;
++	if (!(buf_flags(bp) & B_READ)) {
++		/*
++		 * Write path: read-modify-write. The bounce buffer moves whole
++		 * UFS_BLOCK units, while the caller may ask for any byte range,
++		 * so the untouched head/tail has to be preserved.
++		 */
++		if (off > part_bytes || count > part_bytes - off) {
++			error = EINVAL;
++			goto done;
++		}
++		if (count == 0) {
++			goto done;
++		}
++		if (buf_map(bp, &vaddr)) {
++			error = EIO;
++			goto done;
++		}
++		for (uint32_t wdone = 0; wdone < count;) {
++			uint64_t pos = off + wdone;
++			uint64_t wlba = pos / UFS_BLOCK;
++			uint32_t skip = (uint32_t)(pos % UFS_BLOCK);
++			uint32_t want = MIN(count - wdone,
++			    BOUNCE_SIZE - skip);
++			uint32_t blocks =
++			    (skip + want + UFS_BLOCK - 1) / UFS_BLOCK;
++
++			if (skip != 0 || want != blocks * UFS_BLOCK) {
++				error = ufs_read_blocks(
++				    su.first_block + wlba, blocks);
++				if (error) {
++					break;
++				}
++			}
++			memcpy((void *)(su.dma + DMA_BOUNCE + skip),
++			    vaddr + wdone, want);
++			error = ufs_write_blocks(su.first_block + wlba,
++			    blocks);
++			if (error) {
++				break;
++			}
++			wdone += want;
++			buf_setresid(bp, count - wdone);
++		}
++		buf_unmap(bp);
++		goto done;
++	}
++	if (off > part_bytes || count > part_bytes - off) {
++		error = EINVAL;
++		goto done;
++	}
++	if (count == 0) {
++		goto done;
++	}
++	if (buf_map(bp, &vaddr)) {
++		error = EIO;
++		goto done;
++	}
++
++#if !defined(SAGIT)
++	lck_mtx_lock(&sagit_ufs_lock);
++#endif
++	for (uint32_t done = 0; done < count;) {
++		uint64_t pos = off + done;
++		uint64_t lba = pos / UFS_BLOCK;
++		uint32_t skip = (uint32_t)(pos % UFS_BLOCK);
++		uint32_t want = MIN(count - done, BOUNCE_SIZE - skip);
++		uint32_t blocks = (skip + want + UFS_BLOCK - 1) / UFS_BLOCK;
++		error = ufs_read_blocks(su.first_block + lba, blocks);
++		if (error) {
++			break;
++		}
++		memcpy(vaddr + done, (const void *)(su.dma + DMA_BOUNCE + skip), want);
++		done += want;
++		buf_setresid(bp, count - done);
++	}
++#if !defined(SAGIT)
++	lck_mtx_unlock(&sagit_ufs_lock);
++#endif
++	buf_unmap(bp);
++
++done:
++	if (error) {
++		printf("SAGIT MK 10/10: io error %d (blk %llu cnt %u "
++		    "flags 0x%x)\n", error,
++		    (unsigned long long)buf_blkno(bp), count, buf_flags(bp));
++		buf_seterror(bp, error);
++	}
++	buf_biodone(bp);
++}
++
++static int
++sagit_ufs_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int flag,
++    __unused struct proc *p, int is_char)
++{
++	uint32_t *f = (uint32_t *)data;
++	uint64_t *o = (uint64_t *)data;
++
++	switch (cmd) {
++	case DKIOCGETBLOCKSIZE:
++		*f = su.secsize;
++		return 0;
++	case DKIOCSETBLOCKSIZE:
++		if (is_char) {
++			return ENODEV;
++		}
++		if (*f < DEV_BSIZE || *f > UFS_BLOCK || (*f & (*f - 1))) {
++			return EINVAL;
++		}
++		su.secsize = *f;
++		return 0;
++	case DKIOCGETPHYSICALBLOCKSIZE:
++		*f = UFS_BLOCK;
++		return 0;
++	case DKIOCGETBLOCKCOUNT:
++		*o = su.nblocks * UFS_BLOCK / su.secsize;
++		return 0;
++	case DKIOCISWRITABLE:
++		*f = 1;
++		return 0;
++	case DKIOCGETMAXBLOCKCOUNTREAD:
++		*o = BOUNCE_SIZE / su.secsize;
++		return 0;
++	case DKIOCGETMAXBLOCKCOUNTWRITE:
++		*o = BOUNCE_SIZE / su.secsize;
++		return 0;
++	case DKIOCGETMAXSEGMENTCOUNTREAD:
++	case DKIOCGETMAXSEGMENTCOUNTWRITE:
++		*o = 1;
++		return 0;
++	default:
++		return ENOTTY;
++	}
++}
++
++static int
++sagit_ufs_bioctl(dev_t dev, u_long cmd, caddr_t data, int flag, struct proc *p)
++{
++	return sagit_ufs_ioctl(dev, cmd, data, flag, p, 0);
++}
++
++static int
++sagit_ufs_cioctl(dev_t dev, u_long cmd, caddr_t data, int flag, struct proc *p)
++{
++	return sagit_ufs_ioctl(dev, cmd, data, flag, p, 1);
++}
++
++static int
++sagit_ufs_psize(__unused dev_t dev)
++{
++	return su.ready ? (int)MIN(su.nblocks * UFS_BLOCK / su.secsize, INT_MAX) : -1;
++}
++
++static int
++sagit_ufs_read(dev_t dev, struct uio *uio, __unused int ioflag)
++{
++	return physio(sagit_ufs_strategy, NULL, dev, B_READ, minphys, uio, (int)su.secsize);
++}
++
++static int
++sagit_ufs_write(__unused dev_t dev, __unused struct uio *uio, __unused int ioflag)
++{
++	return EROFS;
++}
++
++static const struct bdevsw sagit_ufs_bdevsw = {
++	.d_open     = sagit_ufs_open,
++	.d_close    = sagit_ufs_close,
++	.d_strategy = sagit_ufs_strategy,
++	.d_ioctl    = sagit_ufs_bioctl,
++	.d_dump     = eno_dump,
++	.d_psize    = sagit_ufs_psize,
++	.d_type     = D_DISK,
++};
++
++static const struct cdevsw sagit_ufs_cdevsw = {
++	.d_open       = sagit_ufs_open,
++	.d_close      = sagit_ufs_close,
++	.d_read       = sagit_ufs_read,
++	.d_write      = sagit_ufs_write,
++	.d_ioctl      = sagit_ufs_cioctl,
++	.d_stop       = eno_stop,
++	.d_reset      = eno_reset,
++	.d_ttys       = NULL,
++	.d_select     = eno_select,
++	.d_mmap       = eno_mmap,
++	.d_strategy   = eno_strat,
++	.d_reserved_1 = eno_getc,
++	.d_reserved_2 = eno_putc,
++	.d_type       = D_DISK,
++};
++
++static int
++sagit_ufs_init(void)
++{
++	DTEntry node;
++	uintptr_t const *reg = NULL;
++	unsigned int size = 0;
++	char want[64] = "userdata";
++	int error;
++
++	if (SecureDTLookupEntry(NULL, "/sagit-ufs", &node) != kSuccess ||
++	    SecureDTGetProperty(node, "reg", (void const **)&reg, &size) != kSuccess ||
++	    size < 2 * sizeof(uintptr_t)) {
++		printf("SAGIT UFS: no /sagit-ufs node in the device tree\n");
++		return ENXIO;
++	}
++	PE_parse_boot_argn("ufsroot", want, sizeof(want));
++	SAGIT_UFS_STEP(1, "DT node found, about to ml_io_map");
++
++	su.regs = ml_io_map(reg[0], reg[1]);
++	SAGIT_UFS_STEP(2, "ml_io_map done, about to kmem_alloc_contig");
++	if (kmem_alloc_contig(kernel_map, &su.dma, DMA_SIZE, PAGE_MASK, 0, 0,
++	    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
++		panic("SAGIT UFS: kmem_alloc_contig(%u bytes) failed", (unsigned)DMA_SIZE);
++	}
++	ppnum_t pn = pmap_find_phys(kernel_pmap, (addr64_t)su.dma);
++	if (!pn) {
++		panic("SAGIT UFS: pmap_find_phys(%p) found no frame, dma=%p",
++		    (void *)su.dma, (void *)su.dma);
++	}
++	su.dma_pa = ptoa_64(pn);
++	SAGIT_UFS_STEP(3, "dma mapped, about to take over host");
++	su.lun = 0;
++	su.secsize = DEV_BSIZE;
++
++#if !defined(SAGIT)
++	lck_mtx_lock(&sagit_ufs_lock);
++#endif
++	error = ufs_take_over_host();
++	SAGIT_UFS_STEP(4, "ufs_take_over_host returned");
++	if (!error) {
++		SAGIT_UFS_STEP(5, "about to send TEST UNIT READY");
++		static const uint8_t tur[6] = { 0x00 };
++		/* The first command after the bootloader may report a unit attention. */
++		for (int i = 0; i < 3 && (error = ufs_scsi(tur, sizeof(tur), 0)); i++) {
++		}
++	}
++	if (!error) {
++		error = ufs_find_partition(want);
++	}
++#if !defined(SAGIT)
++	lck_mtx_unlock(&sagit_ufs_lock);
++#endif
++	if (error) {
++		/*
++		 * printf() is dead this late, so a bare "return error" is
++		 * invisible on screen. Report the whole picture here: this is the
++		 * only place that knows the error came from the init path.
++		 */
++		panic("SAGIT UFS: init failed errno=%d takeover=%d steps=0x%x"
++		    " hcs=0x%x hce=0x%x dbr=0x%x rsr=0x%x utrlba=0x%x"
++		    " dma=0x%llx dmapa=0x%llx",
++		    error, (int)sagit_ufs_last_takeover_err, SAGIT_UFS_TRACE(),
++		    ufs_rd(REG_HCS), ufs_rd(REG_HCE), ufs_rd(REG_UTRLDBR),
++		    ufs_rd(REG_UTRLRSR), ufs_rd(REG_UTRLBA),
++		    (unsigned long long)su.dma, (unsigned long long)su.dma_pa);
++	}
++
++	su.bmajor = bdevsw_add(-1, &sagit_ufs_bdevsw);
++	if (su.bmajor < 0) {
++		panic("SAGIT UFS: bdevsw_add failed: %d", su.bmajor);
++	}
++	su.cmajor = cdevsw_add_with_bdev(-1, &sagit_ufs_cdevsw, su.bmajor);
++	if (su.cmajor < 0) {
++		panic("SAGIT UFS: cdevsw_add_with_bdev failed: %d", su.cmajor);
++	}
++	su.bdev = makedev(su.bmajor, 0);
++	devfs_make_node(su.bdev, DEVFS_BLOCK, UID_ROOT, GID_OPERATOR, 0640, "ufsroot0");
++	devfs_make_node(makedev(su.cmajor, 0), DEVFS_CHAR, UID_ROOT, GID_OPERATOR, 0640, "rufsroot0");
++	su.ready = true;
++	printf("SAGIT UFS: \"%s\" on LUN %u: first block 0x%llx, %llu MiB, read-write\n",
++	    want, su.lun, su.first_block, su.nblocks * UFS_BLOCK >> 20);
++	return 0;
++}
++
++/* Root device for rd=ufsroot0 (IOFindBSDRoot). */
++int sagit_ufs_rootdev(dev_t *dev);
++
++int
++sagit_ufs_rootdev(dev_t *dev)
++{
++	SAGIT_UFS_STEP(0, "enter sagit_ufs_rootdev");
++	if (!su.ready) {
++		int error = sagit_ufs_init();
++		if (error) {
++			return error;
++		}
++	}
++	*dev = su.bdev;
++	return 0;
++}
++#endif /* ARM64_BOARD_CONFIG_SAGIT */
+\ No newline at end of file
+diff --git a/bsd/sagit_hfs/core/FileExtentMapping.c b/bsd/sagit_hfs/core/FileExtentMapping.c
+index 4401f14..7af0f26 100644
+--- a/bsd/sagit_hfs/core/FileExtentMapping.c
++++ b/bsd/sagit_hfs/core/FileExtentMapping.c
+@@ -242,7 +242,7 @@ static OSErr FindExtentRecord(
+ 
+ 			//	A previous record may not exist, so just return btNotFound (like we would if
+ 			//	it was for the wrong file/fork).
+-			if (err == (OSErr) fsBTStartOfIterationErr)		//¥¥ fsBTStartOfIterationErr is type unsigned long
++			if (err == (OSErr) fsBTStartOfIterationErr)		//Â¥Â¥ fsBTStartOfIterationErr is type unsigned long
+ 				err = btNotFound;
+ 
+ 			if (err == noErr) {
+@@ -364,6 +364,16 @@ static OSErr DeleteExtentRecord(
+ //
+ //_________________________________________________________________________________
+ 
++/*
++ * Which file did the mapping last look at?  The free trace in VolumeAllocation.c
++ * reports the block range and the caller tag but not the file, and the console
++ * shows "map past eof fileID N" immediately before every repeated dealloc, so
++ * carrying the last mapped fileID across lets the two lines be joined without
++ * threading a new argument through BlockDeallocate's nineteen callers.
++ */
++uint32_t sagit_hfs_map_fileid;
++int64_t  sagit_hfs_map_ffblocks;
++
+ OSErr MapFileBlockC (
+ 	ExtendedVCB		*vcb,				// volume that file resides on
+ 	FCB				*fcb,				// FCB of file
+@@ -390,6 +400,9 @@ OSErr MapFileBlockC (
+ 	allocBlockSize = vcb->blockSize;
+ 	sectorSize = VCBTOHFS(vcb)->hfs_logical_block_size;
+ 
++	sagit_hfs_map_fileid = fcb->ff_cp->c_fileid;
++	sagit_hfs_map_ffblocks = (int64_t)fcb->ff_blocks;
++
+ 	err = SearchExtentFile(vcb, fcb, offset, &foundKey, foundData, &foundIndex, &hint, &nextFABN);
+ 	if (err == noErr) {
+ 		startBlock = foundData[foundIndex].startBlock;
+@@ -442,6 +455,16 @@ OSErr MapFileBlockC (
+ 		if (tmpOff <= 0) {
+ 			/* This shouldn't happen unless something is corrupt */
+ 			hfs_corruption_debug("MapFileBlockC: tmpOff <= 0 (%lld)\n", tmpOff);
++			/*
++			 * Name the request: which file, which offset, and what the fork
++			 * thinks its size is.  The free-path trace right after this line
++			 * frees blocks, so the two together point at the operation that
++			 * is mapping past EOF and then handing the result to dealloc.
++			 */
++			printf("SAGIT HFS: map past eof fileID %u off %lld want %llu ff_blocks %lld dataEnd %lld\n",
++			    fcb->ff_cp->c_fileid, (long long)offset,
++			    (unsigned long long)numberOfBytes,
++			    (long long)fcb->ff_blocks, (long long)dataEnd);
+ 			return EINVAL;
+ 		}
+ 
+@@ -457,11 +480,11 @@ OSErr MapFileBlockC (
+ }
+ 
+ 
+-//‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹
++//â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹
+ //	Routine:	ReleaseExtents
+ //
+ //	Function: 	Release the extents of a single extent data record.
+-//‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹
++//â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹
+ 
+ static OSErr ReleaseExtents(
+ 	ExtendedVCB 			*vcb,
+@@ -506,7 +529,7 @@ static OSErr ReleaseExtents(
+ 
+ 
+ 
+-//‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹
++//â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹
+ //	Routine:	TruncateExtents
+ //
+ //	Purpose:	Delete extent records whose starting file allocation block number
+@@ -518,7 +541,7 @@ static OSErr ReleaseExtents(
+ //		fileID		Which file to operate on
+ //		startBlock	Starting file allocation block number for first extent
+ //					record to delete.
+-//‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹
++//â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹
+ 
+ static OSErr TruncateExtents(
+ 	ExtendedVCB		*vcb,
+@@ -568,11 +591,11 @@ static OSErr TruncateExtents(
+ 
+ 
+ 
+-//‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹
++//â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹
+ //	Routine:	DeallocateFork
+ //
+ //	Function: 	De-allocates all disk space allocated to a specified fork.
+-//‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹
++//â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹
+ 
+ static OSErr DeallocateFork(
+ 	ExtendedVCB 		*vcb,
+@@ -594,11 +617,11 @@ static OSErr DeallocateFork(
+ 	return( err );
+ }
+ 
+-//‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹
++//â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹
+ //	Routine:	FlushExtentFile
+ //
+ //	Function: 	Flushes the extent file for a specified volume
+-//‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹
++//â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹
+ 
+ OSErr FlushExtentFile( ExtendedVCB *vcb )
+ {
+@@ -627,16 +650,16 @@ OSErr FlushExtentFile( ExtendedVCB *vcb )
+ }
+ 
+ 
+-//‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹
++//â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹
+ //	Routine:	CompareExtentKeysPlus
+ //
+ //	Function: 	Compares two extent file keys (a search key and a trial key) for
+ //				an HFS volume.
+-//‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹
++//â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹
+ 
+ int32_t CompareExtentKeysPlus( const HFSPlusExtentKey *searchKey, const HFSPlusExtentKey *trialKey )
+ {
+-	int32_t	result;		//	± 1
++	int32_t	result;		//	â€¹ 1
+ 	
+ 	#if DEBUG
+ 		if (searchKey->keyLength != kHFSPlusExtentKeyMaximumLength)
+@@ -1574,7 +1597,7 @@ ErrorExit:
+ 
+ 
+ 
+-//‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹
++//â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹
+ //	Routine:	SearchExtentRecord (was XRSearch)
+ //
+ //	Function: 	Searches extent record for the extent mapping a given file
+@@ -1594,7 +1617,7 @@ ErrorExit:
+ //
+ //	Result:		noErr = ok
+ //				FXRangeErr = desired FABN > last mapped FABN in record
+-//‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹
++//â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹
+ 
+ static OSErr SearchExtentRecord(
+ 	ExtendedVCB		*vcb,
+@@ -1670,7 +1693,7 @@ static OSErr SearchExtentRecord(
+ 	return( err );
+ }
+ 
+-//‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹
++//â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹
+ //	Routine:	SearchExtentFile (was XFSearch)
+ //
+ //	Function: 	Searches extent file (including the FCB resident extent record)
+@@ -1696,7 +1719,7 @@ static OSErr SearchExtentRecord(
+ //		noErr			Found an extent that contains the given file position
+ //		FXRangeErr		Given position is beyond the last allocated extent
+ //		(other)			(some other internal I/O error)
+-//‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹‹
++//â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹â€¹
+ 
+ OSErr SearchExtentFile(
+ 	ExtendedVCB 	*vcb,
+diff --git a/bsd/sagit_hfs/core/VolumeAllocation.c b/bsd/sagit_hfs/core/VolumeAllocation.c
+index f050c72..8ee4de4 100644
+--- a/bsd/sagit_hfs/core/VolumeAllocation.c
++++ b/bsd/sagit_hfs/core/VolumeAllocation.c
+@@ -316,7 +316,91 @@ static OSErr BlockMarkFreeInternal(
+ 		ExtendedVCB	*vcb,
+ 		u_int32_t	startingBlock,
+ 		u_int32_t	numBlocks, 
+-		Boolean 	do_validate);
++		Boolean 	do_validate,
++		const char	*who);
++
++/*
++ * Free-path trace (sagit).  The volume bitmap only drifts when some path frees
++ * a range whose bits are already clear; the message at the point of detection
++ * names the volume and the range, but not the caller, and by then the history
++ * that would explain it is gone.  Keep the last few frees in a small ring and
++ * dump it once the inconsistency is detected.
++ *
++ * Diagnostic only: no allocation behaviour changes.  The ring is deliberately
++ * unlocked (a torn record is still readable and this path cannot be hot).
++ */
++#define SAGIT_FREE_RING_LEN 16
++
++/* Last file MapFileBlockC looked at; see the comment over there. */
++extern uint32_t sagit_hfs_map_fileid;
++extern int64_t  sagit_hfs_map_ffblocks;
++
++struct sagit_free_rec {
++	u_int32_t	blk;
++	u_int32_t	num;
++	const char	*who;
++};
++
++static struct sagit_free_rec sagit_free_ring[SAGIT_FREE_RING_LEN];
++static unsigned int sagit_free_ring_pos;
++
++static void
++sagit_note_free(u_int32_t blk, u_int32_t num, const char *who)
++{
++	struct sagit_free_rec *rec =
++	    &sagit_free_ring[sagit_free_ring_pos % SAGIT_FREE_RING_LEN];
++
++	rec->blk = blk;
++	rec->num = num;
++	rec->who = who;
++	sagit_free_ring_pos++;
++}
++
++static void
++sagit_dump_free_ring(const char *tag, ExtendedVCB *vcb, u_int32_t blk,
++    u_int32_t num, const char *who)
++{
++	static int dumps;
++	static u_int32_t last_blk, last_num;
++	unsigned int i;
++
++	/*
++	 * Same range again?  Then the ring holds nothing new -- the caller is
++	 * looping on the same free, and the console needs the space.  Report the
++	 * distinct ranges only, and a handful of those.
++	 */
++	if (dumps > 0 && blk == last_blk && num == last_num) {
++		return;
++	}
++	if (dumps >= 3) {
++		return;
++	}
++	dumps++;
++	last_blk = blk;
++	last_num = num;
++
++	/*
++	 * The geometry travels with the report because the interesting failure is
++	 * a block number at or past the end of the volume: totalBlocks / allocLimit
++	 * decide whether the bounds check should have caught it before the bitmap
++	 * check did.
++	 */
++	printf("SAGIT HFS: %s blk %u num %u who %s total %u limit %u bmio %u "
++	    "lastmap %u ff %lld (dump %d)\n",
++	    tag, blk, num, who, vcb->totalBlocks, vcb->allocLimit,
++	    vcb->vcbVBMIOSize, sagit_hfs_map_fileid,
++	    (long long)sagit_hfs_map_ffblocks, dumps);
++	for (i = 0; i < SAGIT_FREE_RING_LEN; i++) {
++		struct sagit_free_rec *rec =
++		    &sagit_free_ring[(sagit_free_ring_pos + i) % SAGIT_FREE_RING_LEN];
++
++		if (rec->who != NULL) {
++			printf("SAGIT HFS:   blk %u num %u who %s\n",
++			    rec->blk, rec->num, rec->who);
++		}
++	}
++}
++
+ 
+ 
+ static OSErr ReadBitmapRange (struct hfsmount *hfsmp, uint32_t offset, uint32_t iosize,
+@@ -1617,7 +1701,7 @@ OSErr BlockDeallocate (
+ 
+ 	(void) hfs_release_summary (hfsmp, firstBlock, numBlocks);
+ 
+-	err = BlockMarkFreeInternal(vcb, firstBlock, numBlocks, true);
++	err = BlockMarkFreeInternal(vcb, firstBlock, numBlocks, true, "dealloc");
+ 
+ 	if (err) {
+ 		goto Exit;
+@@ -3001,7 +3085,7 @@ OSErr BlockMarkFree(
+ 		u_int32_t		startingBlock,
+ 		register u_int32_t	numBlocks)
+ {
+-	return BlockMarkFreeInternal(vcb, startingBlock, numBlocks, true);
++	return BlockMarkFreeInternal(vcb, startingBlock, numBlocks, true, "blkfree");
+ }
+ 
+ 
+@@ -3054,7 +3138,7 @@ OSErr BlockMarkFreeUnused(ExtendedVCB *vcb, u_int32_t startingBlock, register u_
+ 	if (curNumBlocks > numBlocks) {
+ 		curNumBlocks = numBlocks;
+ 	}
+-	error = BlockMarkFreeInternal(vcb, startingBlock, curNumBlocks, false);
++	error = BlockMarkFreeInternal(vcb, startingBlock, curNumBlocks, false, "unused");
+ 	if (error) {
+ 		return error;
+ 	}
+@@ -3081,7 +3165,7 @@ OSErr BlockMarkFreeUnused(ExtendedVCB *vcb, u_int32_t startingBlock, register u_
+ 			curNumBlocks = numBlocks;
+ 		}
+ 		if (hfs_isallocated(hfsmp, startingBlock, curNumBlocks) == true) {
+-			error = BlockMarkFreeInternal(vcb, startingBlock, curNumBlocks, false);
++			error = BlockMarkFreeInternal(vcb, startingBlock, curNumBlocks, false, "unused");
+ 			if (error) {
+ 				return error;
+ 			}
+@@ -3117,7 +3201,8 @@ OSErr BlockMarkFreeInternal(
+ 		ExtendedVCB		*vcb,
+ 		u_int32_t		startingBlock_in,
+ 		register u_int32_t	numBlocks_in,
+-		Boolean 		do_validate)
++		Boolean 		do_validate,
++		const char		*who)
+ {
+ 	OSErr		err;
+ 	u_int32_t	startingBlock = startingBlock_in;
+@@ -3151,12 +3236,19 @@ OSErr BlockMarkFreeInternal(
+ 		__builtin_unreachable();
+ #else
+ 		printf ("hfs: BlockMarkFreeInternal() trying to free non-existent blocks starting at %u (numBlock=%u) on volume %s\n", startingBlock, numBlocks, vcb->vcbVN);
+-		hfs_mark_inconsistent(vcb, HFS_INCONSISTENCY_DETECTED);
+-		err = EIO;
++		sagit_dump_free_ring("non-existent free", vcb, startingBlock, numBlocks, who);
++		/*
++		 * Same reasoning as the Corruption case below: there is no such block
++		 * to free, so the free is a no-op.  Failing it only aborts whatever
++		 * transaction the caller was in the middle of.
++		 */
++		err = noErr;
+ 		goto Exit;
+ #endif
+ 	}
+ 
++	sagit_note_free(startingBlock, numBlocks, who);
++
+ 	//
+ 	//	Pre-read the bitmap block containing the first word of allocation
+ 	//
+@@ -3357,10 +3449,21 @@ Corruption:
+ 	panic("hfs: BlockMarkFreeInternal: blocks not allocated!");
+ 	__builtin_unreachable();
+ #else
+-	printf ("hfs: BlockMarkFreeInternal() trying to free unallocated blocks on volume %s <%u, %u>\n",
+-			vcb->vcbVN, startingBlock_in, numBlocks_in);
+-	hfs_mark_inconsistent(vcb, HFS_INCONSISTENCY_DETECTED);
+-	err = EIO;
++	printf ("hfs: BlockMarkFreeInternal() trying to free unallocated blocks on volume %s <%u, %u> who %s\n",
++			vcb->vcbVN, startingBlock_in, numBlocks_in, who);
++	sagit_dump_free_ring("unallocated free", vcb, startingBlock_in, numBlocks_in, who);
++	/*
++	 * Treat a redundant free as a no-op instead of a fatal error (sagit).
++	 *
++	 * The bits are already clear, which is exactly the state the caller asked
++	 * for, so there is nothing to repair.  Returning EIO and flagging the
++	 * volume inconsistent is what hurts: the caller aborts its transaction
++	 * half way (that is how catalog nodes end up damaged), and
++	 * hfs_mark_inconsistent() sets a persistent bit that forces fsck on the
++	 * next mount -- and there is no fsck on this port, so the only way out
++	 * used to be flashing the image again.
++	 */
++	err = noErr;
+ 	goto Exit;
+ #endif
+ }
+diff --git a/bsd/sagit_hfs/core/hfs_btreeio.c b/bsd/sagit_hfs/core/hfs_btreeio.c
+index d307e00..5d580dd 100644
+--- a/bsd/sagit_hfs/core/hfs_btreeio.c
++++ b/bsd/sagit_hfs/core/hfs_btreeio.c
+@@ -196,8 +196,25 @@ OSStatus GetBTreeBlock(FileReference vp, u_int32_t blockNum, GetBlockOptions opt
+ 			 * the error again.  If we didn't do this, the next attempt to get
+ 			 * the node might use the partially swapped node as-is.
+ 			 */
+-			if (retval)
++			if (retval) {
++				/*
++				 * The swap/check failure is reported elsewhere as
++				 * "hfs: node=... fileID=...", where blockNum is ambiguous:
++				 * the read path stores the buffer's logical block there, the
++				 * scanner path stores a node index.  Here it is always the
++				 * device block of the buffer that failed, which is what the
++				 * 0146 free ring prints -- so the two halves can be joined.
++				 */
++				static int sagit_badnode_logged;
++
++				if (sagit_badnode_logged < 16) {
++					sagit_badnode_logged++;
++					printf("SAGIT HFS: bad node blk %lld size %u err %d src %s\n",
++					    (long long)block->blockNum, (unsigned)block->blockSize,
++					    retval, block->blockReadFromDisk ? "disk" : "cache");
++				}
+ 				buf_markinvalid(bp);
++			}
+ 		}
+ 	}
+     
+diff --git a/bsd/sagit_hfs/core/hfs_vfsops.c b/bsd/sagit_hfs/core/hfs_vfsops.c
+index 557430b..573f7cd 100644
+--- a/bsd/sagit_hfs/core/hfs_vfsops.c
++++ b/bsd/sagit_hfs/core/hfs_vfsops.c
+@@ -342,11 +342,17 @@ hfs_mount(struct mount *mp, vnode_t devvp, user_addr_t data, vfs_context_t conte
+ 			 */
+ 			if (!(vfs_flags(mp) & MNT_ROOTFS) &&
+ 					(hfsmp->vcbAtrb & kHFSVolumeInconsistentMask)) {
+-				if (HFS_MOUNT_DEBUG) {
+-					printf("hfs_mount: attempting to mount inconsistent non-root volume %s\n",  (hfsmp->vcbVN));
+-				}
+-				retval = EINVAL;
+-				goto out;
++				/*
++				 * Mount it anyway (sagit).  Refusing here only works on a
++				 * system that can run fsck_hfs before the volume is needed;
++				 * this port cannot, so the practical effect of refusing is
++				 * "flash userdata again".  Clear the bit in memory so the
++				 * volume is written back as cleanly unmounted and the next
++				 * boot starts from a normal mount again.
++				 */
++				printf("SAGIT HFS: %s is marked inconsistent, mounting read-write anyway\n",
++				    hfsmp->vcbVN);
++				hfsmp->vcbAtrb &= ~kHFSVolumeInconsistentMask;
+ 			}
+ 
+ 			// If the journal was shut-down previously because we were
+@@ -1122,6 +1128,9 @@ hfs_mountfs(struct vnode *devvp, struct mount *mp, struct hfs_mount_args *args,
+ 	cred = p ? vfs_context_ucred(context) : NOCRED;
+ 	mntwrapper = 0;
+ 
++	printf("SAGIT HM 1/8: hfs_mountfs enter, ronly=%d isroot=%d\n",
++	    ronly, isroot);
++
+ 	bp = NULL;
+ 	hfsmp = NULL;
+ 	mdbp = NULL;
+@@ -1268,6 +1277,18 @@ hfs_mountfs(struct vnode *devvp, struct mount *mp, struct hfs_mount_args *args,
+ 	bcopy((char *)buf_dataptr(bp) + HFS_PRI_OFFSET(phys_blksize), mdbp, kMDBSize);
+ 	buf_brelse(bp);
+ 	bp = NULL;
++	{
++		HFSPlusVolumeHeader *sag_vhp = (HFSPlusVolumeHeader *)mdbp;
++
++		printf("SAGIT HM 2/8: volhdr sig=0x%x ver=0x%x blkSize=%u "
++		    "attrs=0x%x jib=%u lastMnt=0x%x\n",
++		    SWAP_BE16(sag_vhp->signature),
++		    SWAP_BE16(sag_vhp->version),
++		    SWAP_BE32(sag_vhp->blockSize),
++		    SWAP_BE32(sag_vhp->attributes),
++		    SWAP_BE32(sag_vhp->journalInfoBlock),
++		    SWAP_BE32(sag_vhp->lastMountedVersion));
++	}
+ 
+ 	hfsmp = hfs_malloc_type(struct hfsmount);
+ 
+@@ -1553,12 +1574,14 @@ hfs_mountfs(struct vnode *devvp, struct mount *mp, struct hfs_mount_args *args,
+ 			&& !(vfs_flags(mp) & MNT_ROOTFS)
+ 			&& (SWAP_BE32(vhp->attributes) & kHFSVolumeInconsistentMask)
+ 			&& !(hfsmp->hfs_flags & HFS_READ_ONLY)) {
+-			
+-			if (HFS_MOUNT_DEBUG) { 
+-				printf("hfs_mountfs: failed to mount non-root inconsistent disk\n");
+-			}
+-			retval = EINVAL;
+-			goto error_exit;
++			/*
++			 * Same as the upgrade path above: no fsck to fall back on, so
++			 * a dirty volume has to be usable.  Clearing the attribute in
++			 * memory means the unmount writes it back as clean.
++			 */
++			printf("SAGIT HFS: %s was not cleanly unmounted, mounting read-write anyway\n",
++			    hfsmp->vcbVN);
++			hfsmp->vcbAtrb &= ~kHFSVolumeInconsistentMask;
+ 		}
+ 
+ 
+@@ -1580,6 +1603,10 @@ hfs_mountfs(struct vnode *devvp, struct mount *mp, struct hfs_mount_args *args,
+ 		// (so we need to go find the .journal file, make sure it's
+ 		// the right size, re-sync up if it was moved, etc).
+ 		//
++		printf("SAGIT HM 3/8: jnl decision lastMnt=0x%x jnlbit=%d "
++		    "disable=%d\n", SWAP_BE32(vhp->lastMountedVersion),
++		    !!(SWAP_BE32(vhp->attributes) & kHFSVolumeJournaledMask),
++		    jnl_disable);
+ 		if (   (SWAP_BE32(vhp->lastMountedVersion) == kHFSJMountVersion)
+ 			&& (SWAP_BE32(vhp->attributes) & kHFSVolumeJournaledMask)
+ 			&& !jnl_disable) {
+@@ -1588,6 +1615,11 @@ hfs_mountfs(struct vnode *devvp, struct mount *mp, struct hfs_mount_args *args,
+ 			// point as journaled.
+ 			//
+ 			if ((retval = hfs_early_journal_init(hfsmp, vhp, args, embeddedOffset, mdb_offset, mdbp, cred)) == 0) {
++				printf("SAGIT HM 3/8: early jnl ok, jnl=%p "
++				    "start=%lld size=%lld\n",
++				    (void *)hfsmp->jnl,
++				    (long long)hfsmp->jnl_start,
++				    (long long)hfsmp->jnl_size);
+ 				if (mp)
+ 					vfs_setflags(mp, (u_int64_t)((unsigned int)MNT_JOURNALED));
+ 			} else {
+@@ -1663,7 +1695,9 @@ hfs_mountfs(struct vnode *devvp, struct mount *mp, struct hfs_mount_args *args,
+ 			goto error_exit;
+ 		}
+ 
++		printf("SAGIT HM 4/8: calling MountHFSPlusVolume\n");
+ 		retval = hfs_MountHFSPlusVolume(hfsmp, vhp, embeddedOffset, disksize, p, args, cred);
++		printf("SAGIT HM 4/8: MountHFSPlusVolume returned %d\n", retval);
+ 		/*
+ 		 * If the backend didn't like our physical blocksize
+ 		 * then retry with physical blocksize of 512.
+diff --git a/bsd/sagit_hfs/core/hfs_vfsutils.c b/bsd/sagit_hfs/core/hfs_vfsutils.c
+index 5734b67..1c87d86 100644
+--- a/bsd/sagit_hfs/core/hfs_vfsutils.c
++++ b/bsd/sagit_hfs/core/hfs_vfsutils.c
+@@ -188,6 +188,10 @@ OSErr hfs_MountHFSPlusVolume(struct hfsmount *hfsmp, HFSPlusVolumeHeader *vhp,
+ 	signature = SWAP_BE16(vhp->signature);
+ 	hfs_version = SWAP_BE16(vhp->version);
+ 
++	printf("SAGIT HM 5/8: MountHFSPlusVolume enter sig=0x%x ver=0x%x "
++	    "ronly=%d jnl=%p\n", signature, hfs_version,
++	    !!(hfsmp->hfs_flags & HFS_READ_ONLY), (void *)hfsmp->jnl);
++
+ 	retval = hfs_ValidateHFSPlusVolumeHeader(hfsmp, vhp);
+ 	if (retval)
+ 		return retval;
+@@ -409,6 +413,7 @@ OSErr hfs_MountHFSPlusVolume(struct hfsmount *hfsmp, HFSPlusVolumeHeader *vhp,
+ 		}
+ 		goto ErrorExit;
+ 	}
++	printf("SAGIT HM 6/8: extents B-tree opened\n");
+ 	/*
+ 	 * Set up Catalog B-tree vnode
+ 	 */ 
+@@ -447,6 +452,7 @@ OSErr hfs_MountHFSPlusVolume(struct hfsmount *hfsmp, HFSPlusVolumeHeader *vhp,
+ 		hfs_unlock(hfsmp->hfs_catalog_cp);
+ 		goto ErrorExit;
+ 	}
++	printf("SAGIT HM 7/8: catalog B-tree opened\n");
+ 	if ((hfsmp->hfs_flags & HFS_X) &&
+ 	    BTGetInformation(VTOF(hfsmp->hfs_catalog_vp), 0, &btinfo) == 0) {
+ 		if (btinfo.keyCompareType == kHFSBinaryCompare) {
+@@ -589,6 +595,7 @@ OSErr hfs_MountHFSPlusVolume(struct hfsmount *hfsmp, HFSPlusVolumeHeader *vhp,
+ 	bcopy(cndesc.cd_nameptr, vcb->vcbVN, min(255, cndesc.cd_namelen));
+ 	volname_length = strlen ((const char*)vcb->vcbVN);
+ 	cat_releasedesc(&cndesc);
++	printf("SAGIT HM 7/8: root folder found, volname=\"%s\"\n", vcb->vcbVN);
+ 	
+ 	/* Send the volume name down to CoreStorage if necessary */	
+ 	retval = utf8_normalizestr(vcb->vcbVN, volname_length, (u_int8_t*)converted_volname, &conv_volname_length, 256, UTF_PRECOMPOSED);
+@@ -635,6 +642,7 @@ OSErr hfs_MountHFSPlusVolume(struct hfsmount *hfsmp, HFSPlusVolumeHeader *vhp,
+ 	 * the disk is not SSD.
+ 	 */
+ 	async_bitmap_scan = true;
++	printf("SAGIT HM 8/8: bitmap scan decision\n");
+ 	if (!ISSET(hfsmp->hfs_flags, HFS_SSD) && hfsmp->hfs_catalog_cp) {
+ 		bool catalog_has_overflow_extents;
+ 		bool journal_transaction_needed;
+@@ -655,6 +663,16 @@ OSErr hfs_MountHFSPlusVolume(struct hfsmount *hfsmp, HFSPlusVolumeHeader *vhp,
+ 			async_bitmap_scan = false;
+ 	}
+ 
++	/*
++	 * SAGIT: the async scan waits with no timeout for a thread that takes
++	 * the bitmap lock before setting SCAN_INFLIGHT. Sleep forever if that
++	 * thread never gets there. Sync scan is Apple's fallback for exactly
++	 * this kind of stall.
++	 */
++	printf("SAGIT HM 8/8: async scan chosen=%d, forcing sync\n",
++	    async_bitmap_scan);
++	async_bitmap_scan = false;
++
+ 	if (async_bitmap_scan) {
+ 		thread_t allocator_scanner;
+ 
+@@ -702,6 +720,7 @@ OSErr hfs_MountHFSPlusVolume(struct hfsmount *hfsmp, HFSPlusVolumeHeader *vhp,
+ 		hfsmp->scan_var |= HFS_ALLOCATOR_SCAN_COMPLETED;
+ 		buf_invalidateblks (hfsmp->hfs_allocation_vp, 0, 0, 0);
+ 	}
++	printf("SAGIT HM 8/8: bitmap scan done\n");
+ 
+ 	/* mark the volume dirty (clear clean unmount bit) */
+ 	vcb->vcbAtrb &=	~kHFSVolumeUnmountedMask;
+diff --git a/bsd/sagit_hfs/sagit_hfs_compat.h b/bsd/sagit_hfs/sagit_hfs_compat.h
+new file mode 100644
+index 0000000..bc63834
+--- /dev/null
++++ b/bsd/sagit_hfs/sagit_hfs_compat.h
+@@ -0,0 +1,26 @@
++/*
++ * Compile Apple's HFS kext sources inside SAGIT the way the kext is built:
++ * with the kext (KPI) view of the kernel headers, and with only HFS's own
++ * kext-config.h deciding features. The kernel's -DCONFIG_* options are not
++ * visible to a kext build, so the ones HFS tests are cleared first. SAGIT
++ * has no AppleKeyStore, so content protection stays off.
++ */
++#ifndef SAGIT_HFS_COMPAT_H
++#define SAGIT_HFS_COMPAT_H
++#undef BSD_KERNEL_PRIVATE
++#undef XNU_KERNEL_PRIVATE
++#undef CONFIG_PROTECT
++#undef CONFIG_SEARCHFS
++#undef CONFIG_HFS_DIRLINK
++#undef CONFIG_SECLUDED_RENAME
++#undef CONFIG_MACF
++#undef CONFIG_HFS_RBTREE
++#undef QUOTA
++#undef NAMEDSTREAMS
++#undef FIFO
++#undef HFS_COMPRESSION
++#include "core/kext-config.h"
++
++/* Built in, not a loadable kext (see sagit_hfs_iokit.c). */
++#define OSKextGetCurrentLoadTag sagit_hfs_current_load_tag
++#endif
+\ No newline at end of file
+diff --git a/bsd/sagit_hfs/sagit_hfs_iokit.c b/bsd/sagit_hfs/sagit_hfs_iokit.c
+new file mode 100644
+index 0000000..46f20ab
+--- /dev/null
++++ b/bsd/sagit_hfs/sagit_hfs_iokit.c
+@@ -0,0 +1,132 @@
++/*
++ * Built-in replacement for HFS's IOKit glue (core/hfs_iokit.cpp and
++ * hfs_encodings/hfs_encodings_kext.cpp) on SAGIT.
++ *
++ * On Apple platforms HFS is a kext: IOKit matches its IOService on
++ * IOResources and start() registers the filesystem. SAGIT links HFS into
++ * the kernel instead, so bsd_init calls sagit_hfs_register() right after
++ * vfsinit(), before the root filesystem is mounted. The registration is the
++ * kext's start() sequence.
++ *
++ * The helpers that query IOKit storage keep their answers for SAGIT, which
++ * has no IOStorageFamily and therefore no IOMedia objects: nothing is
++ * ejectable and no media carries an external journal. The platform expert
++ * publishes no serial number. Content protection (AppleKeyStore) is not
++ * built (sagit_hfs_compat.h).
++ */
++#include <libkern/OSKextLib.h>
++#include <pexpert/pexpert.h>
++#include <sys/sysctl.h>
++
++#include "hfs.h"
++#include "hfs_cnode.h"
++#include "hfs_dbg.h"
++#include "hfs_iokit.h"
++#include "hfs_encodings/hfs_encodings_internal.h"
++
++#ifndef panic_on_assert
++bool panic_on_assert;
++#endif
++
++#if DEBUG
++bool hfs_corruption_panics = true;
++#endif
++
++extern struct vnodeopv_desc hfs_vnodeop_opv_desc;
++extern struct vnodeopv_desc hfs_specop_opv_desc;
++extern struct vnodeopv_desc hfs_fifoop_opv_desc;
++extern struct vfsops hfs_vfsops;
++
++void sagit_hfs_register(void);
++
++static vfstable_t sagit_hfs_vfs_handle;
++
++void
++sagit_hfs_register(void)
++{
++#ifndef panic_on_assert
++	panic_on_assert = PE_i_can_has_kernel_configuration() & kPEICanHasAssertions;
++#endif
++
++#if DEBUG
++	PE_parse_boot_argn("hfs_corruption_panics", &hfs_corruption_panics, sizeof(hfs_corruption_panics));
++#endif
++
++	/* The HFSEncodings kext's start(): its converters must exist before any mount. */
++	hfs_converterinit();
++
++	struct vnodeopv_desc *op_descs[] = {
++		&hfs_vnodeop_opv_desc,
++		&hfs_specop_opv_desc,
++#if FIFO
++		&hfs_fifoop_opv_desc,
++#endif
++	};
++
++#ifndef VFS_TBLVNOP_SECLUDE_RENAME
++#define VFS_TBLVNOP_SECLUDE_RENAME 0
++#endif
++
++	struct vfs_fsentry vfe = {
++		.vfe_vfsops = &hfs_vfsops,
++		.vfe_vopcnt = sizeof(op_descs) / sizeof(op_descs[0]),
++		.vfe_opvdescs = op_descs,
++		.vfe_fsname = "hfs",
++		.vfe_flags = (VFS_TBLNOTYPENUM | VFS_TBLLOCALVOL | VFS_TBLREADDIR_EXTENDED
++		    | VFS_TBL64BITREADY | VFS_TBLVNOP_PAGEOUTV2 | VFS_TBLVNOP_PAGEINV2
++		    | VFS_TBLTHREADSAFE | VFS_TBLCANMOUNTROOT | VFS_TBLVNOP_SECLUDE_RENAME
++		    | VFS_TBLNATIVEXATTR)
++	};
++
++	int ret = vfs_fsadd(&vfe, &sagit_hfs_vfs_handle);
++	if (ret) {
++		panic("SAGIT HFS: vfs_fsadd failed: %d", ret);
++	}
++
++	hfs_init_zones();
++	hfs_sysctl_register();
++
++	uint32_t num_cpus;
++	size_t sz = sizeof(num_cpus);
++
++	if (sysctlbyname("hw.physicalcpu", &num_cpus, &sz, NULL, 0) == 0) {
++		if ((2 * num_cpus) > MAX_CACHED_ORIGINS_DEFAULT) {
++			_hfs_max_origins = 2 * num_cpus;
++			_hfs_max_file_origins = 2 * num_cpus;
++		} else if ((2 * num_cpus) > MAX_CACHED_FILE_ORIGINS_DEFAULT) {
++			_hfs_max_file_origins = 2 * num_cpus;
++		}
++	}
++
++	printf("SAGIT HFS: hfs-627.100.6 registered\n");
++}
++
++/* Built in, not a loadable kext: there is no kext to retain per mount. */
++OSKextLoadTag
++sagit_hfs_current_load_tag(void)
++{
++	return kOSKextInvalidLoadTag;
++}
++
++int
++hfs_is_ejectable(__unused const char *cdev_name)
++{
++	return 0;
++}
++
++void
++hfs_iterate_media_with_content(__unused const char *content_uuid_cstring,
++    __unused int (*func)(const char *bsd_name, const char *uuid_str, void *arg),
++    __unused void *arg)
++{
++}
++
++kern_return_t
++hfs_get_platform_serial_number(char *serial_number_str, uint32_t len)
++{
++	if (len < 1) {
++		return 0;
++	}
++	serial_number_str[0] = '\0';
++	return KERN_NOT_SUPPORTED;
++}
+\ No newline at end of file

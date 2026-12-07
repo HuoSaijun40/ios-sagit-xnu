@@ -1,0 +1,1546 @@
+diff --git a/bsd/vm/vm_unix.c b/bsd/vm/vm_unix.c
+index 60c8b9e..f540780 100644
+--- a/bsd/vm/vm_unix.c
++++ b/bsd/vm/vm_unix.c
+@@ -397,6 +397,37 @@ int vm_shared_region_unnest_log_interval = 10;
+ int shared_region_unnest_log_count_threshold = 5;
+ 
+ 
++#if defined(SAGIT)
++/*
++ * SAGIT: this port boots with no AMFI and no Apple code signing at all.  The
++ * dyld shared cache is an ordinary file on the HFS rootfs: owned by whoever
++ * packed the image, with no code signing blob, no trust cache entry and no
++ * SF_RESTRICTED flag (HFS+ cannot even store that bit).  Every integrity gate
++ * in shared_region_map_and_slide_setup() therefore returns EPERM, the cache
++ * is never mapped, dyld ends up with "no dyld cache" and launchd dies with
++ * "Library not loaded: /usr/lib/libSystem.B.dylib".
++ *
++ * The device cannot satisfy these checks and has no signing identity to
++ * protect, so skip them.  The marker string keeps the CI marker check honest:
++ * if this patch is skipped, that check fails instead of the phone.
++ */
++#define SAGIT_SKIP_CACHE_INTEGRITY 1
++__attribute__((used)) static const char sagit_cache_integrity_marker[] =
++    "SAGIT SKIP CACHE INTEGRITY";
++#else
++#define SAGIT_SKIP_CACHE_INTEGRITY 0
++#endif
++
++#if defined(SAGIT)
++/*
++ * SAGIT: dyld reports nothing at all when it never gets as far as mapping the
++ * cache, so count the calls and remember the last result.  bsd_init's
++ * sagit_diag_dump() prints these from the initproc panic path.
++ */
++int sagit_mp_calls = 0;
++unsigned int sagit_mp_last_kr = 0;
++#endif /* SAGIT */
++
+ #if XNU_TARGET_OS_OSX
+ 
+ #if defined (__x86_64__)
+@@ -2472,7 +2503,7 @@ root_check:
+ 				error));
+ 			goto done;
+ 		}
+-		if (va.va_uid != 0) {
++		if (!SAGIT_SKIP_CACHE_INTEGRITY && va.va_uid != 0) {
+ 			SHARED_REGION_TRACE_ERROR(
+ 				("shared_region: %p [%d(%s)] map(%p:'%s'): "
+ 				"owned by uid=%d instead of 0\n",
+@@ -2489,7 +2520,7 @@ after_root_check:
+ #endif /* XNU_TARGET_OS_OSX && defined(__arm64__) */
+ 
+ #if CONFIG_CSR
+-		if (csr_check(CSR_ALLOW_UNRESTRICTED_FS) != 0) {
++		if (!SAGIT_SKIP_CACHE_INTEGRITY && csr_check(CSR_ALLOW_UNRESTRICTED_FS) != 0) {
+ 			VATTR_INIT(&va);
+ 			VATTR_WANTED(&va, va_flags);
+ 			error = vnode_getattr(srfmp->vp, &va, vfs_context_current());
+@@ -2628,7 +2659,7 @@ scdir_ok:
+ 		}
+ 
+ 		/* check that the mappings are properly covered by code signatures */
+-		if (!cs_system_enforcement()) {
++		if (!cs_system_enforcement() || SAGIT_SKIP_CACHE_INTEGRITY) {
+ 			/* code signing is not enforced: no need to check */
+ 		} else {
+ 			for (i = 0; i < srfmp->mappings_count; i++) {
+@@ -2864,6 +2895,16 @@ shared_region_map_and_slide_2_np(
+ 	struct shared_region_map_and_slide_2_np_args *uap,
+ 	__unused int                                 *retvalp)
+ {
++#if defined(SAGIT)
++	/*
++	 * SAGIT: proves whether dyld ever reaches the cache mapping syscall.
++	 * Without this, a failure inside dyld (cache file never opened) and a
++	 * failure in here look identical on the console: nothing is printed.
++	 */
++	printf("SAGIT MP: enter files=%u mappings=%u\n",
++	    uap->files_count, uap->mappings_count);
++	sagit_mp_calls++;
++#endif
+ 	unsigned int                  files_count;
+ 	struct shared_file_np         *shared_files = NULL;
+ 	unsigned int                  mappings_count;
+@@ -2977,6 +3018,10 @@ shared_region_map_and_slide_2_np(
+ 
+ 	kr = _shared_region_map_and_slide(p, files_count, shared_files, mappings_count, mappings);
+ done:
++#if defined(SAGIT)
++	printf("SAGIT MP: <- kr=0x%x\n", kr);
++	sagit_mp_last_kr = (unsigned int)kr;
++#endif
+ 	kfree_data(shared_files, files_count * sizeof(shared_files[0]));
+ 	kfree_data(mappings, mappings_count * sizeof(mappings[0]));
+ 	return kr;
+diff --git a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
+index e26a1d7..405041f 100644
+--- a/osfmk/arm/arm_init.c
++++ b/osfmk/arm/arm_init.c
+@@ -56,6 +56,7 @@
+ #include <pexpert/arm/consistent_debug.h>
+ #include <pexpert/device_tree.h>
+ #include <arm64/proc_reg.h>
++#include <arm64/sagit_early.h>
+ #include <arm/pmap.h>
+ #include <arm/caches_internal.h>
+ #include <arm/cpu_internal.h>
+@@ -346,6 +347,8 @@ arm_init(
+ 	DTEntry chosen = NULL;
+ 	unsigned int dt_entry_size = 0;
+ 
++	sagit_early_mark(1, "arm_init entered (MMU on)");
++
+ 	arm_setup_pre_sign();
+ 
+ 	arm_slide_rebase_and_sign_image();
+@@ -362,6 +365,7 @@ arm_init(
+ #endif /* defined(HAS_APPLE_PAC) */
+ 
+ 	PE_init_platform(FALSE, args); /* Get platform expert set up */
++	sagit_early_mark(2, "PE_init_platform done");
+ 
+ #if __arm64__
+ 	configure_timer_apple_regs();
+@@ -423,6 +427,7 @@ arm_init(
+ #endif
+ 
+ 	ml_parse_cpu_topology();
++	sagit_early_mark(3, "ml_parse_cpu_topology done");
+ 
+ 
+ 	master_cpu = ml_get_boot_cpu_number();
+@@ -453,11 +458,13 @@ arm_init(
+ 	 */
+ 	thread->machine.preemption_count = 0;
+ 	cpu_bootstrap();
++	sagit_early_mark(4, "cpu_bootstrap done");
+ 
+ 	rtclock_early_init();
+ 
+ 	kernel_debug_string_early("kernel_startup_bootstrap");
+ 	kernel_startup_bootstrap();
++	sagit_early_mark(5, "kernel_startup_bootstrap done");
+ 
+ 	/*
+ 	 * Initialize the timer callout world
+@@ -466,6 +473,7 @@ arm_init(
+ 
+ 	cpu_init();
+ 
++	sagit_early_mark(6, "cpu_init done");
+ 	processor_bootstrap();
+ 
+ 	if (PE_parse_boot_argn("maxmem", &maxmem, sizeof(maxmem))) {
+@@ -513,7 +521,9 @@ arm_init(
+ 	__builtin_arm_wsr("pan", 1);
+ #endif  /* __ARM_PAN_AVAILABLE__ */
+ 
++	sagit_early_mark(7, "entering arm_vm_init");
+ 	arm_vm_init(xmaxmem, args);
++	sagit_early_mark(15, "arm_vm_init returned");
+ 
+ 	if (debug_boot_arg) {
+ 		patch_low_glo();
+@@ -526,9 +536,32 @@ arm_init(
+ 	PE_consistent_debug_inherit();
+ 
+ 	/* Setup debugging output. */
++	sagit_early_mark(16, "calling serial_init");
+ 	const unsigned int serial_exists = serial_init();
++	sagit_early_mark(19, "serial_init returned");
+ 	kernel_startup_initialize_upto(STARTUP_SUB_KPRINTF);
+ 	kprintf("kprintf initialized\n");
++	/*
++	 * SAGIT DIAG (0081): what boot_args did this kernel really receive?
++	 *
++	 * The payload and the ADT both say phys base 0x100000000, size
++	 * 0xbd7c0000, but phystokv() here reported base 0x10000000 and size
++	 * 0xd7e0000. Either the pointer handed over by start.s is wrong, or the
++	 * struct was rewritten after the shim filled it in. Both the pointer and
++	 * the fields are printed so a single boot separates the two.
++	 */
++	kprintf("SAGIT BOOTARGS: p=%p rev=%u ver=%u virtBase=0x%llx "
++	    "physBase=0x%llx memSize=0x%llx memSizeActual=0x%llx topOfKernelData=0x%llx\n",
++	    (void *)args, args->Revision, args->Version,
++	    (unsigned long long)args->virtBase,
++	    (unsigned long long)args->physBase,
++	    (unsigned long long)args->memSize,
++	    (unsigned long long)args->memSizeActual,
++	    (unsigned long long)args->topOfKernelData);
++	sagit_early_mark(20, "kprintf startup complete");
++	if (serial_exists) {
++		sagit_early_disable();
++	}
+ 
+ 	serialmode = 0;
+ 	if (PE_parse_boot_argn("serial", &serialmode, sizeof(serialmode))) {
+diff --git a/osfmk/arm/commpage/commpage_asm.s b/osfmk/arm/commpage/commpage_asm.s
+index da0bbba..2690bdc 100644
+--- a/osfmk/arm/commpage/commpage_asm.s
++++ b/osfmk/arm/commpage/commpage_asm.s
+@@ -272,9 +272,23 @@ _pfz_trylock_and_enqueue:
+ 	mov		w10, wzr		 // unlock value = w10 = 0
+ 	mov		w11, #1			 // locked value = w11 = 1
+ 
++#if defined(ARM64_BOARD_CONFIG_SAGIT)
++	/*
++	 * Kryo 280 (Cortex-A73/A53) is ARMv8.0 and has no LSE, so `casa` is
++	 * UNDEFINED there.  Same acquire-CAS as below -- compare 0, store 1,
++	 * return the old value in w10 -- with the ldaxr/stxr pair ARMv8.0 has.
++	 */
++1:	ldaxr	w10, [x3]
++	cbnz	w10, 2f			// lock already held
++	stxr	w12, w11, [x3]
++	cbnz	w12, 1b
++	b	Ltrylock_enqueue_success
++2:
++#else
+ 	// Try to grab the lock
+ 	casa	w10, w11, [x3]	 // Atomic CAS with acquire barrier
+ 	cbz		w10, Ltrylock_enqueue_success
++#endif
+ 
+ 	mov		x0, #-1			// Failed
+ 	b Ltrylock_enqueue_exit
+@@ -323,8 +337,18 @@ _pfz_trylock_and_dequeue:
+ 	mov		w10, wzr		 // unlock value = w10 = 0
+ 	mov		w11, #1			 // locked value = w11 = 1
+ 
++#if defined(ARM64_BOARD_CONFIG_SAGIT)
++	/* ARMv8.0: no LSE.  See the enqueue routine above. */
++1:	ldaxr	w10, [x2]
++	cbnz	w10, 2f			// lock already held
++	stxr	w12, w11, [x2]
++	cbnz	w12, 1b
++	b	Ltrylock_dequeue_success
++2:
++#else
+ 	casa	w10, w11, [x2]	 // Atomic CAS with acquire barrier
+ 	cbz		w10, Ltrylock_dequeue_success
++#endif
+ 
+ 	mov		x0, #-1			// Failed
+ 	b Ltrylock_dequeue_exit
+diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
+index fc2096f..0b918d4 100644
+--- a/osfmk/arm/pmap/pmap.c
++++ b/osfmk/arm/pmap/pmap.c
+@@ -4676,8 +4676,9 @@ pmap_page_protect_options_with_flush_range(
+ 			}
+ #endif
+ 			if (remove && (options & PMAP_OPTIONS_COMPRESSOR)) {
+-				panic("pmap_page_protect: attempt to compress ppnum 0x%x owned by iommu %p, pve_p=%p",
+-				    ppnum, ptep_get_iommu(pte_p), pve_p);
++				/* ptep_get_iommu() only exists in Apple's PPL builds: report the raw PV entry */
++				panic("pmap_page_protect: attempt to compress ppnum 0x%x owned by iommu pte %p, pve_p=%p",
++				    ppnum, pte_p, pve_p);
+ 			}
+ 			goto protect_skip_pve_pass1;
+ 		}
+@@ -5816,6 +5817,9 @@ pmap_construct_pte(
+ 	return pte;
+ }
+ 
++/* defined further down; used by pmap_enter_options_internal() */
++MARK_AS_PMAP_TEXT static void pmap_phys_write_disable(vm_address_t va);
++
+ MARK_AS_PMAP_TEXT kern_return_t
+ pmap_enter_options_internal(
+ 	pmap_t pmap,
+@@ -10886,6 +10890,35 @@ pmap_create_commpages(vm_map_address_t *kernel_data_addr, vm_map_address_t *kern
+ 
+ 	vm_map_address_t commpage_text_va = 0;
+ 
++#if defined(SAGIT)
++	/*
++	 * 4KB port: do not trust a single random leaf index.  The v9 boot asserted
++	 * here (*ptep != ARM_TTE_EMPTY), so scan the data commpage's L3 for a free
++	 * slot instead, skipping the data and RO commpage pages.
++	 */
++	{
++		int i;
++		vm_map_address_t cand_base = (_COMM_PAGE64_BASE_ADDRESS & ~pt_attr_leaf_index_mask(pt_attr));
++
++		commpage_text_va = 0;
++		for (i = 0; i < num_ptes; i++) {
++			vm_map_address_t cand = cand_base | ((vm_map_address_t)i << pt_attr_leaf_shift(pt_attr));
++			pt_entry_t *ptep;
++
++			if (cand == _COMM_PAGE64_BASE_ADDRESS || cand == _COMM_PAGE64_RO_ADDRESS) {
++				continue;
++			}
++			ptep = pmap_pte(commpage_pmap_default, cand);
++			if (ptep != PT_ENTRY_NULL && *ptep == ARM_TTE_EMPTY) {
++				commpage_text_va = cand;
++				break;
++			}
++		}
++		if (commpage_text_va == 0) {
++			panic("SAGIT commpage: no empty leaf in the data commpage L3 (num_ptes=%d)", num_ptes);
++		}
++	}
++#else
+ 	do {
+ 		int text_leaf_index = random() % num_ptes;
+ 
+@@ -10899,6 +10932,7 @@ pmap_create_commpages(vm_map_address_t *kernel_data_addr, vm_map_address_t *kern
+ 	__assert_only pt_entry_t *ptep = pmap_pte(commpage_pmap_default, commpage_text_va);
+ 	assert(ptep != PT_ENTRY_NULL);
+ 	assert(*ptep == ARM_TTE_EMPTY);
++#endif /* SAGIT */
+ 
+ 	// At this point, we've found the address we want to insert our comm page at
+ 	kr = pmap_enter_addr(commpage_pmap_default, commpage_text_va, text_pa, VM_PROT_READ | VM_PROT_EXECUTE, VM_PROT_NONE, VM_WIMG_USE_DEFAULT, TRUE);
+@@ -11623,7 +11657,8 @@ pmap_cs_lockdown_pages(vm_address_t kva, vm_size_t size, bool ppl_writable)
+ #if XNU_MONITOR
+ 	pmap_ppl_lockdown_pages(kva, size, PVH_FLAG_LOCKDOWN_CS, ppl_writable);
+ #else
+-	pmap_ppl_lockdown_pages(kva, size, 0, ppl_writable);
++	/* No PPL: nothing can lock pages down (pmap_ppl_lockdown_pages is PPL-only) */
++#pragma unused(kva, size, ppl_writable)
+ #endif
+ }
+ 
+@@ -11633,7 +11668,7 @@ pmap_cs_unlockdown_pages(vm_address_t kva, vm_size_t size, bool ppl_writable)
+ #if XNU_MONITOR
+ 	pmap_ppl_unlockdown_pages(kva, size, PVH_FLAG_LOCKDOWN_CS, ppl_writable);
+ #else
+-	pmap_ppl_unlockdown_pages(kva, size, 0, ppl_writable);
++#pragma unused(kva, size, ppl_writable)
+ #endif
+ }
+ 
+diff --git a/osfmk/arm/pmap/pmap.h b/osfmk/arm/pmap/pmap.h
+index df672c6..f77f88b 100644
+--- a/osfmk/arm/pmap/pmap.h
++++ b/osfmk/arm/pmap/pmap.h
+@@ -105,10 +105,15 @@
+ 
+ #if defined(__arm64__)
+ 
+-#if defined(ARM_LARGE_MEMORY)
++#if defined(ARM_LARGE_MEMORY) || defined(ARM64_BOARD_CONFIG_SAGIT)
+ /*
+  * 2 L1 tables (Linear KVA and V=P), plus 2*16 L2 tables map up to (16*64GB) 1TB of DRAM
+  * Upper limit on how many pages can be consumed by bootstrap page tables
++ *
++ * SAGIT runs the 4KB layout without ARM_LARGE_MEMORY but manages 2.96GB:
++ * arm_vm_init's DEVELOPMENT sanity check needs 2 * (l1_entries + 1) = 12 pages
++ * (1GB per L1 entry), so the 4KB default of 8 (sized for ~1GB, BCM2837) is
++ * not enough.
+  */
+ #define BOOTSTRAP_TABLE_SIZE (ARM_PGBYTES * 34)
+ #else /* defined(ARM_LARGE_MEMORY) */
+@@ -442,7 +447,7 @@ struct pmap {
+ #if HAS_APPLE_PAC
+ 	bool disable_jop;
+ #else
+-	bool reserved10;
++	bool reserved10b;       /* was a second "reserved10": clashes when !CONFIG_ROSETTA */
+ #endif /* HAS_APPLE_PAC */
+ 
+ 	bool reserved11;
+diff --git a/osfmk/arm/pmap/pmap_misc.c b/osfmk/arm/pmap/pmap_misc.c
+index b820595..dc5cc0a 100644
+--- a/osfmk/arm/pmap/pmap_misc.c
++++ b/osfmk/arm/pmap/pmap_misc.c
+@@ -38,6 +38,19 @@
+  */
+ 
+ 
++#if SCHED_HYGIENE_DEBUG && (DEVELOPMENT || DEBUG) && !XNU_MONITOR
++/*
++ * sagit: pmap.h declares this out of line for these configs, but the only
++ * definition ships in Apple's closed per-SoC pmap. Without the PPL there is
++ * no extra state to check.
++ */
++bool
++pmap_pending_preemption(void)
++{
++	return _pmap_pending_preemption_real();
++}
++#endif /* SCHED_HYGIENE_DEBUG && (DEVELOPMENT || DEBUG) && !XNU_MONITOR */
++
+ void
+ pmap_abandon_measurement(void)
+ {
+diff --git a/osfmk/arm64/Makefile b/osfmk/arm64/Makefile
+index f819fea..6cf0cb4 100644
+--- a/osfmk/arm64/Makefile
++++ b/osfmk/arm64/Makefile
+@@ -40,6 +40,7 @@ EXPORT_MD_LIST = \
+ 	monotonic.h \
+ 	perfmon_arm64_regs.h \
+ 	proc_reg.h \
++	sagit_early.h \
+ 	asm.h \
+ 	tlb.h \
+ 	pal_hibernate.h
+diff --git a/osfmk/arm64/amcc_rorgn_common.c b/osfmk/arm64/amcc_rorgn_common.c
+new file mode 100644
+index 0000000..205dbbe
+--- /dev/null
++++ b/osfmk/arm64/amcc_rorgn_common.c
+@@ -0,0 +1,9 @@
++/*
++ * sagit: files.arm64 builds this for nos_arm_asm, but the source only ships
++ * in Apple's closed per-SoC library. It implements the AMCC read-only region
++ * (KTRR/CTRR kernel text lockdown), which needs Apple memory controller
++ * hardware; nothing references it on SAGIT (no KERNEL_INTEGRITY_KTRR/CTRR).
++ */
++#include <stdint.h>
++
++static const uint8_t sagit_no_amcc_rorgn __attribute__((unused)) = 0;
+diff --git a/osfmk/arm64/amcc_rorgn_ppl.c b/osfmk/arm64/amcc_rorgn_ppl.c
+new file mode 100644
+index 0000000..205dbbe
+--- /dev/null
++++ b/osfmk/arm64/amcc_rorgn_ppl.c
+@@ -0,0 +1,9 @@
++/*
++ * sagit: files.arm64 builds this for nos_arm_asm, but the source only ships
++ * in Apple's closed per-SoC library. It implements the AMCC read-only region
++ * (KTRR/CTRR kernel text lockdown), which needs Apple memory controller
++ * hardware; nothing references it on SAGIT (no KERNEL_INTEGRITY_KTRR/CTRR).
++ */
++#include <stdint.h>
++
++static const uint8_t sagit_no_amcc_rorgn __attribute__((unused)) = 0;
+diff --git a/osfmk/arm64/arm_vm_init.c b/osfmk/arm64/arm_vm_init.c
+index d89b0f1..4d1d777 100644
+--- a/osfmk/arm64/arm_vm_init.c
++++ b/osfmk/arm64/arm_vm_init.c
+@@ -41,6 +41,7 @@
+ #include <machine/atomic.h>
+ #include <arm64/proc_reg.h>
+ #include <arm64/lowglobals.h>
++#include <arm64/sagit_early.h>
+ #include <arm/cpu_data_internal.h>
+ #include <arm/misc_protos.h>
+ #include <pexpert/arm64/boot.h>
+@@ -1812,6 +1813,66 @@ init_ptpages(tt_entry_t *tt, vm_map_address_t start, vm_map_address_t end, bool
+ #define ARM64_PHYSMAP_SLIDE_RANGE (1ULL << 30) // 1 GB
+ #define ARM64_PHYSMAP_SLIDE_MASK  (ARM64_PHYSMAP_SLIDE_RANGE - 1)
+ 
++#if XNU_MONITOR
++#define ARM64_PHYSMAP_ALIGNMENT_PADDING 0ULL
++#else
++/*
++ * arm_vm_physmap_slide() preserves each PA's block offset. Each PTOV entry
++ * can therefore consume up to one extra twig of VA space. Reserve that
++ * space in both the aperture bound and its L1 allocation, including the
++ * ARM_LARGE_MEMORY configuration used by SAGIT's non-PPL kernel.
++ */
++#define ARM64_PHYSMAP_ALIGNMENT_PADDING (PTOV_TABLE_SIZE * ARM_TT_TWIG_SIZE)
++#endif
++
++#if defined(SAGIT)
++/*
++ * Keep the early console alive across the bootstrap TTBR0 teardown through a
++ * dedicated kernel VA alias for the framebuffer.
++ *
++ * 16KB pages: an L1 entry covers 64GB, so VM_MIN_KERNEL_ADDRESS + 32MB shares
++ * the kernel's own L1 entry and only an L2 slot has to be filled.
++ *
++ * 4KB pages: an L1 entry covers 1GB, so that address falls in an L1 entry that
++ * is never populated.  Use a free TTBR1 slot below VM_MIN_KERNEL_ADDRESS
++ * (0xFFFFFFC000000000, L1 index 256) and map the low bank's 1GB block with a
++ * single L1 block descriptor -- no L2 table needed.  The framebuffer at
++ * PA 0x9d400000 then lives at SAGIT_EARLY_FB_VA.
++ */
++#if __ARM_16K_PG__
++#define SAGIT_EARLY_FB_VA (VM_MIN_KERNEL_ADDRESS + ARM_TT_L2_SIZE)
++#else
++#define SAGIT_EARLY_FB_L1_VA (0xFFFFFFC000000000ULL)
++#define SAGIT_EARLY_FB_VA (SAGIT_EARLY_FB_L1_VA + 0x1D400000ULL)
++#endif
++
++static void
++sagit_early_map_final(void)
++{
++#if __ARM_16K_PG__
++	const vm_map_address_t va = SAGIT_EARLY_FB_VA;
++	assert(va + ARM_TT_L2_SIZE <= gVirtBase);
++	tt_entry_t l1 = cpu_tte[(va & ARM_TT_L1_INDEX_MASK) >> ARM_TT_L1_SHIFT];
++	assert((l1 & (ARM_TTE_VALID | ARM_TTE_TYPE_MASK)) == (ARM_TTE_VALID | ARM_TTE_TYPE_TABLE));
++	tt_entry_t *l2 = (tt_entry_t *)phystokv(l1 & ARM_TTE_TABLE_MASK);
++	tt_entry_t *slot = &l2[(va & ARM_TT_L2_INDEX_MASK) >> ARM_TT_L2_SHIFT];
++	assert(*slot == ARM_TTE_EMPTY);
++	*slot = 0x9d400000ULL | ARM_TTE_VALID | ARM_TTE_TYPE_BLOCK |
++	    ARM_TTE_BLOCK_SH(SH_OUTER_MEMORY) |
++	    ARM_TTE_BLOCK_ATTRINDX(CACHE_ATTRINDX_WRITECOMB) |
++	    ARM_TTE_BLOCK_AF | ARM_TTE_BLOCK_PNX | ARM_TTE_BLOCK_NX;
++#else
++	tt_entry_t *slot = &cpu_tte[(SAGIT_EARLY_FB_L1_VA & ARM_TT_L1_INDEX_MASK) >> ARM_TT_L1_SHIFT];
++	assert(*slot == ARM_TTE_EMPTY);
++	*slot = 0x80000000ULL | ARM_TTE_VALID | ARM_TTE_TYPE_BLOCK |
++	    ARM_TTE_BLOCK_SH(SH_OUTER_MEMORY) |
++	    ARM_TTE_BLOCK_ATTRINDX(CACHE_ATTRINDX_WRITECOMB) |
++	    ARM_TTE_BLOCK_AF | ARM_TTE_BLOCK_PNX | ARM_TTE_BLOCK_NX;
++#endif
++	__asm__ volatile("dsb ishst" ::: "memory");
++}
++#endif
++
+ void
+ arm_vm_init(uint64_t memory_size, boot_args * args)
+ {
+@@ -1859,7 +1920,7 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+ 	}
+ 
+ #if defined(ARM_LARGE_MEMORY)
+-	unsigned long physmap_l1_entries = ((real_phys_size + ARM64_PHYSMAP_SLIDE_RANGE) >> ARM_TT_L1_SHIFT) + 1;
++	unsigned long physmap_l1_entries = ((real_phys_size + ARM64_PHYSMAP_SLIDE_RANGE + ARM64_PHYSMAP_ALIGNMENT_PADDING) >> ARM_TT_L1_SHIFT) + 1;
+ 	physmap_base = VM_MIN_KERNEL_ADDRESS - (physmap_l1_entries << ARM_TT_L1_SHIFT);
+ #else
+ 	physmap_base = phystokv(args->topOfKernelData);
+@@ -1883,10 +1944,10 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+ #if defined(ARM_LARGE_MEMORY)
+ 	/* For large memory systems with no PPL such as virtual machines */
+ 	static_memory_end = phystokv(args->topOfKernelData);
+-	physmap_end = physmap_base + real_phys_size;
++	physmap_end = physmap_base + real_phys_size + ARM64_PHYSMAP_ALIGNMENT_PADDING;
+ #else
+-	static_memory_end = physmap_base + mem_size + (PTOV_TABLE_SIZE * ARM_TT_TWIG_SIZE); // worst possible case for block alignment
+-	physmap_end = physmap_base + real_phys_size + (PTOV_TABLE_SIZE * ARM_TT_TWIG_SIZE);
++	static_memory_end = physmap_base + mem_size + ARM64_PHYSMAP_ALIGNMENT_PADDING; // worst possible case for block alignment
++	physmap_end = physmap_base + real_phys_size + ARM64_PHYSMAP_ALIGNMENT_PADDING;
+ #endif // ARM_LARGE_MEMORY
+ #endif
+ 
+@@ -2140,18 +2201,28 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+ 
+ 	arm_set_user_tbi();
+ 
++#if defined(SAGIT)
++	/* phystokv() must still refer to the bootstrap aperture here. */
++	sagit_early_map_final();
++#endif
+ 	arm_vm_physmap_init(args);
+ 	set_mmu_ttb_alternate(cpu_ttep & TTBR_BADDR_MASK);
+ 
+ 	ml_enable_monitor();
+ 
++#if defined(SAGIT)
++	/* The final TTBR1 is live; leave the outgoing VA=PA framebuffer alias. */
++	sagit_early_relocate(SAGIT_EARLY_FB_VA);
++#endif
+ 	set_mmu_ttb(invalid_ttep & TTBR_BADDR_MASK);
+ 
+ 	flush_mmu_tlb();
++	sagit_early_mark(10, "TTBR0 off; TLB flushed");
+ 	kva_active = TRUE;
+ 	// global table pointers may need to be different due to physical aperture remapping
+ 	cpu_tte = (tt_entry_t*)(phystokv(cpu_ttep));
+ 	invalid_tte = (tt_entry_t*)(phystokv(invalid_ttep));
++	sagit_early_mark(11, "physmap table pointers rebound");
+ 
+ 	// From here on out, we're off the bootstrap translation tables.
+ 
+@@ -2244,7 +2315,9 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+     }
+ #endif
+ #endif
++	sagit_early_mark(12, "calling pmap_bootstrap");
+ 	pmap_bootstrap(dynamic_memory_begin);
++	sagit_early_mark(13, "pmap_bootstrap done");
+ 
+ 	disable_preemption();
+ 
+@@ -2295,6 +2368,7 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+ 		va_l1 = va_l2_end;
+ 		cpu_l1_tte++;
+ 	}
++	sagit_early_mark(14, "early I/O page tables ready");
+ 
+ #if defined(KERNEL_INTEGRITY_KTRR) || defined(KERNEL_INTEGRITY_CTRR)
+ 	/*
+diff --git a/osfmk/arm64/caches_asm.s b/osfmk/arm64/caches_asm.s
+index f2c2a00..e6f63c3 100644
+--- a/osfmk/arm64/caches_asm.s
++++ b/osfmk/arm64/caches_asm.s
+@@ -212,6 +212,7 @@ L_ipui_loop:
+ 	.globl EXT(CleanPoC_Dcache)
+ 	.globl EXT(clean_mmu_dcache)
+ LEXT(CleanPoC_Dcache)
++LEXT(clean_mmu_dcache)		/* sagit: was exported without a label */
+ #if  defined(APPLE_ARM64_ARCH_FAMILY)
+ 	dsb		sy
+ 	ret
+@@ -342,6 +343,23 @@ LEXT(CleanPoC_DcacheRegion_Force)
+ 	b		EXT(CleanPoC_DcacheRegion_internal)
+ #endif /* APPLE_ARM64_ARCH_FAMILY */
+ 
++#if !defined(APPLE_ARM64_ARCH_FAMILY)
++/*
++ *	void CleanPoC_DcacheRegion_Force_nopreempt(vm_offset_t va, size_t length)
++ *	void CleanPoC_DcacheRegion_Force_nopreempt_nohid(vm_offset_t va, size_t length)
++ *
++ *		sagit: the Apple variants toggle HID bits around DC CVAC; generic
++ *		ARMv8 has no such bits, so both are the plain region clean.
++ */
++	.text
++	.align 2
++	.globl EXT(CleanPoC_DcacheRegion_Force_nopreempt)
++	.globl EXT(CleanPoC_DcacheRegion_Force_nopreempt_nohid)
++LEXT(CleanPoC_DcacheRegion_Force_nopreempt)
++LEXT(CleanPoC_DcacheRegion_Force_nopreempt_nohid)
++	b		EXT(CleanPoC_DcacheRegion_internal)
++#endif /* !APPLE_ARM64_ARCH_FAMILY */
++
+ /*
+  *	void FlushPoC_Dcache(void)
+  *
+diff --git a/osfmk/arm64/kpc.c b/osfmk/arm64/kpc.c
+new file mode 100644
+index 0000000..bd9ec48
+--- /dev/null
++++ b/osfmk/arm64/kpc.c
+@@ -0,0 +1,159 @@
++/*
++ * sagit: arm64 kpc backend. Apple's osfmk/arm64/kpc.c programs the Apple
++ * PMU (implementation-defined system registers) and ships only in the KDK's
++ * closed per-SoC library. xnu does not build without kperf, and kperf needs
++ * kpc, so this backend reports no counters at all: every class is empty and
++ * every configuration request fails cleanly.
++ */
++
++#include <mach/mach_types.h>
++#include <machine/machine_routines.h>
++#include <kern/processor.h>
++#include <sys/errno.h>
++#include <kern/kpc.h>
++
++int kpc_pc_capture = 0;
++
++void
++kpc_arch_init(void)
++{
++}
++
++uint32_t
++kpc_get_classes(void)
++{
++	return 0;
++}
++
++int
++kpc_get_pmu_version(void)
++{
++	return KPC_PMU_ERROR;
++}
++
++uint32_t
++kpc_fixed_count(void)
++{
++	return 0;
++}
++
++uint32_t
++kpc_fixed_config_count(void)
++{
++	return 0;
++}
++
++uint64_t
++kpc_fixed_max(void)
++{
++	return 0;
++}
++
++uint32_t
++kpc_configurable_count(void)
++{
++	return 0;
++}
++
++uint32_t
++kpc_configurable_config_count(uint64_t pmc_mask __unused)
++{
++	return 0;
++}
++
++uint64_t
++kpc_configurable_max(void)
++{
++	return 0;
++}
++
++uint32_t
++kpc_rawpmu_config_count(void)
++{
++	return 0;
++}
++
++int
++kpc_get_rawpmu_config(kpc_config_t *configv __unused)
++{
++	return 0;
++}
++
++boolean_t
++kpc_is_running_fixed(void)
++{
++	return FALSE;
++}
++
++boolean_t
++kpc_is_running_configurable(uint64_t pmc_mask __unused)
++{
++	return FALSE;
++}
++
++int
++kpc_get_fixed_config(kpc_config_t *configv __unused)
++{
++	return 0;
++}
++
++int
++kpc_get_fixed_counters(uint64_t *counterv __unused)
++{
++	return 0;
++}
++
++int
++kpc_get_configurable_config(kpc_config_t *configv __unused, uint64_t pmc_mask __unused)
++{
++	return 0;
++}
++
++int
++kpc_get_configurable_counters(uint64_t *counterv __unused, uint64_t pmc_mask __unused)
++{
++	return 0;
++}
++
++int
++kpc_get_all_cpus_counters(uint32_t classes __unused, int *curcpu, uint64_t *buf __unused)
++{
++	if (curcpu) {
++		*curcpu = cpu_number();
++	}
++	return 0;
++}
++
++int
++kpc_set_config_arch(struct kpc_config_remote *mp_config __unused)
++{
++	return ENOTSUP;
++}
++
++int
++kpc_set_period_arch(struct kpc_config_remote *mp_config __unused)
++{
++	return ENOTSUP;
++}
++
++int
++kpc_set_running_arch(struct kpc_running_remote *mp_config __unused)
++{
++	return ENOTSUP;
++}
++
++int
++kpc_set_sw_inc(uint32_t mask __unused)
++{
++	return ENOTSUP;
++}
++
++void
++kpc_idle(void)
++{
++}
++
++void
++kpc_idle_exit(void)
++{
++}
+diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
+index e76e7e7..4b1c3da 100644
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -2156,6 +2156,18 @@ ml_get_decrementer(void)
+ 	return dec;
+ }
+ 
++#if defined(SAGIT)
++/*
++ * sagit: arm_vm_init() calls this unconditionally; Apple's definition (it
++ * enters the PPL/monitor) ships only in the closed per-SoC library. There is
++ * no monitor on SAGIT.
++ */
++void
++ml_enable_monitor(void)
++{
++}
++#endif /* SAGIT */
++
+ boolean_t
+ ml_get_timer_pending(void)
+ {
+diff --git a/osfmk/arm64/ppl/sart.h b/osfmk/arm64/ppl/sart.h
+new file mode 100644
+index 0000000..640b7e5
+--- /dev/null
++++ b/osfmk/arm64/ppl/sart.h
+@@ -0,0 +1,13 @@
++/*
++ * sagit: Apple's SART (IOMMU for NVMe/ANS) header is not in the open
++ * source drop. There is no SART on Qualcomm hardware; bootstrap is a no-op.
++ */
++#ifndef _ARM64_PPL_SART_H_
++#define _ARM64_PPL_SART_H_
++
++static inline void
++sart_bootstrap(void)
++{
++}
++
++#endif /* _ARM64_PPL_SART_H_ */
+diff --git a/osfmk/arm64/ppl/uat.h b/osfmk/arm64/ppl/uat.h
+new file mode 100644
+index 0000000..158770c
+--- /dev/null
++++ b/osfmk/arm64/ppl/uat.h
+@@ -0,0 +1,13 @@
++/*
++ * sagit: Apple's UAT (GPU unified address translator) header is not in the
++ * open source drop. No UAT on Qualcomm hardware; bootstrap is a no-op.
++ */
++#ifndef _ARM64_PPL_UAT_H_
++#define _ARM64_PPL_UAT_H_
++
++static inline void
++uat_bootstrap(void)
++{
++}
++
++#endif /* _ARM64_PPL_UAT_H_ */
+diff --git a/osfmk/arm64/proc_reg.h b/osfmk/arm64/proc_reg.h
+index 133b07f..229b806 100644
+--- a/osfmk/arm64/proc_reg.h
++++ b/osfmk/arm64/proc_reg.h
+@@ -213,6 +213,14 @@
+ /* D-Cache. */
+ #define MMU_CLINE   6
+ 
++#elif defined (SAGIT) /* Qualcomm Kryo 280: Cortex-A73 + Cortex-A53 */
++
++/* I-Cache. */
++#define MMU_I_CLINE 6
++
++/* D-Cache. */
++#define MMU_CLINE   6
++
+ #elif defined (VMAPPLE)
+ 
+ /* I-Cache. */
+diff --git a/osfmk/arm64/sagit_early.c b/osfmk/arm64/sagit_early.c
+new file mode 100644
+index 0000000..2b25e3d
+--- /dev/null
++++ b/osfmk/arm64/sagit_early.c
+@@ -0,0 +1,143 @@
++/*
++ * Redmi Note 10 Pro bootstrap console. No allocation, locks, ADT parsing or
++ * per-CPU state: panic() can reach this before a current thread exists.
++ * start.s maps the splash framebuffer VA=PA as Normal Non-Cacheable memory.
++ * arm_vm_init installs a reserved kernel VA alias before removing TTBR0;
++ * retain this console until the normal framebuffer serial console is ready.
++ */
++#include <arm64/sagit_early.h>
++
++#if defined(SAGIT)
++#include <stdint.h>
++#include <kern/misc_protos.h>
++
++static volatile uint32_t *early_fb = (volatile uint32_t *)(uintptr_t)0x9d400000;
++#define EARLY_FB early_fb
++#define EARLY_WIDTH 1080u
++#define EARLY_HEIGHT 1920u
++#define EARLY_STRIDE (4320u / 4)
++#define EARLY_SCALE 2u
++#define EARLY_CELL_W (8u * EARLY_SCALE)
++#define EARLY_CELL_H (16u * EARLY_SCALE)
++#define EARLY_ROWS ((EARLY_HEIGHT - 32u) / EARLY_CELL_H)
++#define EARLY_COLS (EARLY_WIDTH / EARLY_CELL_W)
++
++extern unsigned char iso_font[256 * 16];
++
++/* Initialized data must remain writable until disable, including panics. */
++static unsigned int early_row, early_col;
++static unsigned int early_started, early_disabled, early_panicking;
++
++static void
++sagit_early_clear_row(void)
++{
++	for (unsigned int y = 0; y < EARLY_CELL_H; y++) {
++		volatile uint32_t *line = EARLY_FB + (early_row * EARLY_CELL_H + y) * EARLY_STRIDE;
++		for (unsigned int x = 0; x < EARLY_WIDTH; x++) {
++			line[x] = 0xff000000u;
++		}
++	}
++}
++
++void
++sagit_early_putc(char c)
++{
++	if (early_disabled) {
++		return;
++	}
++	if (!early_started) {
++		early_started = 1;
++		sagit_early_clear_row();
++	}
++	if (c == '\r') {
++		early_col = 0;
++		return;
++	}
++	if (c == '\n' || early_col == EARLY_COLS) {
++		early_col = 0;
++		early_row = (early_row + 1) % EARLY_ROWS;
++		sagit_early_clear_row();
++		if (c == '\n') {
++			return;
++		}
++	}
++	const unsigned char *glyph = iso_font + (unsigned char)c * 16;
++	for (unsigned int gy = 0; gy < 16; gy++) {
++		for (unsigned int sy = 0; sy < EARLY_SCALE; sy++) {
++			volatile uint32_t *line = EARLY_FB +
++			    (early_row * EARLY_CELL_H + gy * EARLY_SCALE + sy) * EARLY_STRIDE +
++			    early_col * EARLY_CELL_W;
++			for (unsigned int gx = 0; gx < 8; gx++) {
++				uint32_t pixel = (glyph[gy] & (1u << gx)) ? 0xffffffffu : 0xff000000u;
++				for (unsigned int sx = 0; sx < EARLY_SCALE; sx++) {
++					line[gx * EARLY_SCALE + sx] = pixel;
++				}
++			}
++		}
++	}
++	early_col++;
++}
++
++static void
++sagit_early_string(const char *s)
++{
++	while (*s) {
++		sagit_early_putc(*s++);
++	}
++}
++
++void
++sagit_early_mark(unsigned int stage, const char *label)
++{
++	if (early_disabled || stage > 20) {
++		return;
++	}
++	uint32_t color = 0xff00ff00u | ((stage & 7u) * 32u << 16);
++	for (unsigned int y = EARLY_HEIGHT - 32; y < EARLY_HEIGHT; y++) {
++		for (unsigned int x = stage * 48; x < (stage + 1) * 48; x++) {
++			EARLY_FB[y * EARLY_STRIDE + x] = color;
++		}
++	}
++	__asm__ volatile("dsb sy" ::: "memory");
++	sagit_early_string("SAGIT EARLY ");
++	if (stage >= 10) {
++		sagit_early_putc((char)('0' + stage / 10));
++	}
++	sagit_early_putc((char)('0' + stage % 10));
++	sagit_early_string(": ");
++	sagit_early_string(label);
++	sagit_early_putc('\n');
++}
++
++void
++sagit_early_panic(const char *fmt, va_list *args)
++{
++	if (early_disabled || early_panicking) {
++		return;
++	}
++	early_panicking = 1;
++	sagit_early_string("\nSAGIT EARLY PANIC: ");
++	va_list copy;
++	va_copy(copy, *args);
++	_doprnt(fmt, &copy, sagit_early_putc, 16);
++	va_end(copy);
++	sagit_early_putc('\n');
++	__asm__ volatile("dsb sy" ::: "memory");
++}
++
++void
++sagit_early_relocate(uint64_t base)
++{
++	sagit_early_mark(8, "leaving bootstrap TTBR0");
++	early_fb = (volatile uint32_t *)(uintptr_t)base;
++	__asm__ volatile("dsb sy" ::: "memory");
++	sagit_early_mark(9, "kernel framebuffer VA live");
++}
++
++void
++sagit_early_disable(void)
++{
++	early_disabled = 1;
++	__asm__ volatile("dsb sy" ::: "memory");
++}
++#endif /* SAGIT */
+diff --git a/osfmk/arm64/sagit_early.h b/osfmk/arm64/sagit_early.h
+new file mode 100644
+index 0000000..3f9d60e
+--- /dev/null
++++ b/osfmk/arm64/sagit_early.h
+@@ -0,0 +1,24 @@
++/* Screen diagnostics through bootstrap TTBR0 and the final kernel TTBR1. */
++#ifndef _ARM64_SAGIT_EARLY_H_
++#define _ARM64_SAGIT_EARLY_H_
++
++#include <pexpert/arm64/board_config.h>
++#include <stdarg.h>
++#include <stdint.h>
++
++#if defined(SAGIT)
++void sagit_early_mark(unsigned int stage, const char *label);
++void sagit_early_putc(char c);
++void sagit_early_panic(const char *fmt, va_list *args);
++void sagit_early_relocate(uint64_t base);
++void sagit_early_disable(void);
++#else
++static inline void sagit_early_mark(unsigned int stage, const char *label)
++{
++	(void)stage;
++	(void)label;
++}
++static inline void sagit_early_disable(void) {}
++#endif
++
++#endif
+diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+index 2cc442e..6db0029 100644
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -32,6 +32,7 @@
+ #include <arm/misc_protos.h>
+ #include <arm/thread.h>
+ #include <arm/rtclock.h>
++#include <arm/machine_cpu.h>
+ #include <arm/trap.h> /* for IS_ARM_GDB_TRAP() et al */
+ #include <arm64/proc_reg.h>
+ #include <arm64/machine_machdep.h>
+@@ -1852,6 +1853,47 @@ sleh_irq(arm_saved_state_t *state)
+ #endif
+ 
+ 
++#if defined(SAGIT)
++	/*
++	 * sagit: TrustZone owns GIC Group 0, so the timer and IPIs that other
++	 * ARM64 targets take as FIQs arrive here as Group 1 IRQs.
++	 */
++	uint64_t iar = __builtin_arm_rsr64("ICC_IAR1_EL1");
++	uint32_t intid = (uint32_t)(iar & 0xFFFFFF);
++
++	if (intid >= 1020 && intid <= 1023) {
++		return; /* spurious */
++	}
++	if (intid == sagit_vtimer_intid) {
++		sleh_interrupt_handler_prologue(state, DBG_INTR_TYPE_TIMER);
++		cdp->cpu_decrementer = -1; /* Large */
++		INTERRUPT_MASKED_DEBUG_START(rtclock_intr, DBG_INTR_TYPE_TIMER);
++		rtclock_intr(TRUE);
++		INTERRUPT_MASKED_DEBUG_END();
++		__builtin_arm_wsr64("ICC_EOIR1_EL1", iar);
++	} else if (intid < 16) {
++		static unsigned int sagit_ipi_logged;
++		if (sagit_ipi_logged < 4) {
++			sagit_ipi_logged++;
++			printf("SAGIT: IPI intid %u dispatched\n", intid);
++		}
++		sleh_interrupt_handler_prologue(state, DBG_INTR_TYPE_IPI);
++		/* Ack before handling so an IPI raised meanwhile is not lost */
++		__builtin_arm_wsr64("ICC_EOIR1_EL1", iar);
++		__builtin_arm_isb(ISB_SY);
++		cpu_signal_handler();
++	} else {
++		sleh_interrupt_handler_prologue(state, DBG_INTR_TYPE_OTHER);
++		if (cdp->interrupt_handler) {
++			cdp->interrupt_handler(cdp->interrupt_target,
++			    cdp->interrupt_refCon,
++			    cdp->interrupt_nub,
++			    intid);
++		}
++		__builtin_arm_wsr64("ICC_EOIR1_EL1", iar);
++	}
++	__builtin_arm_isb(ISB_SY);
++#else
+ 	sleh_interrupt_handler_prologue(state, DBG_INTR_TYPE_OTHER);
+ 
+ #if USE_APPLEARMSMP
+@@ -1863,6 +1905,7 @@ sleh_irq(arm_saved_state_t *state)
+ 	    cdp->interrupt_nub,
+ 	    cdp->interrupt_source);
+ #endif
++#endif /* SAGIT */
+ 
+ 	entropy_collect();
+ 
+diff --git a/osfmk/arm64/start.s b/osfmk/arm64/start.s
+index e5336e5..35616ba 100644
+--- a/osfmk/arm64/start.s
++++ b/osfmk/arm64/start.s
+@@ -130,6 +130,13 @@ LEXT(reset_vector)
+ 	msr		OSLAR_EL1, xzr
+ 	msr		DAIFSet, #(DAIFSC_ALL)				// Disable all interrupts
+ 
++	// SAGIT: tell the boot CPU how far this core got. MMU off, so the
++	// address below is physical and the store bypasses the caches.
++	adrp	x16, EXT(sagit_secondary_stage)@page
++	add	x16, x16, EXT(sagit_secondary_stage)@pageoff
++	mov	w17, #1
++	str	w17, [x16]
++
+ #if !(defined(KERNEL_INTEGRITY_KTRR) || defined(KERNEL_INTEGRITY_CTRR))
+ 	// Set low reset vector before attempting any loads
+ 	adrp    x0, EXT(LowExceptionVectorBase)@page
+@@ -162,6 +169,12 @@ Lnext_cpu_data_entry:
+ 	b.eq	Lskip_cpu_reset_handler				// Not found
+ 	b		Lcheck_cpu_data_entry	// loop
+ Lfound_cpu_data_entry:
++	// SAGIT: tell the boot CPU how far this core got. MMU off, so the
++	// address below is physical and the store bypasses the caches.
++	adrp	x16, EXT(sagit_secondary_stage)@page
++	add	x16, x16, EXT(sagit_secondary_stage)@pageoff
++	mov	w17, #2
++	str	w17, [x16]
+ 	adrp	x20, EXT(const_boot_args)@page
+ 	add		x20, x20, EXT(const_boot_args)@pageoff
+ 	ldr		x0, [x21, CPU_RESET_HANDLER]		// Call CPU reset handler
+@@ -191,6 +204,12 @@ Lfound_cpu_data_entry:
+ 	msr		TPIDR_EL1, x13
+ #endif /* __ARM_KERNEL_PROTECT__ */
+ 
++	// SAGIT: tell the boot CPU how far this core got. MMU off, so the
++	// address below is physical and the store bypasses the caches.
++	adrp	x16, EXT(sagit_secondary_stage)@page
++	add	x16, x16, EXT(sagit_secondary_stage)@pageoff
++	mov	w17, #3
++	str	w17, [x16]
+ 	blr		x0
+ Lskip_cpu_reset_handler:
+ 	b		.									// Hang if the handler is NULL or returns
+@@ -198,8 +217,8 @@ Lskip_cpu_reset_handler:
+ 	.align 3
+ 	.global EXT(LowResetVectorEnd)
+ LEXT(LowResetVectorEnd)
+-	.global	EXT(SleepToken)
+ #if WITH_CLASSIC_S2R
++	.global	EXT(SleepToken)
+ LEXT(SleepToken)
+ 	.space	(stSize_NUM),0
+ #endif
+@@ -209,6 +228,12 @@ LEXT(SleepToken)
+ 	.globl  EXT(ResetHandlerData)
+ LEXT(ResetHandlerData)
+ 	.space  (rhdSize_NUM),0		// (filled with 0s)
++
++	.section __DATA,__data
++	.align	6
++	.globl	EXT(sagit_secondary_stage)
++LEXT(sagit_secondary_stage)
++	.space	64, 0
+ 	.text
+ 
+ 
+@@ -463,6 +488,25 @@ LEXT(start_first_cpu)
+ 	mov		x20, x0
+ 	mov		x21, #0
+ 
++#if defined(SAGIT)
++	/* Stage 0: white 64x32 band, no stack or page tables needed. */
++	MOV64	x0, (0x9d400000 + 1888 * 4320)
++	mov		w1, #-1
++	mov		x2, #32
++	mov		x4, #4320
++Lsagit_mark_row:
++	mov		x3, #64
++	mov		x5, x0
++Lsagit_mark_pixel:
++	str		w1, [x5], #4
++	subs	x3, x3, #1
++	b.ne	Lsagit_mark_pixel
++	add		x0, x0, x4
++	subs	x2, x2, #1
++	b.ne	Lsagit_mark_row
++	dsb		sy
++#endif
++
+ 	// Set low reset vector before attempting any loads
+ 	adrp	x0, EXT(LowExceptionVectorBase)@page
+ 	add		x0, x0, EXT(LowExceptionVectorBase)@pageoff
+@@ -609,6 +653,25 @@ Lkernelcache_base_found:
+ 	lsr		x5,  x24, #(ARM_TT_L2_SHIFT)
+ 	create_bootstrap_mapping x14, x15, x5, x3, x2, x9, x10, x11, x12, x13
+ 
++#if defined(SAGIT)
++	/*
++	 * Splash framebuffer, identity mapped through TTBR0.
++	 *
++	 * 4KB pages: one L1 entry covers 1GB, and 0x9d400000 lives in the 1GB
++	 * block at 0x80000000.  create_bootstrap_mapping only allocates L1
++	 * entries from the kernel's physical base (0x100000000, L1 index 4), so
++	 * L1 index 2 is free and one block descriptor is enough.  Normal
++	 * non-cacheable keeps the early console and the Stage-1 marker visible
++	 * without cache maintenance, and nothing else in the low bank is used.
++	 */
++	MOV64	x10, 0x80000000			/* 1GB block holding the framebuffer */
++	MOV64	x11, (ARM_TTE_TYPE_BLOCK | ARM_TTE_VALID | ARM_TTE_BLOCK_SH(SH_OUTER_MEMORY) | ARM_TTE_BLOCK_ATTRINDX(CACHE_ATTRINDX_WRITECOMB) | ARM_TTE_BLOCK_AF | ARM_TTE_BLOCK_PNX | ARM_TTE_BLOCK_NX)
++	orr		x11, x11, x10
++	and		x12, x10, #(ARM_TT_L1_INDEX_MASK)
++	lsr		x12, x12, #(ARM_TT_L1_SHIFT)
++	str		x11, [x25, x12, lsl #TTE_SHIFT]
++#endif
++
+ 	/* Ensure TTEs are visible */
+ 	dsb		ish
+ 
+@@ -745,11 +808,36 @@ common_start:
+ 	MSR_SCTLR_EL1_X0
+ 	isb		sy
+ 
+-#if !VMAPPLE
++#if defined(SAGIT)
++	/*
++	 * Stage 1: reached only if the MMU/cache enable survived.
++	 *
++	 * Draws at the framebuffer's identity VA, which patch 0021 maps through
++	 * TTBR0 (the V=P table). A white band here means post-MMU framebuffer
++	 * writes work, i.e. we finally have a usable output channel.
++	 */
++	MOV64	x0, (0x9d400000 + 1840 * 4320)
++	mov		w1, #-1
++	mov		x2, #32
++	mov		x4, #4320
++Lsagit_mark2_row:
++	mov		x3, #64
++	mov		x5, x0
++Lsagit_mark2_pixel:
++	str		w1, [x5], #4
++	subs	x3, x3, #1
++	b.ne	Lsagit_mark2_pixel
++	add		x0, x0, x4
++	subs	x2, x2, #1
++	b.ne	Lsagit_mark2_row
++	dsb		sy
++#endif /* SAGIT */
++
++#if !VMAPPLE && !defined(SAGIT)
+ 	MOV64   x1, SCTLR_EL1_DEFAULT
+ 	cmp		x0, x1
+ 	bne		.
+-#endif /* !VMAPPLE */
++#endif /* !VMAPPLE && !SAGIT */
+ 
+ #if (!CONFIG_KERNEL_INTEGRITY || (CONFIG_KERNEL_INTEGRITY && !defined(KERNEL_INTEGRITY_WT)))
+ 	/* Watchtower
+diff --git a/osfmk/mach/arm/vm_param.h b/osfmk/mach/arm/vm_param.h
+index c013288..5440720 100644
+--- a/osfmk/mach/arm/vm_param.h
++++ b/osfmk/mach/arm/vm_param.h
+@@ -134,7 +134,17 @@ extern int PAGE_SHIFT_CONST;
+ /* system-wide values */
+ #define MACH_VM_MIN_ADDRESS_RAW 0x0ULL
+ #if defined(XNU_PLATFORM_MacOSX) || defined(XNU_PLATFORM_DriverKit)
++#if defined(ARM64_BOARD_CONFIG_SAGIT) && !defined(__ARM_16K_PG__)
++/*
++ * sagit: the 4 KB granule needs the commpage (fixed at 0x0000000FFFFFC000 by
++ * cpu_capabilities.h) to sit above the user VA limit, or pmap.c's
++ * ARM_PGSHIFT == 12 static assert fails. That is the non-macOS value; the
++ * macOS/kernel 128 TB value only works with 16 KB pages.
++ */
++#define MACH_VM_MAX_ADDRESS_RAW 0x0000000FC0000000ULL
++#else
+ #define MACH_VM_MAX_ADDRESS_RAW 0x00007FFFFE000000ULL
++#endif
+ #else
+ #define MACH_VM_MAX_ADDRESS_RAW 0x0000000FC0000000ULL
+ #endif
+diff --git a/osfmk/vm/vm_compressor.c b/osfmk/vm/vm_compressor.c
+index c47bad2..cc48853 100644
+--- a/osfmk/vm/vm_compressor.c
++++ b/osfmk/vm/vm_compressor.c
+@@ -838,6 +838,20 @@ vm_compressor_set_size(void)
+ 		compressor_pool_multiplier = 4;
+ 	}
+ 
++#if defined(SAGIT)
++	/*
++	 * SAGIT keeps the macOS kernel config but runs the 39-bit (4KB page) kernel
++	 * VA layout: 16x RAM would be 47GB of compressor VA, more than the ~44GB the
++	 * map has free, so the "compressor" kmem claim cannot be placed.  Size the
++	 * pool at 2x RAM and keep the multiplier at 1 so the segment limits stay
++	 * consistent with the pool.
++	 */
++	if (compressor_pool_size > (2ULL * max_mem)) {
++		compressor_pool_size = 2ULL * max_mem;
++	}
++	compressor_pool_multiplier = 1;
++#endif /* SAGIT */
++
+ #elif defined(__arm64__) && defined(XNU_TARGET_OS_WATCH)
+ 
+ 	/*
+diff --git a/osfmk/vm/vm_kern.c b/osfmk/vm/vm_kern.c
+index 2927d4b..158ca9e 100644
+--- a/osfmk/vm/vm_kern.c
++++ b/osfmk/vm/vm_kern.c
+@@ -2439,22 +2439,68 @@ kmem_sizeclass_init(void)
+ 	}
+ }
+ 
++#if defined(SAGIT)
++/*
++ * No corecrypto kext is loaded on SAGIT yet. The kmem RNG contract permits
++ * a non-cryptographic generator and requires lock-free generation. Keep
++ * allocator RNG state per CPU/sizeclass; seed it from XNU's built-in early
++ * HMAC-SHA256 DRBG during single-CPU initialization.
++ *
++ * SplitMix64: Sebastiano Vigna, 2015, public-domain reference:
++ * https://prng.di.unimi.it/splitmix64.c
++ * This is private to kmem; it does not register or replace crypto services.
++ */
++struct sagit_kmem_rng {
++	uint64_t state;
++};
++
++static uint64_t
++sagit_kmem_random64(struct sagit_kmem_rng *rng)
++{
++	uint64_t value = (rng->state += 0x9e3779b97f4a7c15ULL);
++	value = (value ^ (value >> 30)) * 0xbf58476d1ce4e5b9ULL;
++	value = (value ^ (value >> 27)) * 0x94d049bb133111ebULL;
++	return value ^ (value >> 31);
++}
++
++static uint64_t
++sagit_kmem_uniform(struct sagit_kmem_rng *rng, uint64_t bound)
++{
++	assert(bound != 0);
++	/* Reject the incomplete residue interval to avoid modulo bias. */
++	const uint64_t threshold = -bound % bound;
++	uint64_t value;
++	do {
++		value = sagit_kmem_random64(rng);
++	} while (value < threshold);
++	return value % bound;
++}
++#endif /* SAGIT */
++
+ /*
+  * This is done during EARLY_BOOT as it needs the corecrypto module to be
+- * set up.
++ * set up on platforms that use it for allocator randomness.
+  */
+ __startup_func
+ static void
+ kmem_crypto_init(void)
+ {
++#if defined(SAGIT)
++	vm_size_t ctx_size = sizeof(struct sagit_kmem_rng);
++#else
+ 	vm_size_t ctx_size = crypto_random_kmem_ctx_size();
++#endif
+ 
+ 	for (uint32_t i = 0; i < KMEM_NUM_SIZECLASS; i++) {
+ 		struct kmem_sizeclass *ks = &kmem_size_array[i];
+ 
+ 		ks->ks_rng_ctx = zalloc_percpu_permanent(ctx_size, ZALIGN_PTR);
+ 		zpercpu_foreach(ctx, ks->ks_rng_ctx) {
++#if defined(SAGIT)
++			((struct sagit_kmem_rng *)ctx)->state = early_random();
++#else
+ 			crypto_random_kmem_init(ctx);
++#endif
+ 		}
+ 	}
+ }
+@@ -2711,17 +2757,20 @@ kmem_get_next_slot(
+ 	assert(num_slots > 0);
+ 	if (__improbable(startup_phase < STARTUP_SUB_EARLY_BOOT)) {
+ 		/*
+-		 * Use early random prior to early boot as the ks_rng_ctx requires
+-		 * the corecrypto module to be setup before it is initialized and
+-		 * used.
++		 * Use early random before the per-CPU allocator generators have
++		 * been initialized during EARLY_BOOT.
+ 		 *
+ 		 * num_slots can't be 0 as we take this path when we have more than
+ 		 * one slot left.
+ 		 */
+ 		slot_idx = kmem_get_random16((uint16_t)num_slots - 1);
+ 	} else {
++#if defined(SAGIT)
++		slot_idx = sagit_kmem_uniform(zpercpu_get(sizeclass.ks_rng_ctx), num_slots);
++#else
+ 		crypto_random_uniform(zpercpu_get(sizeclass.ks_rng_ctx), num_slots,
+ 		    &slot_idx);
++#endif
+ 	}
+ 
+ 	return kmem_get_nth_free_slot(meta, slot_idx, bitmap);
+@@ -3470,13 +3519,71 @@ kmem_add_ptr_claims(void)
+ 	       kmem_ptr_ranges;
+ }
+ 
++#if defined(SAGIT)
++static vm_map_size_t kmem_sagit_hole_size;
++static vm_map_offset_t kmem_sagit_hole_start;
++
++/*
++ * The 39-bit (4KB page) kernel map is small and pmap_bootstrap fills it with
++ * big static/physmap entries.  vm_map_sizes() computes each hole as
++ * `vme_start - prev`, which wraps to a garbage ~2^50 as soon as an entry is out
++ * of order or overlaps, and every kmem claim was then sized from that number
++ * (ptr=128TB, data=16EB on the phone).  Walk the entries monotonically and
++ * remember both the largest hole's size and where it starts, so the claims can
++ * be laid out contiguously inside it.
++ */
++static void
++kmem_sagit_find_largest_hole(void)
++{
++	vm_map_entry_t e;
++	vm_map_offset_t prev = kernel_map->min_offset;
++	vm_map_offset_t best_start = kernel_map->min_offset;
++	vm_map_size_t best = 0;
++#if DEVELOPMENT || DEBUG
++	int shown = 0;
++#endif
++
++	for (e = vm_map_first_entry(kernel_map); e != vm_map_to_entry(kernel_map); e = e->vme_next) {
++#if DEVELOPMENT || DEBUG
++		if (shown < 8) {
++			printf("SAGIT kmem entry %p-%p\n",
++			    (void *)e->vme_start, (void *)e->vme_end);
++			shown++;
++		}
++#endif
++		if (e->vme_end <= prev) {
++			continue;
++		}
++		if (e->vme_start > prev && (e->vme_start - prev) > best) {
++			best = e->vme_start - prev;
++			best_start = prev;
++		}
++		prev = e->vme_end;
++	}
++	if (kernel_map->max_offset > prev && (kernel_map->max_offset - prev) > best) {
++		best = kernel_map->max_offset - prev;
++		best_start = prev;
++	}
++	kmem_sagit_hole_size = trunc_page(best);
++	kmem_sagit_hole_start = best_start;
++#if DEVELOPMENT || DEBUG
++	printf("SAGIT kmem largest=%lluMB at=%p\n",
++	    (unsigned long long)(kmem_sagit_hole_size >> 20), (void *)best_start);
++#endif
++}
++#endif /* SAGIT */
++
+ __startup_func
+ static void
+ kmem_add_extra_claims(void)
+ {
+ 	vm_map_size_t largest_free_size = 0, total_claims = 0;
+ 
++#if defined(SAGIT)
++	largest_free_size = kmem_sagit_hole_size;
++#else
+ 	vm_map_sizes(kernel_map, NULL, NULL, &largest_free_size);
++#endif
+ 	largest_free_size = trunc_page(largest_free_size);
+ 
+ 	/*
+@@ -3492,6 +3599,17 @@ kmem_add_extra_claims(void)
+ 	for (uint32_t i = 0; i < kmem_claim_count; i++) {
+ 		total_claims += kmem_claims[i].kc_size;
+ 	}
++#if defined(SAGIT) && (DEVELOPMENT || DEBUG)
++	/* A claim bigger than the whole free hole can never be placed: say so. */
++	for (uint32_t i = 0; i < kmem_claim_count; i++) {
++		if (kmem_claims[i].kc_size > largest_free_size) {
++			printf("SAGIT kmem: claim %s is %lluMB but only %lluMB is free\n",
++			    kmem_claims[i].kc_name,
++			    (unsigned long long)(kmem_claims[i].kc_size >> 20),
++			    (unsigned long long)(largest_free_size >> 20));
++		}
++	}
++#endif
+ 	assert((total_claims & PAGE_MASK) == 0);
+ 	largest_free_size -= total_claims;
+ 
+@@ -3570,7 +3688,12 @@ kmem_scramble_ranges(void)
+ 	 * pointer packing schemes using KERNEL_PMAP_HEAP_RANGE_START as a base
+ 	 * do not admit this address to be part of any zone submap.
+ 	 */
++#if defined(SAGIT)
++	kmem_sagit_find_largest_hole();
++	start = kmem_sagit_hole_start;
++#else
+ 	start = kmem_fuzz_start();
++#endif
+ 
+ 	/*
+ 	 * Add claims for ptr and data kmem_ranges
+@@ -3590,6 +3713,10 @@ kmem_scramble_ranges(void)
+ 		vm_map_offset_t end = 0;
+ 		struct kmem_range_startup_spec sp = kmem_claims[i];
+ 		struct mach_vm_range *sp_range = sp.kc_range;
++#if defined(SAGIT) && (DEVELOPMENT || DEBUG)
++		printf("SAGIT kmem claim %s size=%lluMB at=%p\n", sp.kc_name,
++		    (unsigned long long)(sp.kc_size >> 20), (void *)start);
++#endif
+ 		if (vm_map_locate_space(kernel_map, sp.kc_size, 0,
+ 		    VM_MAP_KERNEL_FLAGS_ANYWHERE(), &start, NULL) != KERN_SUCCESS) {
+ 			panic("kmem_range_init: vm_map_locate_space failing for claim %s",
+diff --git a/osfmk/vm/vm_shared_region.c b/osfmk/vm/vm_shared_region.c
+index db1d613..610489b 100644
+--- a/osfmk/vm/vm_shared_region.c
++++ b/osfmk/vm/vm_shared_region.c
+@@ -137,7 +137,15 @@
+ int shared_region_version = 3;
+ 
+ /* trace level, output is sent to the system log file */
+-int shared_region_trace_level = SHARED_REGION_TRACE_ERROR_LVL;
++/*
++ * Default to silent (sagit).  At ERROR_LVL every shared cache region that is
++ * not in a trust cache prints a line, and on this port *nothing* is in a trust
++ * cache, so the console gets hundreds of identical lines before init runs and
++ * the interesting output scrolls away.  Raise it back at runtime with
++ * `sysctl vm.shared_region_trace_level=1` when the mapping itself is the
++ * question.
++ */
++int shared_region_trace_level = SHARED_REGION_TRACE_NONE_LVL;
+ 
+ /* should local (non-chroot) shared regions persist when no task uses them ? */
+ int shared_region_persistence = 0;      /* no by default */

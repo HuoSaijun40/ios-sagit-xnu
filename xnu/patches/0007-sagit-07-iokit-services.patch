@@ -1,0 +1,2588 @@
+diff --git a/iokit/DriverKit/IORPC.h b/iokit/DriverKit/IORPC.h
+index 3ded78c..833d08a 100644
+--- a/iokit/DriverKit/IORPC.h
++++ b/iokit/DriverKit/IORPC.h
+@@ -224,6 +224,11 @@ struct IORPC {
+ 	IORPCMessageMach * reply;
+ 	uint32_t           sendSize;
+ 	uint32_t           replySize;
++#ifdef KERNEL
++	/* Backported from xnu-12377. Xcode 16+/26's iig emits IORPC initialisers
++	 * that name this member; 8796's IOKit never reads it. */
++	IORPCMessage     * kernelContent;
++#endif /* KERNEL */
+ };
+ typedef struct IORPC IORPC;
+ 
+diff --git a/iokit/IOKit/IORPC.h b/iokit/IOKit/IORPC.h
+index 3ded78c..833d08a 100644
+--- a/iokit/IOKit/IORPC.h
++++ b/iokit/IOKit/IORPC.h
+@@ -224,6 +224,11 @@ struct IORPC {
+ 	IORPCMessageMach * reply;
+ 	uint32_t           sendSize;
+ 	uint32_t           replySize;
++#ifdef KERNEL
++	/* Backported from xnu-12377. Xcode 16+/26's iig emits IORPC initialisers
++	 * that name this member; 8796's IOKit never reads it. */
++	IORPCMessage     * kernelContent;
++#endif /* KERNEL */
+ };
+ typedef struct IORPC IORPC;
+ 
+diff --git a/iokit/Kernel/IOPlatformExpert.cpp b/iokit/Kernel/IOPlatformExpert.cpp
+index 7a32a23..17a08ed 100644
+--- a/iokit/Kernel/IOPlatformExpert.cpp
++++ b/iokit/Kernel/IOPlatformExpert.cpp
+@@ -2186,6 +2186,35 @@ IOPlatformExpertDevice::generatePlatformUUID( void )
+ 
+ 			data2 = OSDynamicCast( OSData, entry->getProperty( "chip-id" ));
+ 			if (data2 && data2->getLength() == 4) {
++#if defined(SAGIT)
++				/*
++				 * No corecrypto on this port: g_crypto_funcs (the table
++				 * register_crypto_functions() installs) stays NULL, so the
++				 * SHA1Init path below would fault at g_crypto_funcs->ccsha1_di.
++				 * A host UUID only has to be stable, so derive it from the same
++				 * chip-id bytes with a trivial mix.
++				 */
++				uint8_t      digest[16];
++				const uint8_t *uid = (const uint8_t *)data1->getBytesNoCopy();
++				const uint8_t *cid = (const uint8_t *)data2->getBytesNoCopy();
++
++				for (int i = 0; i < 8; i++) {
++					digest[i] = uid[i];
++				}
++				for (int i = 0; i < 4; i++) {
++					digest[8 + i] = cid[i] ^ uid[i];
++				}
++				digest[12] = 'S';
++				digest[13] = 'A';
++				digest[14] = 'G';
++				digest[15] = 'T';
++
++				digest[6] = (digest[6] & 0x0F) | 0x50;
++				digest[8] = (digest[8] & 0x3F) | 0x80;
++
++				uuid_unparse( digest, uuid );
++				string = OSString::withCString( uuid );
++#else
+ 				SHA1_CTX     context;
+ 				uint8_t      digest[SHA_DIGEST_LENGTH];
+ 				const uuid_t space = { 0xA6, 0xDD, 0x4C, 0xCB, 0xB5, 0xE8, 0x4A, 0xF5, 0xAC, 0xDD, 0xB6, 0xDC, 0x6A, 0x05, 0x42, 0xB8 };
+@@ -2201,6 +2230,7 @@ IOPlatformExpertDevice::generatePlatformUUID( void )
+ 
+ 				uuid_unparse( digest, uuid );
+ 				string = OSString::withCString( uuid );
++#endif /* SAGIT */
+ 			}
+ 		}
+ 
+diff --git a/iokit/Kernel/IOService.cpp b/iokit/Kernel/IOService.cpp
+index d244294..2632564 100644
+--- a/iokit/Kernel/IOService.cpp
++++ b/iokit/Kernel/IOService.cpp
+@@ -5116,6 +5116,12 @@ IOService::publishHiddenMediaApplier(const OSObject * entry, void * context)
+ 	return false;
+ }
+ 
++#if defined(ARM64_BOARD_CONFIG_SAGIT)
++/* CI greps the kernel for this to prove the no-IOMedia fix landed. */
++__attribute__((used)) static const char sagit_iomedia_marker[] =
++    "SAGIT NO IOMEDIA";
++#endif
++
+ // publish to user space any hidden IOMedia under the 'parent' object, or all
+ // if 'parent' is NULL
+ 
+@@ -5126,7 +5132,9 @@ IOService::publishHiddenMedia(IOService * parent)
+ 	bool                wasHiding;
+ 
+ 	iomediaClass = OSMetaClass::getMetaClassWithName(gIOMediaKey);
++#if !defined(ARM64_BOARD_CONFIG_SAGIT)
+ 	assert(iomediaClass);
++#endif
+ 
+ 	LOCKWRITENOTIFY();
+ 	wasHiding = gIOServiceHideIOMedia;
+@@ -5135,6 +5143,22 @@ IOService::publishHiddenMedia(IOService * parent)
+ 	}
+ 	UNLOCKNOTIFY();
+ 
++#if defined(ARM64_BOARD_CONFIG_SAGIT)
++	/*
++	 * SAGIT: this kernel has no IOStorageFamily, so the IOMedia class is never
++	 * registered and the assert above would fire the first time a service is
++	 * published:
++	 *
++	 *   panic(cpu 1 caller ...): IOService.cpp:5129 Assertion failed: iomediaClass
++	 *
++	 * Without the class there is no media to unhide, so treat it as "nothing
++	 * was being hidden".  Same fix as ios-sweet patch 0022.
++	 */
++	if (!iomediaClass) {
++		wasHiding = false;
++	}
++#endif
++
+ 	FindRootMediaContext ctx = { .services = NULL, .parent = parent };
+ 
+ 	if (wasHiding) {
+@@ -6520,6 +6544,7 @@ IOService::waitForService( OSDictionary * matching,
+ {
+ 	IOService * result;
+ 	uint64_t    timeoutNS;
++	const char *sagit_class = NULL;
+ 
+ 	if (timeout) {
+ 		timeoutNS = timeout->tv_sec;
+@@ -6529,8 +6554,36 @@ IOService::waitForService( OSDictionary * matching,
+ 		timeoutNS = UINT64_MAX;
+ 	}
+ 
++	/*
++	 * Which services does userland wait for and not find?  SpringBoard dies on
++	 * "Failed to find the main CDLDisplay", and the only way to know what the
++	 * display stack expects without its sources is to watch the lookups that
++	 * come back empty.  Record the class name before the dictionary is
++	 * released.
++	 */
++	{
++		OSObject * cls = matching ? matching->getObject(gIOProviderClassKey) : NULL;
++
++		if (cls) {
++			OSSymbol * sym = OSDynamicCast(OSSymbol, cls);
++
++			if (sym) {
++				sagit_class = sym->getCStringNoCopy();
++			}
++		}
++	}
++
+ 	result = waitForMatchingService(matching, timeoutNS);
+ 
++	if (result == NULL) {
++		static int sagit_wfs_logged;
++
++		if (sagit_wfs_logged < 24) {
++			sagit_wfs_logged++;
++			printf("SAGIT IOKit: waitForService(%s) found nothing\n",
++			    sagit_class ? sagit_class : "?");		}
++	}
++
+ 	matching->release();
+ 	if (result) {
+ 		result->release();
+diff --git a/iokit/Kernel/IOStartIOKit.cpp b/iokit/Kernel/IOStartIOKit.cpp
+index d74c063..84086c0 100644
+--- a/iokit/Kernel/IOStartIOKit.cpp
++++ b/iokit/Kernel/IOStartIOKit.cpp
+@@ -78,7 +78,7 @@ IOKitInitializeTime( void )
+ 	t.tv_nsec = 0;
+ 
+ // RTC is not present on this target
+-#ifndef BCM2837
++#if !defined(BCM2837) && !defined(SAGIT)
+ 	IOService::waitForService(
+ 		IOService::resourceMatching("IORTC"), &t );
+ #endif
+@@ -183,6 +183,9 @@ StartIOKitMatching(void)
+ 	SOCD_TRACE_XNU(START_IOKIT);
+ 	assert(gRootNub != NULL);
+ 	bool ok = gRootNub->startIOServiceMatching();
++#if defined(SAGIT)
++	IOLog("SAGIT: IOService matching returned %d\n", ok);
++#endif
+ 	if (__improbable(!ok)) {
+ 		panic("Failed to start IOService matching");
+ 	}
+diff --git a/iokit/Kernel/arm/SweetEntitlements.cpp b/iokit/Kernel/arm/SweetEntitlements.cpp
+new file mode 100644
+index 0000000..e1b85ed
+--- /dev/null
++++ b/iokit/Kernel/arm/SweetEntitlements.cpp
+@@ -0,0 +1,184 @@
++/*
++ * Entitlements for the SAGIT built-in AMFI interface (bsd/kern/sweet_amfi.c).
++ *
++ * Apple's AMFI keeps a CoreEntitlements context per code signature; that
++ * library is closed. Here each signature with an XML entitlements blob gets
++ * a SweetEntitlements object: the blob parsed into an OSDictionary (the
++ * representation IOKit and the kernel KPIs hand out) plus the original XML,
++ * which csops(CS_OPS_ENTITLEMENTS_BLOB) returns. The blob was already
++ * checked against the code directory by csblob_get_entitlements().
++ */
++#include <pexpert/arm64/board_config.h>
++
++#if defined(SAGIT)
++#include <IOKit/IOLib.h>
++#include <libkern/c++/OSArray.h>
++#include <libkern/c++/OSBoolean.h>
++#include <libkern/c++/OSDictionary.h>
++#include <libkern/c++/OSString.h>
++#include <libkern/c++/OSUnserialize.h>
++#include <kern/cs_blobs.h>
++
++class SweetEntitlements : public OSObject {
++	OSDeclareDefaultStructors(SweetEntitlements);
++
++public:
++	OSDictionary *dict;
++	CS_GenericBlob *xml;            /* the signature's blob, header included */
++	size_t xml_len;
++
++	bool init(void) APPLE_KEXT_OVERRIDE;
++	void free(void) APPLE_KEXT_OVERRIDE;
++};
++
++OSDefineMetaClassAndStructors(SweetEntitlements, OSObject);
++
++bool
++SweetEntitlements::init(void)
++{
++	return OSObject::init();
++}
++
++void
++SweetEntitlements::free(void)
++{
++	OSSafeReleaseNULL(dict);
++	if (xml) {
++		kfree_data(xml, xml_len);
++		xml = NULL;
++	}
++	OSObject::free();
++}
++
++static SweetEntitlements *
++sweet_ent(const void *obj)
++{
++	return OSDynamicCast(SweetEntitlements, (OSObject *)(uintptr_t)obj);
++}
++
++extern "C" {
++/* Parsed entitlements for one XML blob (header included), or NULL. Retained. */
++void *
++sweet_entitlements_create(const CS_GenericBlob *blob, size_t blob_len)
++{
++	if (blob == NULL || blob_len <= sizeof(CS_GenericBlob) ||
++	    ntohl(blob->magic) != CSMAGIC_EMBEDDED_ENTITLEMENTS ||
++	    ntohl(blob->length) != blob_len) {
++		return NULL;
++	}
++
++	/* OSUnserializeXML needs a terminating NUL inside the buffer. */
++	size_t text_len = blob_len - sizeof(CS_GenericBlob);
++	char *text = (char *)kalloc_data(text_len + 1, Z_WAITOK);
++	if (text == NULL) {
++		return NULL;
++	}
++	memcpy(text, blob->data, text_len);
++	text[text_len] = '\0';
++	OSObject *parsed = OSUnserializeXML(text, text_len + 1);
++	kfree_data(text, text_len + 1);
++
++	OSDictionary *dict = OSDynamicCast(OSDictionary, parsed);
++	if (dict == NULL) {
++		OSSafeReleaseNULL(parsed);
++		return NULL;
++	}
++
++	SweetEntitlements *ent = OSTypeAlloc(SweetEntitlements);
++	CS_GenericBlob *xml = (CS_GenericBlob *)kalloc_data(blob_len, Z_WAITOK);
++	if (ent == NULL || !ent->init() || xml == NULL) {
++		OSSafeReleaseNULL(ent);
++		if (xml) {
++			kfree_data(xml, blob_len);
++		}
++		dict->release();
++		return NULL;
++	}
++	memcpy(xml, blob, blob_len);
++	ent->dict = dict;
++	ent->xml = xml;
++	ent->xml_len = blob_len;
++	return ent;
++}
++
++/* The entitlements as an OSDictionary. Retained. */
++void *
++sweet_entitlements_copy_dict(const void *obj)
++{
++	SweetEntitlements *ent = sweet_ent(obj);
++	if (ent == NULL) {
++		return NULL;
++	}
++	ent->dict->retain();
++	return ent->dict;
++}
++
++/* A kalloc_data copy of the XML blob; the caller frees it (blob length). */
++bool
++sweet_entitlements_copy_xml(const void *obj, CS_GenericBlob **out)
++{
++	SweetEntitlements *ent = sweet_ent(obj);
++	if (ent == NULL) {
++		return false;
++	}
++	CS_GenericBlob *copy = (CS_GenericBlob *)kalloc_data(ent->xml_len, Z_WAITOK);
++	if (copy == NULL) {
++		return false;
++	}
++	memcpy(copy, ent->xml, ent->xml_len);
++	*out = copy;
++	return true;
++}
++
++/* name is true (a boolean entitlement). */
++bool
++sweet_entitlements_bool(const void *obj, const char *name)
++{
++	SweetEntitlements *ent = sweet_ent(obj);
++	return ent != NULL && ent->dict->getObject(name) == kOSBooleanTrue;
++}
++
++/* name is the string value, or an array containing it. */
++bool
++sweet_entitlements_string(const void *obj, const char *name, const char *value)
++{
++	SweetEntitlements *ent = sweet_ent(obj);
++	if (ent == NULL || value == NULL) {
++		return false;
++	}
++	OSObject *v = ent->dict->getObject(name);
++	OSString *s = OSDynamicCast(OSString, v);
++	if (s != NULL) {
++		return s->isEqualTo(value);
++	}
++	OSArray *a = OSDynamicCast(OSArray, v);
++	for (unsigned int i = 0; a != NULL && i < a->getCount(); i++) {
++		s = OSDynamicCast(OSString, a->getObject(i));
++		if (s != NULL && s->isEqualTo(value)) {
++			return true;
++		}
++	}
++	return false;
++}
++
++/* Number of entitlements. */
++unsigned int
++sweet_entitlements_count(const void *obj)
++{
++	SweetEntitlements *ent = sweet_ent(obj);
++	return ent != NULL ? ent->dict->getCount() : 0;
++}
++
++/* The value of name, or NULL. Retained. */
++void *
++sweet_entitlements_copy_object(const void *obj, const char *name)
++{
++	SweetEntitlements *ent = sweet_ent(obj);
++	OSObject *v = ent != NULL ? ent->dict->getObject(name) : NULL;
++	if (v != NULL) {
++		v->retain();
++	}
++	return v;
++}
++}
++#endif /* SAGIT */
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+new file mode 100644
+index 0000000..d9669e2
+--- /dev/null
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -0,0 +1,677 @@
++/*
++ * Built-in IOMobileFramebuffer for SWEET: the ABL's continuous-splash
++ * framebuffer (1080x2400 a8r8g8b8 in RAM, the panel scans it out by
++ * itself) as the main display, driven by CoreAnimation's CPU renderer.
++ *
++ * IOMobileFramebuffer.framework (iOS 16.7) counts /arm-io children with
++ * device_type "display-subsystem", waits for that many services matching
++ * IOServiceMatching("IOMobileFramebuffer"), opens each with type 0 and
++ * reads canvas-width/canvas-height from the service's provider. The class
++ * here (AppleCLCD, an IOMobileFramebuffer) matches the /arm-io/disp0 nub.
++ *
++ * User client selectors used by CoreAnimation:
++ *   3  GetLayerDefaultSurface [layer, ?] -> [IOSurface port name]
++ *   4  SwapBegin -> [swap id]
++ *   5  SwapEnd, struct 0x46c: +0x50 swap id, +0x54 IOSurface id per layer
++ *      (4 layers), +0x64 rect a / +0xc4 rect b per layer (int x,y,w,h),
++ *      +0x104 enabled layer mask
++ *   6  SwapWait, 7 GetID, 8 GetDisplaySize -> [w, h], 18 IsMainDisplay,
++ *   28 GetDotPitch, 72 Enable/DisableNotifications [func, refcon, type, 0]
++ * Everything else is accepted and logged once.
++ *
++ * SwapEnd copies the enabled layers' surfaces into the panel memory (no
++ * scaling, CPU copy). Vsync (notification type 5) is a 60 Hz timer that
++ * sends (count, mach_absolute_time, 0) as 32-bit halves to clients that
++ * enabled it, through the port they registered (IOConnectSetNotificationPort).
++ *
++ * The panel memory itself is published as an IOSurface and returned as the
++ * default framebuffer surface. The kernel text console keeps drawing over
++ * the GUI by default: pausing it (boot-arg sweetfb_noconsole=1, on the
++ * first swap) switches the console to serial, which also hides panics.
++ */
++#include "SweetSurface.h"
++
++#if defined(SAGIT)
++#include <IOKit/IOService.h>
++#include <IOKit/IOUserClient.h>
++#include <IOKit/IOKitKeys.h>
++#include <IOKit/IOLib.h>
++#include <IOKit/IOLocks.h>
++#include <IOKit/IOWorkLoop.h>
++#include <IOKit/IOTimerEventSource.h>
++#include <IOKit/system.h>
++#include <pexpert/pexpert.h>
++#include <kern/clock.h>
++#include <sys/proc.h>
++#include <sys/systm.h>
++
++/*
++ * Display bring-up outcome, shared with the platform expert (which sets it)
++ * and kern_exit (which reports it).  Declared here because lateFired() uses
++ * sagit_fb_dt_displays long before the definitions further down; without this
++ * the file does not compile.
++ */
++extern "C" {
++extern int sagit_fb_state;
++extern int sagit_fb_dt_displays;
++}
++
++enum {
++	kSweetFBGetLayerDefaultSurface  = 3,
++	kSweetFBSwapBegin               = 4,
++	kSweetFBSwapEnd                 = 5,
++	kSweetFBSwapWait                = 6,
++	kSweetFBGetID                   = 7,
++	kSweetFBGetDisplaySize          = 8,
++	kSweetFBIsMainDisplay           = 18,
++	kSweetFBGetDotPitch             = 28,
++	kSweetFBNotifications           = 72,
++};
++
++#define SWEET_FB_SWAP_REC_SIZE          0x46c
++#define SWEET_FB_LAYERS                 4
++#define SWEET_FB_NOTIFY_TYPES           8
++#define SWEET_FB_NOTIFY_VSYNC           5
++#define SWEET_FB_VSYNC_US               16667
++#define SWEET_FB_DOT_PITCH              458     /* ppi, as the iPhone X panel */
++/*
++ * The userland only carries layout data for real iPhone screens, and this is
++ * an iPhone10,3 image: present the display as the iPhone X panel (1125x2436,
++ * 375x812 points at 3x) and show the centred part of it on the 1080x1920
++ * panel.  Boot-arg sweetfb_native=1 reports the real panel size instead.
++ */
++#define SWEET_FB_LOGICAL_W              1125
++#define SWEET_FB_LOGICAL_H              2436
++#define SWEET_FB_FORMAT_BGRA            0x42475241
++
++/*
++ * mi 6 (sagit) fallback display.  The shim always fills PE_Video from FB_BASE
++ * (shim/fb.h, 0x9d400000, 1080x1920, stride 4320) and that is the buffer the
++ * ABL panel is already scanning -- the console text being visible on the phone
++ * proves it -- so this fallback should never be used.  It matches the same
++ * address anyway, rather than the cont_splash_mem 0x9d600000 from the Linux
++ * device tree, which is a different reservation.
++ */
++#define SAGIT_FB_PHYS                   0x9d400000ULL
++#define SAGIT_FB_WIDTH                  1080
++#define SAGIT_FB_HEIGHT                 1920
++#define SAGIT_FB_ROWBYTES               (SAGIT_FB_WIDTH * 4)
++
++class IOMobileFramebuffer : public IOService {
++	OSDeclareDefaultStructors(IOMobileFramebuffer);
++};
++
++OSDefineMetaClassAndStructors(IOMobileFramebuffer, IOService);
++
++class IOMobileFramebufferUserClient;
++
++class AppleCLCD : public IOMobileFramebuffer {
++	OSDeclareDefaultStructors(AppleCLCD);
++
++	IOWorkLoop         *fWorkLoop;
++	IOTimerEventSource *fVsync;
++	IOTimerEventSource *fLate;      /* re-prints the bring-up summary later */
++	uint32_t            fLateCount;
++	uint64_t            fVsyncCount;
++
++	static void vsyncFired(OSObject *owner, IOTimerEventSource *sender);
++	static void lateFired(OSObject *owner, IOTimerEventSource *sender);
++
++public:
++	uint64_t      fPhys;
++	uint32_t      fWidth, fHeight, fRowBytes;
++	uint32_t      fLogicalW, fLogicalH;     /* size reported to userland */
++	int32_t       fOffX, fOffY;             /* logical origin of the panel */
++	uintptr_t     fPixels;          /* kernel mapping of the panel memory */
++	IOMemoryMap  *fMap;
++	SweetSurface *fSurface;         /* the panel memory as an IOSurface */
++	IOLock       *fLock;            /* swaps and client list */
++	OSArray      *fClients;
++	uint32_t      fSwapID;
++	bool          fConsolePaused;
++
++	IOService *probe(IOService *provider, SInt32 *score) APPLE_KEXT_OVERRIDE;
++	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++	void addClient(IOMobileFramebufferUserClient *client);
++	void removeClient(IOMobileFramebufferUserClient *client);
++	void swap(const uint8_t *rec);
++};
++
++OSDefineMetaClassAndStructors(AppleCLCD, IOMobileFramebuffer);
++
++class IOMobileFramebufferUserClient : public IOUserClient {
++	OSDeclareDefaultStructors(IOMobileFramebufferUserClient);
++
++public:
++	AppleCLCD          *fFB;
++	task_t              fTask;
++	mach_port_t         fPort;
++	io_user_reference_t fFunc[SWEET_FB_NOTIFY_TYPES];
++	io_user_reference_t fRefcon[SWEET_FB_NOTIFY_TYPES];
++
++	bool initWithTask(task_t owningTask, void *securityID, UInt32 type) APPLE_KEXT_OVERRIDE;
++	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++	IOReturn clientClose(void) APPLE_KEXT_OVERRIDE;
++	IOReturn registerNotificationPort(mach_port_t port, UInt32 type,
++	    io_user_reference_t refCon) APPLE_KEXT_OVERRIDE;
++	IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args,
++	    IOExternalMethodDispatch *dispatch, OSObject *target,
++	    void *reference) APPLE_KEXT_OVERRIDE;
++	void notify(uint32_t type, const uint64_t *values, uint32_t count);
++};
++
++OSDefineMetaClassAndStructors(IOMobileFramebufferUserClient, IOUserClient);
++
++/*
++ * Say something when we are matched.  Without this, "the driver is not in the
++ * log" is ambiguous: it may never have been matched, or it may have logged
++ * before the console was useful.
++ */
++IOService *
++AppleCLCD::probe(IOService *provider, SInt32 *score)
++{
++	printf("SWEET FB: AppleCLCD matched provider %s\n",
++	    provider && provider->getName() ? provider->getName() : "?");
++	return IOService::probe(provider, score);
++}
++
++bool
++AppleCLCD::start(IOService *provider)
++{
++	PE_Video video;
++
++	printf("SWEET FB: AppleCLCD start\n");
++	/*
++	 * Off by default while we bisect: this driver wires and maps the splash
++	 * physical range, and launchd_cache_loader started dying right after the
++	 * display port landed.  Boot with sagitfb=1 to turn it back on.
++	 */
++	{
++		int enable = 1;      /* on by default: the panic did not reproduce */
++
++		PE_parse_boot_argn("sagitfb", &enable, sizeof(enable));
++		if (!enable) {
++			printf("SWEET FB: disabled (boot-arg sagitfb=0)\n");
++			return false;
++		}
++	}
++	if (!IOService::start(provider)) {
++		printf("SWEET FB: super start failed\n");
++		return false;
++	}
++	PE_current_console(&video);
++	fPhys = video.v_baseAddr;
++	fWidth = (uint32_t)video.v_width;
++	fHeight = (uint32_t)video.v_height;
++	fRowBytes = (uint32_t)video.v_rowBytes;
++	if (fPhys == 0 || fWidth == 0 || fHeight == 0) {
++		/* No PE_Video from our shim: use the splash region instead. */
++		fPhys = SAGIT_FB_PHYS;
++		fWidth = SAGIT_FB_WIDTH;
++		fHeight = SAGIT_FB_HEIGHT;
++		fRowBytes = SAGIT_FB_ROWBYTES;
++		printf("SWEET FB: no boot framebuffer, using cont_splash_mem 0x%llx\n",
++		    (long long)fPhys);
++	}
++	if (fRowBytes < fWidth * 4) {
++		fRowBytes = fWidth * 4;
++	}
++	{
++		int native = 0;
++
++		PE_parse_boot_argn("sweetfb_native", &native, sizeof(native));
++		fLogicalW = fWidth;
++		fLogicalH = fHeight;
++		if (!native && fWidth <= SWEET_FB_LOGICAL_W &&
++		    fHeight <= SWEET_FB_LOGICAL_H) {
++			fLogicalW = SWEET_FB_LOGICAL_W;
++			fLogicalH = SWEET_FB_LOGICAL_H;
++		}
++		fOffX = (int32_t)(fLogicalW - fWidth) / 2;
++		fOffY = (int32_t)(fLogicalH - fHeight) / 2;
++	}
++	fLock = IOLockAlloc();
++	fClients = OSArray::withCapacity(4);
++	fSurface = sweet_surface_create_physical(fPhys, fWidth, fHeight, fRowBytes, SWEET_FB_FORMAT_BGRA);
++	fPixels = fSurface != NULL ? fSurface->kernelAddress() : 0;
++	fWorkLoop = IOWorkLoop::workLoop();
++	if (fLock == NULL || fClients == NULL || fPixels == 0 || fWorkLoop == NULL) {
++		printf("SWEET FB: setup failed\n");
++		OSSafeReleaseNULL(fSurface);    /* stays published: also held by the table */
++		OSSafeReleaseNULL(fWorkLoop);
++		return false;
++	}
++	fVsync = IOTimerEventSource::timerEventSource(this, &AppleCLCD::vsyncFired);
++	if (fVsync == NULL || fWorkLoop->addEventSource(fVsync) != kIOReturnSuccess) {
++		printf("SWEET FB: no vsync timer\n");
++		return false;
++	}
++	fVsync->setTimeoutUS(SWEET_FB_VSYNC_US);
++
++	setProperty(kIOUserClientClassKey, "IOMobileFramebufferUserClient");
++	setProperty("external", false);
++	setProperty("DisplayPipePlaneBaseAlignment", 64ULL, 32);
++	registerService();
++	printf("SWEET FB: AppleCLCD %ux%u stride %u at 0x%llx, default surface %u\n",
++	    fWidth, fHeight, fRowBytes, fPhys, fSurface->id);
++
++	/*
++	 * That line scrolls away long before anyone can photograph it, so print it
++	 * once more after the boot tasks have settled: a one-shot timer costs
++	 * nothing and lands in a quiet part of the log.
++	 */
++	fLate = IOTimerEventSource::timerEventSource(this, &AppleCLCD::lateFired);
++	if (fLate != NULL && fWorkLoop->addEventSource(fLate) == kIOReturnSuccess) {
++		fLate->setTimeoutMS(30000);
++	}
++	return true;
++}
++
++void
++AppleCLCD::lateFired(OSObject *owner, IOTimerEventSource *sender)
++{
++	AppleCLCD *fb = (AppleCLCD *)owner;
++
++	{
++		/*
++		 * Counted by the platform expert while it had /arm-io in hand.
++		 * The framework builds its display list from exactly this
++		 * count, so a zero here is the reason CDLDisplay stays NULL.
++		 */
++		printf("SWEET FB: dt displays=%d\n", sagit_fb_dt_displays);
++
++		{
++			char path[128];
++			int len = sizeof(path);
++
++			if (fb->getPath(path, &len, gIOServicePlane)) {
++				printf("SWEET FB: path %s\n", path);
++			} else {
++				printf("SWEET FB: no path in IOService plane\n");
++			}
++		}
++	}
++
++	printf("SWEET FB: summary %ux%u stride %u at 0x%llx surface %u, "
++	    "presented as %ux%u, vsyncs %llu\n",
++	    fb->fWidth, fb->fHeight, fb->fRowBytes, (long long)fb->fPhys,
++	    fb->fSurface ? fb->fSurface->id : 0, fb->fLogicalW, fb->fLogicalH,
++	    fb->fVsyncCount);
++
++	/*
++	 * Once is never enough on a console that keeps scrolling: repeat a few
++	 * times, a minute apart, so any photo has a chance of catching it.
++	 */
++	if (++fb->fLateCount < 6) {
++		sender->setTimeoutMS(60000);
++	}
++}
++
++void
++AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
++{
++	AppleCLCD *fb = (AppleCLCD *)owner;
++	uint64_t now = mach_absolute_time();
++	uint64_t count = ++fb->fVsyncCount;
++	uint64_t values[6] = {
++		(uint32_t)count, (uint32_t)(count >> 32),
++		(uint32_t)now, (uint32_t)(now >> 32),
++		0, 0,
++	};
++
++	IOLockLock(fb->fLock);
++	for (unsigned int i = 0; i < fb->fClients->getCount(); i++) {
++		IOMobileFramebufferUserClient *client =
++		    (IOMobileFramebufferUserClient *)fb->fClients->getObject(i);
++		client->notify(SWEET_FB_NOTIFY_VSYNC, values, 6);
++	}
++	IOLockUnlock(fb->fLock);
++	sender->setTimeoutUS(SWEET_FB_VSYNC_US);
++}
++
++void
++AppleCLCD::addClient(IOMobileFramebufferUserClient *client)
++{
++	IOLockLock(fLock);
++	fClients->setObject(client);
++	IOLockUnlock(fLock);
++}
++
++void
++AppleCLCD::removeClient(IOMobileFramebufferUserClient *client)
++{
++	IOLockLock(fLock);
++	unsigned int i = fClients->getNextIndexOfObject(client, 0);
++	if (i != (unsigned int)-1) {
++		fClients->removeObject(i);
++	}
++	IOLockUnlock(fLock);
++}
++
++static uint32_t
++get32(const uint8_t *p, uint32_t off)
++{
++	uint32_t v;
++	memcpy(&v, p + off, 4);
++	return v;
++}
++
++static uint32_t sweet_fb_swaps_logged;
++
++/* Copy each enabled layer's surface into the panel memory (no scaling). */
++void
++AppleCLCD::swap(const uint8_t *rec)
++{
++	uint32_t mask = get32(rec, 0x104);
++
++	if (!fConsolePaused) {
++		int quiet = 0;
++		fConsolePaused = true;
++		if (PE_parse_boot_argn("sweetfb_noconsole", &quiet, sizeof(quiet)) && quiet != 0) {
++			PE_Video video;
++			PE_current_console(&video);
++			PE_initialize_console(&video, kPEDisableScreen);
++		}
++	}
++
++	for (uint32_t layer = 0; layer < SWEET_FB_LAYERS; layer++) {
++		uint32_t id = get32(rec, 0x54 + 4 * layer);
++		const uint8_t *a = rec + 0x64 + 16 * layer;
++		const uint8_t *b = rec + 0xc4 + 16 * layer;
++		int32_t sx = (int32_t)get32(a, 0), sy = (int32_t)get32(a, 4);
++		int32_t dx = (int32_t)get32(b, 0), dy = (int32_t)get32(b, 4);
++		int32_t w = (int32_t)get32(b, 8), h = (int32_t)get32(b, 12);
++
++		if (!(mask & (1u << layer)) || id == 0) {
++			continue;
++		}
++		SweetSurface *s = sweet_surface_copy(id);
++		if (sweet_fb_swaps_logged < 16) {
++			sweet_fb_swaps_logged++;
++			printf("SWEET FB: swap %u layer %u surface %u %ux%u fmt 0x%x bpr %u a %d,%d %ux%u b %d,%d %dx%d\n",
++			    get32(rec, 0x50), layer, id, s ? s->width : 0, s ? s->height : 0,
++			    s ? s->pixelFormat : 0, s ? s->bytesPerRow : 0, sx, sy, get32(a, 8),
++			    get32(a, 12), dx, dy, w, h);
++		}
++		if (s == NULL || s == fSurface) {
++			OSSafeReleaseNULL(s);
++			continue;
++		}
++		uintptr_t src = s->kernelAddress();
++		uint32_t bpe = s->bytesPerElement ? s->bytesPerElement : 4;
++		if (w <= 0 || h <= 0) {
++			w = (int32_t)s->width;
++			h = (int32_t)s->height;
++		}
++		/*
++		 * Clamp each axis on its own: the shared assignment moved a valid
++		 * source column to zero whenever only the row was negative (and the
++		 * same the other way round), shifting the copied image.
++		 */
++		if (sx < 0) {
++			sx = 0;
++		}
++		if (sy < 0) {
++			sy = 0;
++		}
++		if (dx < 0) {
++			dx = 0;
++		}
++		if (dy < 0) {
++			dy = 0;
++		}
++		/* Logical (presented) display coordinates -> panel coordinates. */
++		dx -= fOffX;
++		dy -= fOffY;
++		if (dx < 0) {
++			sx -= dx;
++			w += dx;
++			dx = 0;
++		}
++		if (dy < 0) {
++			sy -= dy;
++			h += dy;
++			dy = 0;
++		}
++		if (w > (int32_t)s->width - sx) {
++			w = (int32_t)s->width - sx;
++		}
++		if (h > (int32_t)s->height - sy) {
++			h = (int32_t)s->height - sy;
++		}
++		if (w > (int32_t)fWidth - dx) {
++			w = (int32_t)fWidth - dx;
++		}
++		if (h > (int32_t)fHeight - dy) {
++			h = (int32_t)fHeight - dy;
++		}
++		uint64_t last = (uint64_t)s->offset + (uint64_t)(sy + h - 1) * s->bytesPerRow +
++		    (uint64_t)(sx + w) * 4;
++		if (w <= 0 || h <= 0 || s->elementWidth != 1 || s->elementHeight != 1 ||
++		    s->memory == NULL || last > s->memory->getLength()) {
++			src = 0;
++		}
++		if (src != 0 && bpe == 4) {
++			for (int32_t y = 0; y < h; y++) {
++				memcpy((void *)(fPixels + (uint64_t)(dy + y) * fRowBytes + (uint64_t)dx * 4),
++				    (const void *)(src + s->offset + (uint64_t)(sy + y) * s->bytesPerRow + (uint64_t)sx * 4),
++				    (size_t)w * 4);
++			}
++		}
++		s->release();
++	}
++}
++
++bool
++IOMobileFramebufferUserClient::initWithTask(task_t owningTask, void *securityID, UInt32 type)
++{
++	if (!IOUserClient::initWithTask(owningTask, securityID, type)) {
++		return false;
++	}
++	fTask = owningTask;
++	return true;
++}
++
++bool
++IOMobileFramebufferUserClient::start(IOService *provider)
++{
++	fFB = OSDynamicCast(AppleCLCD, provider);
++	if (fFB == NULL || !IOUserClient::start(provider)) {
++		return false;
++	}
++	fFB->addClient(this);
++	return true;
++}
++
++IOReturn
++IOMobileFramebufferUserClient::clientClose(void)
++{
++	if (fFB != NULL) {
++		fFB->removeClient(this);
++		IOLockLock(fFB->fLock);
++		mach_port_t old = fPort;
++		fPort = MACH_PORT_NULL;
++		IOLockUnlock(fFB->fLock);
++		if (old != MACH_PORT_NULL) {
++			releaseNotificationPort(old);
++		}
++	}
++	terminate();
++	return kIOReturnSuccess;
++}
++
++IOReturn
++IOMobileFramebufferUserClient::registerNotificationPort(mach_port_t port, __unused UInt32 type,
++    __unused io_user_reference_t refCon)
++{
++	mach_port_t old;
++	IOLockLock(fFB->fLock);
++	old = fPort;
++	fPort = port;
++	IOLockUnlock(fFB->fLock);
++	if (old != MACH_PORT_NULL) {
++		releaseNotificationPort(old);
++	}
++	return kIOReturnSuccess;
++}
++
++/* Called with the framebuffer lock held. */
++void
++IOMobileFramebufferUserClient::notify(uint32_t type, const uint64_t *values, uint32_t count)
++{
++	OSAsyncReference64 ref;
++
++	if (type >= SWEET_FB_NOTIFY_TYPES || fFunc[type] == 0 || fPort == MACH_PORT_NULL) {
++		return;
++	}
++	bzero(ref, sizeof(ref));
++	setAsyncReference64(ref, fPort, (mach_vm_address_t)fFunc[type], fRefcon[type], fTask);
++	sendAsyncResult64WithOptions(ref, kIOReturnSuccess, (io_user_reference_t *)values, count,
++	    kIOUserNotifyOptionCanDrop);
++}
++
++static uint64_t sweet_fb_logged;        /* selectors already logged (< 64) */
++
++IOReturn
++IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args,
++    __unused IOExternalMethodDispatch *dispatch, __unused OSObject *target,
++    __unused void *reference)
++{
++	IOReturn ret = kIOReturnSuccess;
++	uint64_t out[2] = { 0, 0 };
++	uint32_t outCount = 0;
++
++	switch (selector) {
++	case kSweetFBGetLayerDefaultSurface:
++		out[0] = sweet_surface_port_in_task(fFB->fSurface, fTask);
++		outCount = 1;
++		break;
++	case kSweetFBSwapBegin:
++		IOLockLock(fFB->fLock);
++		out[0] = ++fFB->fSwapID;
++		IOLockUnlock(fFB->fLock);
++		outCount = 1;
++		break;
++	case kSweetFBSwapEnd: {
++		uint8_t rec[SWEET_FB_SWAP_REC_SIZE];
++		if (args->structureInputDescriptor != NULL ||
++		    args->structureInputSize < SWEET_FB_SWAP_REC_SIZE) {
++			ret = kIOReturnBadArgument;
++			break;
++		}
++		memcpy(rec, args->structureInput, sizeof(rec));
++		fFB->swap(rec);
++		break;
++	}
++	case kSweetFBGetID:
++		out[0] = 0;
++		outCount = 1;
++		break;
++	case kSweetFBGetDisplaySize:
++		out[0] = fFB->fLogicalW;
++		out[1] = fFB->fLogicalH;
++		outCount = 2;
++		break;
++	case kSweetFBIsMainDisplay:
++		out[0] = 1;
++		outCount = 1;
++		break;
++	case kSweetFBGetDotPitch:
++		out[0] = SWEET_FB_DOT_PITCH;
++		outCount = 1;
++		break;
++	case kSweetFBNotifications:
++		if (args->scalarInputCount >= 3 && args->scalarInput[2] < SWEET_FB_NOTIFY_TYPES) {
++			uint32_t type = (uint32_t)args->scalarInput[2];
++			IOLockLock(fFB->fLock);
++			fFunc[type] = args->scalarInput[0];
++			fRefcon[type] = args->scalarInput[1];
++			IOLockUnlock(fFB->fLock);
++			char name[32];
++			proc_selfname(name, sizeof(name));
++			printf("SWEET FB: %s notifications type %u %s\n", name, type,
++			    args->scalarInput[0] ? "on" : "off");
++		}
++		break;
++	case kSweetFBSwapWait:
++	default:
++		break;
++	}
++
++	for (uint32_t i = 0; i < args->scalarOutputCount; i++) {
++		args->scalarOutput[i] = i < outCount ? out[i] : 0;
++	}
++	if (args->structureOutputDescriptor == NULL && args->structureOutput != NULL) {
++		bzero(args->structureOutput, args->structureOutputSize);
++	}
++	if (selector >= 64 || !(sweet_fb_logged & (1ULL << selector))) {
++		if (selector < 64) {
++			sweet_fb_logged |= 1ULL << selector;
++		}
++		char name[32];
++		proc_selfname(name, sizeof(name));
++		printf("SWEET FB: %s sel %u in %u/%u out %u/%u -> 0x%x\n", name, selector,
++		    args->scalarInputCount, args->structureInputSize,
++		    args->scalarOutputCount, args->structureOutputSize, ret);
++	}
++	return ret;
++}
++
++/*
++ * Attach the display to a specific nub.
++ *
++ * The config-table personality kept failing to match: IONameMatch is compared
++ * against IORegistryEntry::copyName(), i.e. the IOName the nub inherited from
++ * its device-tree entry, and guessing that string has cost several boots.  The
++ * framework pairs each /arm-io node whose device_type starts with
++ * "display-subsystem" with a service under that node, so let the platform
++ * expert create the service where it belongs instead of matching for it.
++ */
++/*
++ * 0 not attempted, 1 no arm-io node, 2 no display nub, 3 attach/start failed,
++ * 4 running.  Printed every so often by kern_exit, because the boot-time lines
++ * scroll off before anyone can photograph them.
++ */
++extern "C" {
++int sagit_fb_state = 0;
++int sagit_fb_dt_displays = 0;    /* filled in by the platform expert */
++}
++
++extern "C" void
++sagit_fb_attach_nub(IOService *nub)
++{
++	AppleCLCD *fb;
++
++	if (nub == NULL) {
++		return;
++	}
++	fb = OSTypeAlloc(AppleCLCD);
++	if (fb == NULL) {
++		printf("SWEET FB: no memory for AppleCLCD\n");
++		sagit_fb_state = 3;
++		return;
++	}
++	if (!fb->init()) {
++		printf("SWEET FB: AppleCLCD init failed\n");
++		sagit_fb_state = 3;
++		fb->release();
++		return;
++	}
++	if (!fb->attach(nub)) {
++		printf("SWEET FB: AppleCLCD attach to %s failed\n", nub->getName());
++		sagit_fb_state = 3;
++		fb->release();
++		return;
++	}
++	if (!fb->start(nub)) {
++		printf("SWEET FB: AppleCLCD start on %s failed\n", nub->getName());
++		sagit_fb_state = 3;
++		fb->detach(nub);
++		fb->release();
++		return;
++	}
++	fb->registerService(kIOServiceSynchronous);
++	sagit_fb_state = 4;
++	printf("SWEET FB: AppleCLCD attached to %s\n", nub->getName());
++}
++#endif /* SAGIT */
+diff --git a/iokit/Kernel/arm/SweetKeyStore.cpp b/iokit/Kernel/arm/SweetKeyStore.cpp
+new file mode 100644
+index 0000000..a237c0d
+--- /dev/null
++++ b/iokit/Kernel/arm/SweetKeyStore.cpp
+@@ -0,0 +1,249 @@
++/*
++ * Built-in AppleKeyStore for sagit: a device without a passcode whose system
++ * keybag is always loaded and unlocked.
++ *
++ * Ported from the reference port (ios-sweet patch 0038).  Apple's
++ * AppleKeyStore kext is closed and SEP-backed; libaks (AppleKeyStore.framework,
++ * statically linked into keybagd) opens IOServiceMatching("AppleKeyStore"),
++ * calls selector 0, then one selector per aks_* function (iOS 16.7 numbering
++ * below).  keybagd --init asks for the system bag (14) and only loads
++ * /private/var/keybags/systembag.kb when the answer is kIOReturnNotFound, so
++ * answering with a handle is the path a userspace reboot takes and no bag file
++ * is needed at all.
++ *
++ * Without this, the keybag boot task ends in
++ *   MKB_INIT: FATAL KEYBAG ERROR: failed to load system bag
++ *   MKB_INIT: Rebooting...
++ * and launchd restarts into recovery mode, which this port cannot do.
++ *
++ * Every call is logged (selector, caller, argument shapes, result) so the next
++ * selectors the system needs show up on the console; unknown ones fail with
++ * kIOReturnUnsupported.
++ */
++#include <pexpert/arm64/board_config.h>
++
++#if defined(SAGIT)
++#include <IOKit/IOService.h>
++#include <IOKit/IOUserClient.h>
++#include <IOKit/IOKitKeys.h>
++#include <IOKit/IOLib.h>
++#include <IOKit/IOMemoryDescriptor.h>
++#include <libkern/c++/OSString.h>
++#include <sys/proc.h>
++
++/*
++ * Bring-up tracing switch, defined in bsd/kern/bsd_init.c via TUNABLE().
++ * The declaration must be at file scope: a linkage-specification
++ * (extern "C") inside a function body is ill-formed C++ and clang rejects it
++ * with "expected unqualified-id".
++ */
++extern "C" int sagit_verbose;
++
++/* libaks selectors (AppleKeyStore.framework, iOS 16.7). */
++enum {
++	kAKSOpen             = 0,
++	kAKSCreateBag        = 2,
++	kAKSSaveBag          = 3,
++	kAKSUnloadBag        = 4,
++	kAKSSetSystem        = 5,
++	kAKSLoadBag          = 6,
++	kAKSGetLockState     = 7,
++	kAKSUnlockDevice     = 9,
++	kAKSWrapKey          = 10,
++	kAKSUnwrapKey        = 11,
++	kAKSUnlockBag        = 12,
++	kAKSLockBag          = 13,
++	kAKSGetSystem        = 14,
++	kAKSGetDeviceState   = 17,
++	kAKSAssertHold       = 26,
++	kAKSAssertDrop       = 27,
++	kAKSUnloadSessionBags = 55,
++	kAKSNotifyStateSet   = 102,
++};
++
++/* The system (device) bag handle. */
++#define SAGIT_AKS_SYSTEM_HANDLE 0
++
++/*
++ * aks lock state bits (aks_get_lock_state): bit 2 is "unlocked since boot"
++ * (MobileKeyBag MKBDeviceUnlockedSinceBoot); clear lock bits = unlocked.
++ */
++#define SAGIT_AKS_LOCK_STATE    0x4
++
++class AppleKeyStore : public IOService {
++	OSDeclareDefaultStructors(AppleKeyStore);
++
++public:
++	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++};
++
++OSDefineMetaClassAndStructors(AppleKeyStore, IOService);
++
++bool
++AppleKeyStore::start(IOService *provider)
++{
++	if (!IOService::start(provider)) {
++		return false;
++	}
++	setProperty(kIOUserClientClassKey, "AppleKeyStoreUserClient");
++	registerService();
++	IOLog("SAGIT AKS: AppleKeyStore registered (no passcode, unlocked)\n");
++	return true;
++}
++
++class AppleKeyStoreUserClient : public IOUserClient {
++	OSDeclareDefaultStructors(AppleKeyStoreUserClient);
++
++public:
++	IOReturn clientClose(void) APPLE_KEXT_OVERRIDE;
++	IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args,
++	    IOExternalMethodDispatch *dispatch, OSObject *target,
++	    void *reference) APPLE_KEXT_OVERRIDE;
++};
++
++OSDefineMetaClassAndStructors(AppleKeyStoreUserClient, IOUserClient);
++
++IOReturn
++AppleKeyStoreUserClient::clientClose(void)
++{
++	terminate();
++	return kIOReturnSuccess;
++}
++
++/* Copy len bytes to the caller's output structure (inband or descriptor). */
++static IOReturn
++sagit_aks_struct_out(IOExternalMethodArguments *args, const void *buf, uint32_t len)
++{
++	if (args->structureOutputDescriptor != NULL) {
++		if (len > args->structureOutputDescriptor->getLength()) {
++			return kIOReturnNoSpace;
++		}
++		args->structureOutputDescriptor->writeBytes(0, buf, len);
++		args->structureOutputDescriptorSize = len;
++		return kIOReturnSuccess;
++	}
++	if (args->structureOutput == NULL || len > args->structureOutputSize) {
++		return kIOReturnNoSpace;
++	}
++	memcpy(args->structureOutput, buf, len);
++	args->structureOutputSize = len;
++	return kIOReturnSuccess;
++}
++
++/* Append SEQUENCE { UTF8String key, INTEGER value } (short forms only). */
++static uint32_t
++sagit_aks_der_pair(uint8_t *p, const char *key, uint8_t value)
++{
++	uint32_t klen = (uint32_t)strlen(key);
++	uint32_t n = 0;
++	p[n++] = 0x30;
++	p[n++] = (uint8_t)(2 + klen + 3);
++	p[n++] = 0x0c;
++	p[n++] = (uint8_t)klen;
++	memcpy(p + n, key, klen);
++	n += klen;
++	p[n++] = 0x02;
++	p[n++] = 0x01;
++	p[n++] = value;
++	return n;
++}
++
++/*
++ * Device state (selector 17): a DER SET of key/INTEGER pairs that libaks
++ * decode_extended_state reads: ss state, sls lock state (MKBGetDeviceLockState:
++ * 0 = unlocked), sb backoff, sfa failed attempts, sgs generation, sas
++ * assertions, sgpe grace period, srcd recovery countdown.
++ */
++static IOReturn
++sagit_aks_device_state(IOExternalMethodArguments *args)
++{
++	static const struct {
++		const char *key;
++		uint8_t value;
++	} fields[] = {
++		{ "ss", SAGIT_AKS_LOCK_STATE }, { "sls", 0 }, { "sb", 0 }, { "sfa", 0 },
++		{ "sgs", 0 }, { "sas", 0 }, { "sgpe", 0 }, { "srcd", 0 },
++	};
++	uint8_t buf[128];
++	uint32_t n = 2;
++	for (unsigned int i = 0; i < sizeof(fields) / sizeof(fields[0]); i++) {
++		n += sagit_aks_der_pair(buf + n, fields[i].key, fields[i].value);
++	}
++	buf[0] = 0x31;
++	buf[1] = (uint8_t)(n - 2);
++	return sagit_aks_struct_out(args, buf, n);
++}
++
++static uint32_t
++sagit_aks_struct_out_size(IOExternalMethodArguments *args)
++{
++	return args->structureOutputDescriptor != NULL ?
++	       (uint32_t)args->structureOutputDescriptor->getLength() : args->structureOutputSize;
++}
++
++IOReturn
++AppleKeyStoreUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args,
++    __unused IOExternalMethodDispatch *dispatch, __unused OSObject *target,
++    __unused void *reference)
++{
++	IOReturn ret = kIOReturnSuccess;
++	uint32_t in_scalars = args->scalarInputCount;
++	uint32_t in_struct = args->structureInputDescriptor != NULL ?
++	    (uint32_t)args->structureInputDescriptor->getLength() : args->structureInputSize;
++	uint32_t out_scalars = args->scalarOutputCount;
++	uint32_t out_struct = sagit_aks_struct_out_size(args);
++	uint64_t arg0 = in_scalars > 0 ? args->scalarInput[0] : 0;
++
++	switch (selector) {
++	case kAKSOpen:
++	case kAKSUnloadBag:
++	case kAKSSetSystem:
++	case kAKSUnlockDevice:
++	case kAKSUnlockBag:
++	case kAKSLockBag:
++	case kAKSAssertHold:
++	case kAKSAssertDrop:
++	case kAKSUnloadSessionBags:
++	case kAKSNotifyStateSet:
++		args->scalarOutputCount = 0;
++		break;
++	case kAKSGetSystem:
++		if (out_scalars < 1) {
++			ret = kIOReturnBadArgument;
++			break;
++		}
++		args->scalarOutput[0] = SAGIT_AKS_SYSTEM_HANDLE;
++		args->scalarOutputCount = 1;
++		break;
++	case kAKSGetLockState:
++		if (out_scalars < 1) {
++			ret = kIOReturnBadArgument;
++			break;
++		}
++		args->scalarOutput[0] = SAGIT_AKS_LOCK_STATE;
++		args->scalarOutputCount = 1;
++		break;
++	case kAKSGetDeviceState:
++		args->scalarOutputCount = 0;
++		ret = sagit_aks_device_state(args);
++		break;
++	default:
++		ret = kIOReturnUnsupported;
++		break;
++	}
++
++	/*
++	 * Per-call logging is how a new selector shows up, but every daemon that
++	 * touches the keybag calls this, which buries the console once launchd
++	 * starts respawning crashing jobs.  Off unless sagit_verbose=1.
++	 */
++	if (sagit_verbose) {
++		char name[32];
++		proc_selfname(name, sizeof(name));
++		IOLog("SAGIT AKS: %s sel %u arg0 %llu in %u/%u out %u/%u -> 0x%x\n",
++		    name, selector, arg0, in_scalars, in_struct, out_scalars,
++		    out_struct, ret);
++	}
++	return ret;
++}
++#endif /* SAGIT */
+diff --git a/iokit/Kernel/arm/SweetPlatformExpert.cpp b/iokit/Kernel/arm/SweetPlatformExpert.cpp
+new file mode 100644
+index 0000000..c91f209
+--- /dev/null
++++ b/iokit/Kernel/arm/SweetPlatformExpert.cpp
+@@ -0,0 +1,199 @@
++/*
++ * Minimal device-tree platform expert for Redmi Note 10 Pro (sagit).
++ * Uses XNU's normal platform, power-domain and nub initialization. Hardware
++ * interrupt and power-management services are supplied by separate drivers.
++ */
++#include <pexpert/arm64/board_config.h>
++
++#if defined(SAGIT)
++#include <IOKit/IOPlatformExpert.h>
++#include <IOKit/IODeviceTreeSupport.h>
++#include <IOKit/IOLib.h>
++#include <sys/systm.h>
++#include <libkern/c++/OSData.h>
++
++/* SweetFramebuffer.cpp: create the display service on the nub it belongs to. */
++extern "C" void sagit_fb_attach_nub(IOService *nub);
++extern "C" int sagit_fb_state;
++extern "C" int sagit_fb_dt_displays;
++
++class SweetPlatformExpert : public IODTPlatformExpert {
++	OSDeclareDefaultStructors(SweetPlatformExpert);
++
++public:
++	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++	void processTopLevel(IORegistryEntry *root) APPLE_KEXT_OVERRIDE;
++	const char *deleteList(void) APPLE_KEXT_OVERRIDE;
++	const char *excludeList(void) APPLE_KEXT_OVERRIDE;
++	bool getTargetName(char *name, int maxLength) APPLE_KEXT_OVERRIDE;
++	bool getProductName(char *name, int maxLength) APPLE_KEXT_OVERRIDE;
++};
++
++OSDefineMetaClassAndStructors(SweetPlatformExpert, IODTPlatformExpert);
++
++bool
++SweetPlatformExpert::start(IOService *provider)
++{
++	IOLog("SAGIT: starting device-tree platform expert\n");
++	if (!IODTPlatformExpert::start(provider)) {
++		return false;
++	}
++	registerService();
++	IOLog("SAGIT: platform expert registered\n");
++	return true;
++}
++
++const char *
++SweetPlatformExpert::deleteList(void)
++{
++	return "()";
++}
++
++const char *
++SweetPlatformExpert::excludeList(void)
++{
++	return "('chosen', 'defaults', 'cpus', 'options')";
++}
++
++void
++SweetPlatformExpert::processTopLevel(IORegistryEntry *root)
++{
++	/*
++	 * The stock implementation requires an Apple NVRAM /options node.
++	 * SAGIT has no NVRAM controller; publish real CPU/device nodes without
++	 * inventing one. createNubs adds the topology's logical CPU/cluster IDs.
++	 */
++	IORegistryEntry *cpus = root->childFromPath("cpus", gIODTPlane);
++	if (cpus != NULL) {
++		createNubs(this, IODTFindMatchingEntries(cpus, kIODTExclusive, NULL));
++		cpus->release();
++	}
++	createNubs(this, IODTFindMatchingEntries(root, kIODTExclusive, excludeList()));
++
++	/*
++	 * Nothing publishes the /arm-io children (no AppleARMIO driver here), so
++	 * do it from the platform expert: the display lives there and AppleCLCD
++	 * matches it by IONameMatch.  The GIC is driven by the platform code and
++	 * gets no nub.
++	 */
++	IORegistryEntry *armio = root->childFromPath("arm-io", gIODTPlane);
++
++	sagit_fb_state = (armio == NULL) ? 1 : 2;
++	if (armio != NULL) {
++		/*
++		 * Say which children exist.  IONameMatch compares the nub's registry
++		 * name, so the name the display driver has to match is whatever this
++		 * prints -- not the compatible string.
++		 */
++		OSIterator *kids = IODTFindMatchingEntries(armio, kIODTExclusive,
++		    "('gic')");
++
++		if (kids != NULL) {
++			IORegistryEntry *kid;
++
++			while ((kid = (IORegistryEntry *)kids->getNextObject()) != NULL) {
++				OSData *dt = OSDynamicCast(OSData,
++				    kid->getProperty("device_type"));
++
++				printf("SAGIT DT: arm-io child %s\n", kid->getName());
++				/*
++				 * Counted here, while arm-io is still in hand: the same count
++				 * taken from the framebuffer timer started at
++				 * getRegistryRoot(), which is not the device-tree root, and
++				 * always came back zero.
++				 */
++				if (dt != NULL && dt->getLength() >= 18 &&
++				    strncmp((const char *)dt->getBytesNoCopy(),
++				    "display-subsystem", 17) == 0) {
++					sagit_fb_dt_displays++;
++				}
++			}
++			kids->release();
++		}
++		createNubs(this, IODTFindMatchingEntries(armio, kIODTExclusive, "('gic')"));
++
++		/*
++		 * IOMobileFramebuffer counts the /arm-io children whose device_type
++		 * starts with "display-subsystem" and reads that property as a CFString
++		 * (ios-sweet's iomfb-match notes).  What the device tree gives us is
++		 * OSData -- that is how createNubs() itself reads it, with
++		 * getBytesNoCopy() -- so a CFStringGetCString() on it fails and the
++		 * count comes out zero, which is exactly "Failed to find the main
++		 * CDLDisplay".  Publish the same value as a string, after the nubs have
++		 * been made (they copy the property as they are created).
++		 */
++		{
++			OSIterator *kids = armio->getChildIterator(gIODTPlane);
++
++			if (kids != NULL) {
++				IORegistryEntry *kid;
++
++				while ((kid = (IORegistryEntry *)kids->getNextObject()) != NULL) {
++					OSData *dt = OSDynamicCast(OSData,
++					    kid->getProperty("device_type"));
++
++					if (dt == NULL || dt->getLength() < 18 ||
++					    strncmp((const char *)dt->getBytesNoCopy(),
++					    "display-subsystem", 17) != 0) {
++						continue;
++					}
++					kid->setProperty("device_type",
++					    OSSymbol::withCStringNoCopy("display-subsystem"));
++					printf("SAGIT DT: %s device_type is now a string\n",
++					    kid->getName());
++				}
++				kids->release();
++			}
++		}
++
++		/*
++		 * The display belongs under its own node: IOMobileFramebuffer counts
++		 * /arm-io children whose device_type starts with "display-subsystem"
++		 * and pairs each with the service below it, so attach it here rather
++		 * than hoping a personality matches the nub's name.
++		 */
++		{
++			OSIterator *nubs = getChildIterator(gIOServicePlane);
++
++			if (nubs != NULL) {
++				IOService *nub;
++
++				while ((nub = (IOService *)nubs->getNextObject()) != NULL) {
++					OSData *dt = OSDynamicCast(OSData,
++					    nub->getProperty("device_type"));
++
++					if (dt == NULL || dt->getLength() < 18 ||
++					    strncmp((const char *)dt->getBytesNoCopy(),
++					    "display-subsystem", 17) != 0) {
++						continue;
++					}
++					printf("SAGIT DT: display nub %s\n", nub->getName());
++					sagit_fb_attach_nub(nub);
++				}
++				nubs->release();
++			}
++		}
++		armio->release();
++	}
++}
++
++bool
++SweetPlatformExpert::getTargetName(char *name, int maxLength)
++{
++	if (name == NULL || maxLength <= 0) {
++		return false;
++	}
++	strlcpy(name, "sagit", (size_t)maxLength);
++	return true;
++}
++
++bool
++SweetPlatformExpert::getProductName(char *name, int maxLength)
++{
++	if (name == NULL || maxLength <= 0) {
++		return false;
++	}
++	strlcpy(name, "Redmi Note 10 Pro", (size_t)maxLength);
++	return true;
++}
++#endif /* SAGIT */
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+new file mode 100644
+index 0000000..e7fc66f
+--- /dev/null
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -0,0 +1,873 @@
++/*
++ * Built-in IOSurface for SWEET.
++ *
++ * Apple's IOSurface kext is closed. IOSurface.framework (iOS 16.7) finds
++ * IOServiceNameMatching("IOCoreSurfaceRoot"), opens it with type 0 and
++ * talks to the user client below:
++ *
++ *   sel 13  limits: struct out 0x18, u16 at +0x16 must be 1 (ABI version),
++ *           +0 offset alignment mask, +4 bytes-per-row alignment mask
++ *   sel 0   create: scalar [parent id], struct in = serialized property
++ *           dictionary (binary or XML), struct out = lock result (0xa68)
++ *   sel 4   lookup by id: scalar [id], struct out = lock result
++ *   sel 34  lookup by mach port: scalar [port name], struct out = lock result
++ *   sel 35  create mach port: scalars [id, options], scalar out [port name]
++ *   traps   0/1 use count +/- (id, category), 2 lock / 3 unlock
++ *           (id, options, &seed), 4/5 release (id)
++ *
++ * The lock result tells the library where the surface lives in the
++ * caller's address space: +0 pixels, +8 shared state page (registry id,
++ * seed at +0xc), +0x10 timestamps, then id, sizes and geometry (layout in
++ * sweet_surface_fill_result). Every surface is wired kernel memory mapped
++ * into each task that creates or looks it up; mappings are counted per
++ * client and dropped on release or close.
++ *
++ * Values, notifications, accelerators and shared events are accepted and
++ * ignored (logged once per selector).
++ */
++#include "SweetSurface.h"
++
++#if defined(SAGIT)
++#include <IOKit/IOService.h>
++#include <IOKit/IOUserClient.h>
++#include <IOKit/IOKitKeys.h>
++#include <IOKit/IOLib.h>
++#include <IOKit/IOLocks.h>
++#include <IOKit/system.h>
++#include <libkern/c++/OSArray.h>
++#include <libkern/c++/OSDictionary.h>
++#include <libkern/c++/OSNumber.h>
++#include <libkern/c++/OSUnserialize.h>
++#include <sys/proc.h>
++#include <sys/systm.h>
++
++enum {
++	kSweetSurfaceCreate             = 0,
++	kSweetSurfaceLookup             = 4,
++	kSweetSurfaceLimits             = 13,
++	kSweetSurfaceLookupFromPort     = 34,
++	kSweetSurfaceCreatePort         = 35,
++};
++
++enum {
++	kSweetSurfaceTrapIncrementUse   = 0,
++	kSweetSurfaceTrapDecrementUse   = 1,
++	kSweetSurfaceTrapLock           = 2,
++	kSweetSurfaceTrapUnlock         = 3,
++	kSweetSurfaceTrapRelease        = 4,
++	kSweetSurfaceTrapReleaseFailed  = 5,
++};
++
++#define SWEET_SURFACE_RESULT_SIZE       0xa68
++#define SWEET_SURFACE_MAX_ID            4096
++#define SWEET_SURFACE_MAX_DIM           16384
++#define SWEET_SURFACE_MAX_ALLOC         (256u << 20)
++#define SWEET_SURFACE_MAX_PROPS         (64u << 10)
++#define SWEET_SURFACE_ROW_ALIGN         64
++#define SWEET_SURFACE_TIMESTAMPS        0x800   /* offset in the state page */
++#define SWEET_SURFACE_STATE_SEED        0xc     /* u32 in the state page */
++#define kIOSurfaceLockReadOnly          0x1
++
++static IOLock       *sweet_surface_lock;
++static SweetSurface *sweet_surface_table[SWEET_SURFACE_MAX_ID];
++static uint32_t      sweet_surface_users[SWEET_SURFACE_MAX_ID];
++static uint32_t      sweet_surface_next_id = 1;
++static uint32_t      sweet_surface_creates_logged;
++static uint64_t      sweet_surface_wired;       /* bytes of buffer surfaces */
++#define SWEET_SURFACE_WIRED_MAX         (1536ull << 20)
++
++OSDefineMetaClassAndStructors(SweetSurface, OSObject);
++
++void
++SweetSurface::free()
++{
++	if (OSDynamicCast(IOBufferMemoryDescriptor, memory) != NULL) {
++		OSAddAtomic64(-(SInt64)allocSize, (volatile SInt64 *)&sweet_surface_wired);
++	}
++	OSSafeReleaseNULL(kernelMap);
++	OSSafeReleaseNULL(memory);
++	OSSafeReleaseNULL(state);
++	OSObject::free();
++}
++
++uintptr_t
++SweetSurface::kernelAddress()
++{
++	IOBufferMemoryDescriptor *buffer = OSDynamicCast(IOBufferMemoryDescriptor, memory);
++	if (buffer != NULL) {
++		return (uintptr_t)buffer->getBytesNoCopy();
++	}
++	IOLockLock(sweet_surface_lock);
++	if (kernelMap == NULL && memory != NULL) {
++		kernelMap = memory->map(kIOMapWriteCombineCache);
++	}
++	IOLockUnlock(sweet_surface_lock);
++	return kernelMap != NULL ? (uintptr_t)kernelMap->getVirtualAddress() : 0;
++}
++
++static uint32_t *
++sweet_surface_seed(SweetSurface *s)
++{
++	return (uint32_t *)((uint8_t *)s->state->getBytesNoCopy() + SWEET_SURFACE_STATE_SEED);
++}
++
++/*
++ * Give the surface an id and a table slot; the table holds one retain and a
++ * user count (creators, client mappings, kernel holders). Lock held.
++ */
++static bool
++sweet_surface_insert_locked(SweetSurface *s)
++{
++	for (uint32_t n = 0; n < SWEET_SURFACE_MAX_ID - 1; n++) {
++		uint32_t id = sweet_surface_next_id;
++		sweet_surface_next_id = id + 1 < SWEET_SURFACE_MAX_ID ? id + 1 : 1;
++		if (sweet_surface_table[id] == NULL) {
++			s->id = id;
++			s->retain();
++			sweet_surface_table[id] = s;
++			sweet_surface_users[id] = 1;
++			*(uint64_t *)s->state->getBytesNoCopy() = id;   /* registry id */
++			return true;
++		}
++	}
++	return false;
++}
++
++/* Add a user to a surface that may have left the table (port lookups). */
++static bool
++sweet_surface_get(SweetSurface *s)
++{
++	bool ok = true;
++	IOLockLock(sweet_surface_lock);
++	if (sweet_surface_table[s->id] == s) {
++		sweet_surface_users[s->id]++;
++	} else if (sweet_surface_table[s->id] == NULL) {
++		s->retain();
++		sweet_surface_table[s->id] = s;
++		sweet_surface_users[s->id] = 1;
++	} else {
++		ok = false;
++	}
++	IOLockUnlock(sweet_surface_lock);
++	return ok;
++}
++
++/* Drop a user; the last one removes the surface from the table. */
++static void
++sweet_surface_put(SweetSurface *s)
++{
++	bool drop = false;
++	IOLockLock(sweet_surface_lock);
++	if (sweet_surface_table[s->id] == s && --sweet_surface_users[s->id] == 0) {
++		sweet_surface_table[s->id] = NULL;
++		drop = true;
++	}
++	IOLockUnlock(sweet_surface_lock);
++	if (drop) {
++		s->release();
++	}
++}
++
++SweetSurface *
++sweet_surface_copy(uint32_t id)
++{
++	SweetSurface *s = NULL;
++	if (id == 0 || id >= SWEET_SURFACE_MAX_ID || sweet_surface_lock == NULL) {
++		return NULL;
++	}
++	IOLockLock(sweet_surface_lock);
++	s = sweet_surface_table[id];
++	if (s != NULL) {
++		s->retain();
++	}
++	IOLockUnlock(sweet_surface_lock);
++	return s;
++}
++
++/* The table lock; the framebuffer may publish a surface before the root starts. */
++static void
++sweet_surface_init_lock(void)
++{
++	if (sweet_surface_lock == NULL) {
++		IOLock *lock = IOLockAlloc();
++		if (!OSCompareAndSwapPtr(NULL, lock, &sweet_surface_lock)) {
++			IOLockFree(lock);
++		}
++	}
++}
++
++static SweetSurface *
++sweet_surface_alloc(void)
++{
++	sweet_surface_init_lock();
++	SweetSurface *s = OSTypeAlloc(SweetSurface);
++	if (s == NULL || !s->init()) {
++		OSSafeReleaseNULL(s);
++		return NULL;
++	}
++	s->state = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
++	    kIODirectionInOut | kIOMemoryKernelUserShared, page_size, page_size);
++	if (s->state == NULL) {
++		s->release();
++		return NULL;
++	}
++	bzero(s->state->getBytesNoCopy(), page_size);
++	return s;
++}
++
++static bool
++sweet_surface_publish(SweetSurface *s)
++{
++	bool ok;
++	IOLockLock(sweet_surface_lock);
++	ok = sweet_surface_insert_locked(s);
++	IOLockUnlock(sweet_surface_lock);
++	return ok;
++}
++
++SweetSurface *
++sweet_surface_create_physical(uint64_t phys, uint32_t width, uint32_t height,
++    uint32_t bytesPerRow, uint32_t pixelFormat)
++{
++	SweetSurface *s = sweet_surface_alloc();
++	if (s == NULL) {
++		return NULL;
++	}
++	s->width = width;
++	s->height = height;
++	s->bytesPerRow = bytesPerRow;
++	s->bytesPerElement = 4;
++	s->elementWidth = s->elementHeight = 1;
++	s->pixelFormat = pixelFormat;
++	s->allocSize = (uint32_t)round_page(bytesPerRow * height);
++	s->memory = IOMemoryDescriptor::withPhysicalAddress(phys, s->allocSize, kIODirectionInOut);
++	s->mapCache = kIOMapWriteCombineCache;
++	if (s->memory == NULL || !sweet_surface_publish(s)) {
++		s->release();
++		return NULL;
++	}
++	return s;
++}
++
++mach_port_name_t
++sweet_surface_port_in_task(SweetSurface *s, task_t task)
++{
++	mach_port_name_t name = 0;
++	IOUserClient::copyPortNameForObjectInTask(task, s, &name);
++	return name;
++}
++
++static uint32_t
++sweet_dict_u32(OSDictionary *dict, const char *key, uint32_t def)
++{
++	OSNumber *n = OSDynamicCast(OSNumber, dict->getObject(key));
++	return n != NULL ? n->unsigned32BitValue() : def;
++}
++
++static uint32_t
++sweet_div_up(uint32_t a, uint32_t b)
++{
++	return b > 1 ? (a + b - 1) / b : a;
++}
++
++static uint32_t
++sweet_row_bytes(uint32_t width, uint32_t ew, uint32_t bpe)
++{
++	uint64_t row = (uint64_t)sweet_div_up(width, ew) * bpe;
++	return (uint32_t)((row + SWEET_SURFACE_ROW_ALIGN - 1) & ~(uint64_t)(SWEET_SURFACE_ROW_ALIGN - 1));
++}
++
++/* Geometry from the creation properties (IOSurface.h keys). */
++static IOReturn
++sweet_surface_layout(SweetSurface *s, OSDictionary *props)
++{
++	uint64_t end;
++
++	s->width = sweet_dict_u32(props, "IOSurfaceWidth", 0);
++	s->height = sweet_dict_u32(props, "IOSurfaceHeight", 0);
++	s->bytesPerElement = (uint16_t)sweet_dict_u32(props, "IOSurfaceBytesPerElement", 4);
++	s->elementWidth = (uint8_t)sweet_dict_u32(props, "IOSurfaceElementWidth", 1);
++	s->elementHeight = (uint8_t)sweet_dict_u32(props, "IOSurfaceElementHeight", 1);
++	s->pixelFormat = sweet_dict_u32(props, "IOSurfacePixelFormat", 0);
++	s->cacheMode = sweet_dict_u32(props, "IOSurfaceCacheMode", 0);
++	s->offset = sweet_dict_u32(props, "IOSurfaceOffset", 0);
++	if (s->width > SWEET_SURFACE_MAX_DIM || s->height > SWEET_SURFACE_MAX_DIM ||
++	    s->bytesPerElement > 64 || s->elementWidth == 0 || s->elementHeight == 0) {
++		return kIOReturnBadArgument;
++	}
++	s->bytesPerRow = sweet_dict_u32(props, "IOSurfaceBytesPerRow",
++	    sweet_row_bytes(s->width, s->elementWidth, s->bytesPerElement));
++	if (s->bytesPerRow < (uint64_t)sweet_div_up(s->width, s->elementWidth) * s->bytesPerElement) {
++		return kIOReturnBadArgument;
++	}
++	end = (uint64_t)s->offset + (uint64_t)s->bytesPerRow * sweet_div_up(s->height, s->elementHeight);
++
++	OSArray *planes = OSDynamicCast(OSArray, props->getObject("IOSurfacePlaneInfo"));
++	s->planeCount = 0;
++	if (planes != NULL) {
++		uint64_t next = s->offset;
++		if (planes->getCount() > SWEET_SURFACE_MAX_PLANES) {
++			return kIOReturnBadArgument;
++		}
++		for (unsigned int i = 0; i < planes->getCount(); i++) {
++			OSDictionary *pd = OSDynamicCast(OSDictionary, planes->getObject(i));
++			struct sweet_surface_plane *p = &s->planes[i];
++			if (pd == NULL) {
++				return kIOReturnBadArgument;
++			}
++			p->width = sweet_dict_u32(pd, "IOSurfacePlaneWidth", s->width);
++			p->height = sweet_dict_u32(pd, "IOSurfacePlaneHeight", s->height);
++			p->bytesPerElement = (uint16_t)sweet_dict_u32(pd, "IOSurfacePlaneBytesPerElement", 1);
++			p->elementWidth = (uint8_t)sweet_dict_u32(pd, "IOSurfacePlaneElementWidth", 1);
++			p->elementHeight = (uint8_t)sweet_dict_u32(pd, "IOSurfacePlaneElementHeight", 1);
++			if (p->width > SWEET_SURFACE_MAX_DIM || p->height > SWEET_SURFACE_MAX_DIM ||
++			    p->bytesPerElement > 64 || p->elementWidth == 0 || p->elementHeight == 0) {
++				return kIOReturnBadArgument;
++			}
++			p->bytesPerRow = sweet_dict_u32(pd, "IOSurfacePlaneBytesPerRow",
++			    sweet_row_bytes(p->width, p->elementWidth, p->bytesPerElement));
++			p->offset = sweet_dict_u32(pd, "IOSurfacePlaneOffset", (uint32_t)next);
++			p->size = sweet_dict_u32(pd, "IOSurfacePlaneSize",
++			    p->bytesPerRow * sweet_div_up(p->height, p->elementHeight));
++			next = round_page((uint64_t)p->offset + p->size);
++			if ((uint64_t)p->offset + p->size > end) {
++				end = (uint64_t)p->offset + p->size;
++			}
++		}
++		s->planeCount = planes->getCount();
++	}
++
++	uint64_t alloc = sweet_dict_u32(props, "IOSurfaceAllocSize", 0);
++	if (alloc < end) {
++		alloc = end;
++	}
++	alloc = round_page(alloc);
++	if (alloc == 0 || alloc > SWEET_SURFACE_MAX_ALLOC) {
++		return kIOReturnNoMemory;
++	}
++	s->allocSize = (uint32_t)alloc;
++	return kIOReturnSuccess;
++}
++
++/* Per-client mapping of one surface. */
++class SweetSurfaceRef : public OSObject {
++	OSDeclareDefaultStructors(SweetSurfaceRef);
++
++public:
++	SweetSurface *surface;
++	IOMemoryMap  *data;
++	IOMemoryMap  *state;
++	uint32_t      count;
++
++	bool init() APPLE_KEXT_OVERRIDE { return OSObject::init(); }
++	void free() APPLE_KEXT_OVERRIDE;
++};
++
++OSDefineMetaClassAndStructors(SweetSurfaceRef, OSObject);
++
++void
++SweetSurfaceRef::free()
++{
++	OSSafeReleaseNULL(data);
++	OSSafeReleaseNULL(state);
++	if (surface != NULL) {
++		sweet_surface_put(surface);
++		surface->release();
++		surface = NULL;
++	}
++	OSObject::free();
++}
++
++class IOCoreSurfaceRoot : public IOService {
++	OSDeclareDefaultStructors(IOCoreSurfaceRoot);
++
++public:
++	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++};
++
++OSDefineMetaClassAndStructors(IOCoreSurfaceRoot, IOService);
++
++bool
++IOCoreSurfaceRoot::start(IOService *provider)
++{
++	if (!IOService::start(provider)) {
++		return false;
++	}
++	sweet_surface_init_lock();
++	setProperty(kIOUserClientClassKey, "IOSurfaceRootUserClient");
++	registerService();
++	printf("SWEET SURF: IOCoreSurfaceRoot registered\n");
++	return true;
++}
++
++class IOSurfaceRootUserClient : public IOUserClient {
++	OSDeclareDefaultStructors(IOSurfaceRootUserClient);
++
++	task_t   fTask;
++	IOLock  *fLock;
++	OSArray *fRefs;
++
++	SweetSurfaceRef *findRef(uint32_t id, unsigned int *index);
++	IOReturn addRef(SweetSurface *s, SweetSurfaceRef **refOut);
++	IOReturn returnSurface(SweetSurface *s, IOExternalMethodArguments *args);
++	IOReturn create(IOExternalMethodArguments *args);
++
++public:
++	bool initWithTask(task_t owningTask, void *securityID, UInt32 type) APPLE_KEXT_OVERRIDE;
++	void free() APPLE_KEXT_OVERRIDE;
++	IOReturn clientClose(void) APPLE_KEXT_OVERRIDE;
++	IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args,
++	    IOExternalMethodDispatch *dispatch, OSObject *target,
++	    void *reference) APPLE_KEXT_OVERRIDE;
++	IOExternalTrap *getTargetAndTrapForIndex(IOService **targetP, UInt32 index) APPLE_KEXT_OVERRIDE;
++
++	IOReturn trapUseCount(void *id, void *category, void *, void *, void *, void *);
++	IOReturn trapLock(void *id, void *options, void *seedOut, void *, void *, void *);
++	IOReturn trapUnlock(void *id, void *options, void *seedOut, void *, void *, void *);
++	IOReturn trapRelease(void *id, void *, void *, void *, void *, void *);
++};
++
++OSDefineMetaClassAndStructors(IOSurfaceRootUserClient, IOUserClient);
++
++static uint64_t sweet_surf_logged;      /* selectors / traps already logged (< 64) */
++
++static void
++sweet_surf_log_once(const char *what, uint32_t n)
++{
++	uint32_t bit = (what[0] == 't' ? 48 : 0) + n;
++	if (bit >= 64 || (sweet_surf_logged & (1ULL << bit))) {
++		return;
++	}
++	sweet_surf_logged |= 1ULL << bit;
++	char name[32];
++	proc_selfname(name, sizeof(name));
++	printf("SWEET SURF: %s %s %u\n", name, what, n);
++}
++
++bool
++IOSurfaceRootUserClient::initWithTask(task_t owningTask, void *securityID, UInt32 type)
++{
++	if (!IOUserClient::initWithTask(owningTask, securityID, type)) {
++		return false;
++	}
++	fTask = owningTask;
++	fLock = IOLockAlloc();
++	fRefs = OSArray::withCapacity(16);
++	return fLock != NULL && fRefs != NULL;
++}
++
++void
++IOSurfaceRootUserClient::free()
++{
++	OSSafeReleaseNULL(fRefs);
++	if (fLock != NULL) {
++		IOLockFree(fLock);
++		fLock = NULL;
++	}
++	IOUserClient::free();
++}
++
++IOReturn
++IOSurfaceRootUserClient::clientClose(void)
++{
++	IOLockLock(fLock);
++	fRefs->flushCollection();
++	IOLockUnlock(fLock);
++	terminate();
++	return kIOReturnSuccess;
++}
++
++/* Lock held. */
++SweetSurfaceRef *
++IOSurfaceRootUserClient::findRef(uint32_t id, unsigned int *index)
++{
++	for (unsigned int i = 0; i < fRefs->getCount(); i++) {
++		SweetSurfaceRef *ref = (SweetSurfaceRef *)fRefs->getObject(i);
++		if (ref->surface->id == id) {
++			if (index != NULL) {
++				*index = i;
++			}
++			return ref;
++		}
++	}
++	return NULL;
++}
++
++/*
++ * Count one more create/lookup of s by this client, mapping it into the
++ * task the first time. Takes over the caller's user count on s.
++ */
++IOReturn
++IOSurfaceRootUserClient::addRef(SweetSurface *s, SweetSurfaceRef **refOut)
++{
++	IOLockLock(fLock);
++	SweetSurfaceRef *ref = findRef(s->id, NULL);
++	if (ref != NULL && ref->surface == s) {
++		ref->count++;
++		IOLockUnlock(fLock);
++		sweet_surface_put(s);
++		*refOut = ref;
++		return kIOReturnSuccess;
++	}
++	IOLockUnlock(fLock);
++
++	ref = OSTypeAlloc(SweetSurfaceRef);
++	if (ref == NULL || !ref->init()) {
++		OSSafeReleaseNULL(ref);
++		sweet_surface_put(s);
++		return kIOReturnNoMemory;
++	}
++	s->retain();
++	ref->surface = s;
++	ref->count = 1;
++	ref->data = s->memory->createMappingInTask(fTask, 0, kIOMapAnywhere | s->mapCache);
++	ref->state = s->state->createMappingInTask(fTask, 0, kIOMapAnywhere | kIOMapReadOnly);
++	if (ref->data == NULL || ref->state == NULL) {
++		ref->release();
++		return kIOReturnVMError;
++	}
++	IOLockLock(fLock);
++	SweetSurfaceRef *raced = findRef(s->id, NULL);
++	if (raced != NULL && raced->surface == s) {
++		/* Another thread mapped it meanwhile: count there, drop ours. */
++		raced->count++;
++		IOLockUnlock(fLock);
++		ref->release();
++		*refOut = raced;
++		return kIOReturnSuccess;
++	}
++	fRefs->setObject(ref);
++	IOLockUnlock(fLock);
++	ref->release();         /* fRefs holds it */
++	*refOut = ref;
++	return kIOReturnSuccess;
++}
++
++static void
++put32(uint8_t *p, uint32_t off, uint32_t v)
++{
++	memcpy(p + off, &v, 4);
++}
++
++static void
++put64(uint8_t *p, uint32_t off, uint64_t v)
++{
++	memcpy(p + off, &v, 8);
++}
++
++/* IOSurface.framework's lock result (copied to IOSurfaceClient + 0x68). */
++static void
++sweet_surface_fill_result(SweetSurface *s, SweetSurfaceRef *ref, uint8_t *out)
++{
++	bzero(out, SWEET_SURFACE_RESULT_SIZE);
++	put64(out, 0x00, ref->data->getAddress());
++	put64(out, 0x08, ref->state->getAddress());
++	put64(out, 0x10, ref->state->getAddress() + SWEET_SURFACE_TIMESTAMPS);
++	put32(out, 0x18, s->id);
++	put32(out, 0x1c, s->allocSize);
++	put32(out, 0x20, s->width);
++	put32(out, 0x24, s->height);
++	put32(out, 0x28, s->bytesPerRow);
++	put32(out, 0x2c, s->offset);
++	put32(out, 0x30, s->pixelFormat);
++	put32(out, 0x34, s->allocSize);
++	put32(out, 0x38, s->planeCount);
++	memcpy(out + 0x40, &s->bytesPerElement, 2);
++	out[0x42] = s->elementWidth;
++	out[0x43] = s->elementHeight;
++	put32(out, 0x44, s->cacheMode);
++	put32(out, 0x50, s->parentID);
++	put32(out, 0x54, 1);
++	for (uint32_t i = 0; i < s->planeCount; i++) {
++		uint8_t *p = out + 0x68 + i * 0x80;
++		const struct sweet_surface_plane *pl = &s->planes[i];
++		put32(p, 0x00, pl->width);
++		put32(p, 0x04, pl->height);
++		put32(p, 0x08, pl->bytesPerRow);
++		put32(p, 0x0c, pl->offset);
++		put32(p, 0x14, pl->size);
++		memcpy(p + 0x18, &pl->bytesPerElement, 2);
++		p[0x1a] = pl->elementWidth;
++		p[0x1b] = pl->elementHeight;
++	}
++}
++
++static IOReturn
++sweet_struct_out(IOExternalMethodArguments *args, const void *buf, uint32_t len)
++{
++	if (args->structureOutputDescriptor != NULL) {
++		if (len > args->structureOutputDescriptor->getLength()) {
++			return kIOReturnNoSpace;
++		}
++		args->structureOutputDescriptor->writeBytes(0, buf, len);
++		args->structureOutputDescriptorSize = len;
++		return kIOReturnSuccess;
++	}
++	if (args->structureOutput == NULL || len > args->structureOutputSize) {
++		return kIOReturnNoSpace;
++	}
++	memcpy(args->structureOutput, buf, len);
++	args->structureOutputSize = len;
++	return kIOReturnSuccess;
++}
++
++/* Map s for this client and answer with its lock result. Takes s's user count. */
++IOReturn
++IOSurfaceRootUserClient::returnSurface(SweetSurface *s, IOExternalMethodArguments *args)
++{
++	SweetSurfaceRef *ref = NULL;
++	IOReturn ret = addRef(s, &ref);
++	if (ret != kIOReturnSuccess) {
++		return ret;
++	}
++	uint8_t *out = (uint8_t *)IOMallocZeroData(SWEET_SURFACE_RESULT_SIZE);
++	if (out == NULL) {
++		ret = kIOReturnNoMemory;
++	} else {
++		sweet_surface_fill_result(s, ref, out);
++		ret = sweet_struct_out(args, out, SWEET_SURFACE_RESULT_SIZE);
++		IOFreeData(out, SWEET_SURFACE_RESULT_SIZE);
++	}
++	if (ret != kIOReturnSuccess) {
++		/* The caller never learns the id: undo this create/lookup. */
++		trapRelease((void *)(uintptr_t)s->id, NULL, NULL, NULL, NULL, NULL);
++	}
++	return ret;
++}
++
++IOReturn
++IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
++{
++	const char *buf = (const char *)args->structureInput;
++	uint32_t len = args->structureInputSize;
++	char *copy = NULL;
++	IOReturn ret;
++
++	if (args->structureInputDescriptor != NULL) {
++		len = (uint32_t)args->structureInputDescriptor->getLength();
++		if (len == 0 || len > SWEET_SURFACE_MAX_PROPS) {
++			return kIOReturnBadArgument;
++		}
++		copy = (char *)IOMallocData(len);
++		if (copy == NULL) {
++			return kIOReturnNoMemory;
++		}
++		args->structureInputDescriptor->readBytes(0, copy, len);
++		buf = copy;
++	}
++	OSObject *obj = (buf != NULL && len > 0) ? OSUnserializeXML(buf, len) : NULL;
++	if (copy != NULL) {
++		IOFreeData(copy, len);
++	}
++	OSDictionary *props = OSDynamicCast(OSDictionary, obj);
++	if (props == NULL) {
++		OSSafeReleaseNULL(obj);
++		printf("SWEET SURF: create: bad property dictionary (%u bytes)\n", len);
++		return kIOReturnBadArgument;
++	}
++
++	SweetSurface *s = sweet_surface_alloc();
++	if (s == NULL) {
++		props->release();
++		return kIOReturnNoMemory;
++	}
++	s->parentID = args->scalarInputCount > 0 ? (uint32_t)args->scalarInput[0] : 0;
++	ret = sweet_surface_layout(s, props);
++	if (ret == kIOReturnSuccess) {
++		IOBufferMemoryDescriptor *mem = NULL;
++		if ((uint64_t)OSAddAtomic64(s->allocSize, (volatile SInt64 *)&sweet_surface_wired) +
++		    s->allocSize <= SWEET_SURFACE_WIRED_MAX) {
++			mem = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
++			    kIODirectionInOut | kIOMemoryKernelUserShared, s->allocSize, page_size);
++		}
++		if (mem == NULL) {
++			OSAddAtomic64(-(SInt64)s->allocSize, (volatile SInt64 *)&sweet_surface_wired);
++			ret = kIOReturnNoMemory;
++		} else {
++			bzero(mem->getBytesNoCopy(), s->allocSize);
++			s->memory = mem;
++			s->mapCache = kIOMapDefaultCache;
++			if (!sweet_surface_publish(s)) {
++				ret = kIOReturnNoResources;
++			}
++		}
++	}
++	if (ret != kIOReturnSuccess || sweet_surface_creates_logged < 64) {
++		char name[32];
++		proc_selfname(name, sizeof(name));
++		sweet_surface_creates_logged++;
++		printf("SWEET SURF: %s create id %u %ux%u fmt 0x%x bpe %u bpr %u planes %u size %u keys %u -> 0x%x\n",
++		    name, s->id, s->width, s->height, s->pixelFormat, s->bytesPerElement,
++		    s->bytesPerRow, s->planeCount, s->allocSize, props->getCount(), ret);
++	}
++	props->release();
++	if (ret != kIOReturnSuccess) {
++		s->release();
++		return ret;
++	}
++	ret = returnSurface(s, args);   /* takes the creator's user count */
++	s->release();
++	return ret;
++}
++
++IOReturn
++IOSurfaceRootUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args,
++    __unused IOExternalMethodDispatch *dispatch, __unused OSObject *target,
++    __unused void *reference)
++{
++	uint64_t arg0 = args->scalarInputCount > 0 ? args->scalarInput[0] : 0;
++
++	switch (selector) {
++	case kSweetSurfaceLimits: {
++		uint8_t limits[0x18] = { 0 };
++		put32(limits, 0x0, SWEET_SURFACE_ROW_ALIGN - 1);
++		put32(limits, 0x4, SWEET_SURFACE_ROW_ALIGN - 1);
++		limits[0x16] = 1;
++		sweet_surf_log_once("sel", selector);
++		return sweet_struct_out(args, limits, sizeof(limits));
++	}
++	case kSweetSurfaceCreate:
++		return create(args);
++	case kSweetSurfaceLookup: {
++		SweetSurface *s = sweet_surface_copy((uint32_t)arg0);
++		IOReturn ret = kIOReturnNotFound;
++		if (s != NULL) {
++			ret = sweet_surface_get(s) ? returnSurface(s, args) : kIOReturnNotFound;
++			s->release();
++		}
++		sweet_surf_log_once("sel", selector);
++		return ret;
++	}
++	case kSweetSurfaceLookupFromPort: {
++		OSObject *obj = NULL;
++		IOReturn ret = IOUserClient::copyObjectForPortNameInTask(fTask, (mach_port_name_t)arg0, &obj);
++		SweetSurface *s = OSDynamicCast(SweetSurface, obj);
++		if (ret == kIOReturnSuccess) {
++			ret = (s != NULL && sweet_surface_get(s)) ? returnSurface(s, args) : kIOReturnBadArgument;
++		}
++		OSSafeReleaseNULL(obj);
++		sweet_surf_log_once("sel", selector);
++		return ret;
++	}
++	case kSweetSurfaceCreatePort: {
++		SweetSurface *s = sweet_surface_copy((uint32_t)arg0);
++		if (s == NULL || args->scalarOutputCount < 1) {
++			OSSafeReleaseNULL(s);
++			return kIOReturnNotFound;
++		}
++		args->scalarOutput[0] = sweet_surface_port_in_task(s, fTask);
++		args->scalarOutputCount = 1;
++		s->release();
++		sweet_surf_log_once("sel", selector);
++		return kIOReturnSuccess;
++	}
++	default:
++		/* Values, notifications, ownership, timestamps...: accept and ignore. */
++		for (uint32_t i = 0; i < args->scalarOutputCount; i++) {
++			args->scalarOutput[i] = 0;
++		}
++		if (args->structureOutput != NULL) {
++			bzero(args->structureOutput, args->structureOutputSize);
++		}
++		sweet_surf_log_once("sel", selector);
++		return kIOReturnSuccess;
++	}
++}
++
++IOReturn
++IOSurfaceRootUserClient::trapUseCount(__unused void *id, __unused void *category,
++    void *, void *, void *, void *)
++{
++	return kIOReturnSuccess;
++}
++
++static IOReturn
++sweet_surface_seed_out(SweetSurface *s, void *seedOut, bool bump)
++{
++	uint32_t seed = bump ? OSIncrementAtomic((volatile SInt32 *)sweet_surface_seed(s)) + 1 :
++	    *sweet_surface_seed(s);
++	if (seedOut != NULL && copyout(&seed, (user_addr_t)seedOut, sizeof(seed)) != 0) {
++		return kIOReturnBadArgument;
++	}
++	return kIOReturnSuccess;
++}
++
++/* Retained surface this client created or looked up, or NULL. */
++static SweetSurface *
++sweet_surface_held(IOLock *lock, OSArray *refs, uint32_t id)
++{
++	SweetSurface *s = NULL;
++	IOLockLock(lock);
++	for (unsigned int i = 0; i < refs->getCount(); i++) {
++		SweetSurfaceRef *ref = (SweetSurfaceRef *)refs->getObject(i);
++		if (ref->surface->id == id) {
++			s = ref->surface;
++			s->retain();
++			break;
++		}
++	}
++	IOLockUnlock(lock);
++	return s;
++}
++
++IOReturn
++IOSurfaceRootUserClient::trapLock(void *id, __unused void *options, void *seedOut,
++    void *, void *, void *)
++{
++	SweetSurface *s = sweet_surface_held(fLock, fRefs, (uint32_t)(uintptr_t)id);
++	if (s == NULL) {
++		return kIOReturnNotFound;
++	}
++	IOReturn ret = sweet_surface_seed_out(s, seedOut, false);
++	s->release();
++	return ret;
++}
++
++IOReturn
++IOSurfaceRootUserClient::trapUnlock(void *id, void *options, void *seedOut,
++    void *, void *, void *)
++{
++	SweetSurface *s = sweet_surface_held(fLock, fRefs, (uint32_t)(uintptr_t)id);
++	if (s == NULL) {
++		return kIOReturnNotFound;
++	}
++	IOReturn ret = sweet_surface_seed_out(s, seedOut,
++	    !((uintptr_t)options & kIOSurfaceLockReadOnly));
++	s->release();
++	return ret;
++}
++
++IOReturn
++IOSurfaceRootUserClient::trapRelease(void *id, void *, void *, void *, void *, void *)
++{
++	unsigned int index;
++	IOLockLock(fLock);
++	SweetSurfaceRef *ref = findRef((uint32_t)(uintptr_t)id, &index);
++	if (ref != NULL && --ref->count == 0) {
++		fRefs->removeObject(index);     /* unmaps and drops the user count */
++	}
++	IOLockUnlock(fLock);
++	return ref != NULL ? kIOReturnSuccess : kIOReturnNotFound;
++}
++
++static IOExternalTrap sweet_surface_traps[] = {
++	[kSweetSurfaceTrapIncrementUse]  = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapUseCount },
++	[kSweetSurfaceTrapDecrementUse]  = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapUseCount },
++	[kSweetSurfaceTrapLock]          = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapLock },
++	[kSweetSurfaceTrapUnlock]        = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapUnlock },
++	[kSweetSurfaceTrapRelease]       = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapRelease },
++	[kSweetSurfaceTrapReleaseFailed] = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapRelease },
++};
++
++IOExternalTrap *
++IOSurfaceRootUserClient::getTargetAndTrapForIndex(IOService **targetP, UInt32 index)
++{
++	if (index >= sizeof(sweet_surface_traps) / sizeof(sweet_surface_traps[0])) {
++		sweet_surf_log_once("trap", index);
++		return NULL;
++	}
++	sweet_surf_log_once("trap", index);
++	*targetP = this;
++	return &sweet_surface_traps[index];
++}
++#endif /* SAGIT */
+diff --git a/iokit/Kernel/arm/SweetSurface.h b/iokit/Kernel/arm/SweetSurface.h
+new file mode 100644
+index 0000000..83ddb66
+--- /dev/null
++++ b/iokit/Kernel/arm/SweetSurface.h
+@@ -0,0 +1,65 @@
++/*
++ * Built-in IOSurface for SWEET (see SweetSurface.cpp).
++ *
++ * Shared with SweetFramebuffer.cpp: the framebuffer looks surfaces up by
++ * id when a swap names them and publishes the panel memory itself as the
++ * default framebuffer surface.
++ */
++#ifndef _SWEET_SURFACE_H
++#define _SWEET_SURFACE_H
++
++#include <pexpert/arm64/board_config.h>
++
++#if defined(SAGIT)
++#include <IOKit/IOMemoryDescriptor.h>
++#include <IOKit/IOBufferMemoryDescriptor.h>
++#include <libkern/c++/OSObject.h>
++#include <mach/mach_types.h>
++
++#define SWEET_SURFACE_MAX_PLANES        20
++
++struct sweet_surface_plane {
++	uint32_t width, height, bytesPerRow, offset, size;
++	uint16_t bytesPerElement;
++	uint8_t  elementWidth, elementHeight;
++};
++
++class SweetSurface : public OSObject {
++	OSDeclareDefaultStructors(SweetSurface);
++
++public:
++	uint32_t id;
++	uint32_t width, height, bytesPerRow, offset, pixelFormat, allocSize;
++	uint16_t bytesPerElement;
++	uint8_t  elementWidth, elementHeight;
++	uint32_t cacheMode, planeCount, parentID;
++	struct sweet_surface_plane planes[SWEET_SURFACE_MAX_PLANES];
++
++	IOMemoryDescriptor       *memory;       /* pixels (buffer or physical) */
++	IOOptionBits              mapCache;     /* cache mode for user mappings */
++	IOBufferMemoryDescriptor *state;        /* shared state page, read-only for users */
++	IOMemoryMap              *kernelMap;    /* lazily created for kernel copies */
++
++	bool init() APPLE_KEXT_OVERRIDE { return OSObject::init(); }
++	void free() APPLE_KEXT_OVERRIDE;
++
++	/* Kernel address of the pixels (mapped on first use), or 0. */
++	uintptr_t kernelAddress();
++};
++
++/* Retained surface for an id, or NULL. */
++SweetSurface *sweet_surface_copy(uint32_t id);
++
++/*
++ * Publish physical memory (the panel framebuffer) as a surface. Returns a
++ * retained surface that stays in the id table until released by the caller
++ * and every user.
++ */
++SweetSurface *sweet_surface_create_physical(uint64_t phys, uint32_t width,
++    uint32_t height, uint32_t bytesPerRow, uint32_t pixelFormat);
++
++/* Send right for the surface in task (IOSurfaceLookupFromMachPort). */
++mach_port_name_t sweet_surface_port_in_task(SweetSurface *surface, task_t task);
++
++#endif /* SAGIT */
++#endif /* _SWEET_SURFACE_H */
+diff --git a/iokit/KernelConfigTables.cpp b/iokit/KernelConfigTables.cpp
+index 2b14eda..0c9a74a 100644
+--- a/iokit/KernelConfigTables.cpp
++++ b/iokit/KernelConfigTables.cpp
+@@ -34,6 +34,40 @@
+ 
+ const char * gIOKernelConfigTables =
+     "("
++#if defined(ARM64_BOARD_CONFIG_SAGIT)
++    "   {"
++    "     'IOClass'         = SweetPlatformExpert;"
++    "     'IOProviderClass' = IOPlatformExpertDevice;"
++    "     'IONameMatch'     = 'xiaomi,sagit';"
++    "     'IOProbeScore'    = 10000:32;"
++    "   },"
++    "   {"
++    "     'IOClass'         = SweetCPU;"
++    "     'IOProviderClass' = IOPlatformDevice;"
++    "     'IONameMatch'     = 'qcom,kryo280';"
++    "     'IOProbeScore'    = 10000:32;"
++    "   },"
++    "   {"
++    "     'IOClass'         = SweetHIDButtons;"
++    "     'IOProviderClass' = IOResources;"
++    "     'IOMatchCategory' = SweetHIDButtons;"
++    "   },"
++    "   {"
++    "     'IOClass'         = SweetHIDTouch;"
++    "     'IOProviderClass' = IOResources;"
++    "     'IOMatchCategory' = SweetHIDTouch;"
++    "   },"
++    "   {"
++    "     'IOClass'         = AppleKeyStore;"
++    "     'IOProviderClass' = IOResources;"
++    "     'IOMatchCategory' = AppleKeyStore;"
++    "   },"
++    "   {"
++    "     'IOClass'         = IOCoreSurfaceRoot;"
++    "     'IOProviderClass' = IOResources;"
++    "     'IOMatchCategory' = IOCoreSurfaceRoot;"
++    "   },"
++#endif
+     "   {"
+     "     'IOClass'         = IOPanicPlatform;"
+     "     'IOProviderClass' = IOPlatformExpertDevice;"
+diff --git a/iokit/bsddev/IOKitBSDInit.cpp b/iokit/bsddev/IOKitBSDInit.cpp
+index 5219fb0..670887c 100644
+--- a/iokit/bsddev/IOKitBSDInit.cpp
++++ b/iokit/bsddev/IOKitBSDInit.cpp
+@@ -766,6 +766,24 @@ IOFindBSDRoot( char * rootName, unsigned int rootNameSize,
+ 		}
+ 	}
+ 
++#if defined(ARM64_BOARD_CONFIG_SAGIT)
++//
++//	SAGIT: root on a GPT partition of the internal UFS (bsd/dev/sagit_ufs.c)
++//
++	if (strcmp(rdBootVar, "ufsroot0") == 0) {
++		extern int sagit_ufs_rootdev(dev_t *dev);
++		OSSafeReleaseNULL(matching);
++		int ufs_error = sagit_ufs_rootdev(root);
++		if (ufs_error) {
++			panic("IOFindBSDRoot: SAGIT UFS root %s unavailable: %d", rdBootVar, ufs_error);
++		}
++		strlcpy(rootName, rdBootVar, rootNameSize);
++		IOLog("BSD root: %s, major %d, minor %d\n", rootName, major(*root), minor(*root));
++		*oflags = 0;
++		goto iofrootx;
++	}
++#endif
++
+ //
+ //	Now check if we are trying to root on a memory device
+ //
+@@ -1490,6 +1508,10 @@ IOTaskHasStringEntitlement(task_t task, const char *entitlement, const char *val
+ 	if (task == kernel_task || entitlement == NULL || value == NULL) {
+ 		return false;
+ 	}
++	/* SAGIT: no AMFI kext is loaded, so the entitlement bridge is NULL. */
++	if (amfi == NULL) {
++		return false;
++	}
+ 	proc_t proc = (proc_t)get_bsdtask_info(task);
+ 
+ 	kern_return_t ret = amfi->OSEntitlements.queryEntitlementStringWithProc(
+@@ -1521,6 +1543,10 @@ IOTaskHasEntitlement(task_t task, const char *entitlement)
+ 	if (task == kernel_task || entitlement == NULL) {
+ 		return false;
+ 	}
++	/* SAGIT: no AMFI kext is loaded, so the entitlement bridge is NULL. */
++	if (amfi == NULL) {
++		return false;
++	}
+ 	proc_t proc = (proc_t)get_bsdtask_info(task);
+ 
+ 	kern_return_t ret = amfi->OSEntitlements.queryEntitlementBooleanWithProc(
+@@ -1554,6 +1580,10 @@ IOTaskGetEntitlement(task_t task, const char *entitlement)
+ 	if (task == kernel_task || entitlement == NULL) {
+ 		return NULL;
+ 	}
++	/* SAGIT: no AMFI kext is loaded, so the entitlement bridge is NULL. */
++	if (amfi == NULL) {
++		return NULL;
++	}
+ 	proc_t proc = (proc_t)get_bsdtask_info(task);
+ 
+ 	kern_return_t ret = amfi->OSEntitlements.copyEntitlementAsOSObjectWithProc(
