@@ -1,0 +1,59 @@
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 93b819a..ecfb63a 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -261,6 +261,54 @@ AppleCLCD::lateFired(OSObject *owner, IOTimerEventSource *sender)
+ {
+ 	AppleCLCD *fb = (AppleCLCD *)owner;
+ 
++	{
++		/*
++		 * The framework builds its display list from /arm-io children whose
++		 * device_type starts with "display-subsystem".  Count them the same
++		 * way, so a zero here is visibly the reason CDLDisplay stays NULL.
++		 */
++		IORegistryEntry *dtroot = IORegistryEntry::getRegistryRoot();
++		IORegistryEntry *armio = dtroot ?
++		    dtroot->childFromPath("arm-io", gIODTPlane) : NULL;
++		int displays = 0;
++
++		if (armio != NULL) {
++			OSIterator *kids = armio->getChildIterator(gIODTPlane);
++
++			if (kids != NULL) {
++				IORegistryEntry *kid;
++
++				while ((kid = (IORegistryEntry *)kids->getNextObject())
++				    != NULL) {
++					OSData *dt = OSDynamicCast(OSData,
++					    kid->getProperty("device_type"));
++
++					if (dt == NULL || dt->getLength() < 18) {
++						continue;
++					}
++					if (strncmp((const char *)dt->getBytesNoCopy(),
++					    "display-subsystem", 17) == 0) {
++						displays++;
++					}
++				}
++				kids->release();
++			}
++			armio->release();
++		}
++		printf("SWEET FB: dt displays=%d\n", displays);
++
++		{
++			char path[128];
++			int len = sizeof(path);
++
++			if (fb->getPath(path, &len, gIOServicePlane)) {
++				printf("SWEET FB: path %s\n", path);
++			} else {
++				printf("SWEET FB: no path in IOService plane\n");
++			}
++		}
++	}
++
+ 	printf("SWEET FB: summary %ux%u stride %u at 0x%llx surface %u, "
+ 	    "presented as %ux%u, vsyncs %llu\n",
+ 	    fb->fWidth, fb->fHeight, fb->fRowBytes, (long long)fb->fPhys,

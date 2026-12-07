@@ -1,0 +1,45 @@
+diff --git a/iokit/Kernel/arm/SweetPlatformExpert.cpp b/iokit/Kernel/arm/SweetPlatformExpert.cpp
+index 6f3d8c3..cb39b80 100644
+--- a/iokit/Kernel/arm/SweetPlatformExpert.cpp
++++ b/iokit/Kernel/arm/SweetPlatformExpert.cpp
+@@ -97,6 +97,40 @@ SweetPlatformExpert::processTopLevel(IORegistryEntry *root)
+ 		}
+ 		createNubs(this, IODTFindMatchingEntries(armio, kIODTExclusive, "('gic')"));
+ 
++		/*
++		 * IOMobileFramebuffer counts the /arm-io children whose device_type
++		 * starts with "display-subsystem" and reads that property as a CFString
++		 * (ios-sweet's iomfb-match notes).  What the device tree gives us is
++		 * OSData -- that is how createNubs() itself reads it, with
++		 * getBytesNoCopy() -- so a CFStringGetCString() on it fails and the
++		 * count comes out zero, which is exactly "Failed to find the main
++		 * CDLDisplay".  Publish the same value as a string, after the nubs have
++		 * been made (they copy the property as they are created).
++		 */
++		{
++			OSIterator *kids = armio->getChildIterator(gIODTPlane);
++
++			if (kids != NULL) {
++				IORegistryEntry *kid;
++
++				while ((kid = (IORegistryEntry *)kids->getNextObject()) != NULL) {
++					OSData *dt = OSDynamicCast(OSData,
++					    kid->getProperty("device_type"));
++
++					if (dt == NULL || dt->getLength() < 18 ||
++					    strncmp((const char *)dt->getBytesNoCopy(),
++					    "display-subsystem", 17) != 0) {
++						continue;
++					}
++					kid->setProperty("device_type",
++					    OSSymbol::withCStringNoCopy("display-subsystem"));
++					printf("SAGIT DT: %s device_type is now a string\n",
++					    kid->getName());
++				}
++				kids->release();
++			}
++		}
++
+ 		/*
+ 		 * The display belongs under its own node: IOMobileFramebuffer counts
+ 		 * /arm-io children whose device_type starts with "display-subsystem"
