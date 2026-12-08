@@ -1326,10 +1326,10 @@ index 0000000..a237c0d
 +#endif /* SAGIT */
 diff --git a/iokit/Kernel/arm/SweetPlatformExpert.cpp b/iokit/Kernel/arm/SweetPlatformExpert.cpp
 new file mode 100644
-index 0000000..c91f209
+index 0000000..a704ee9
 --- /dev/null
 +++ b/iokit/Kernel/arm/SweetPlatformExpert.cpp
-@@ -0,0 +1,199 @@
+@@ -0,0 +1,213 @@
 +/*
 + * Minimal device-tree platform expert for Redmi Note 10 Pro (sagit).
 + * Uses XNU's normal platform, power-domain and nub initialization. Hardware
@@ -1342,6 +1342,7 @@ index 0000000..c91f209
 +#include <IOKit/IODeviceTreeSupport.h>
 +#include <IOKit/IOLib.h>
 +#include <sys/systm.h>
++#include <pexpert/pexpert.h>
 +#include <libkern/c++/OSData.h>
 +
 +/* SweetFramebuffer.cpp: create the display service on the nub it belongs to. */
@@ -1387,6 +1388,30 @@ index 0000000..c91f209
 +	return "('chosen', 'defaults', 'cpus', 'options')";
 +}
 +
++/*
++ * "display-subsystem" arrives from the device tree as OSData (that is how
++ * createNubs() reads it), but once the value has been republished as an
++ * OSSymbol -- see below -- the same key holds a string.  Accept both, or the
++ * attach loop stops finding the display after the rewrite.
++ */
++static bool
++sagit_is_display(OSObject *obj)
++{
++	OSData   *data = OSDynamicCast(OSData, obj);
++	OSSymbol *sym = OSDynamicCast(OSSymbol, obj);
++	const char *s = NULL;
++
++	if (data != NULL) {
++		if (data->getLength() < 18) {
++			return false;
++		}
++		s = (const char *)data->getBytesNoCopy();
++	} else if (sym != NULL) {
++		s = sym->getCStringNoCopy();
++	}
++	return s != NULL && strncmp(s, "display-subsystem", 17) == 0;
++}
++
 +void
 +SweetPlatformExpert::processTopLevel(IORegistryEntry *root)
 +{
@@ -1424,9 +1449,6 @@ index 0000000..c91f209
 +			IORegistryEntry *kid;
 +
 +			while ((kid = (IORegistryEntry *)kids->getNextObject()) != NULL) {
-+				OSData *dt = OSDynamicCast(OSData,
-+				    kid->getProperty("device_type"));
-+
 +				printf("SAGIT DT: arm-io child %s\n", kid->getName());
 +				/*
 +				 * Counted here, while arm-io is still in hand: the same count
@@ -1434,9 +1456,7 @@ index 0000000..c91f209
 +				 * getRegistryRoot(), which is not the device-tree root, and
 +				 * always came back zero.
 +				 */
-+				if (dt != NULL && dt->getLength() >= 18 &&
-+				    strncmp((const char *)dt->getBytesNoCopy(),
-+				    "display-subsystem", 17) == 0) {
++				if (sagit_is_display(kid->getProperty("device_type"))) {
 +					sagit_fb_dt_displays++;
 +				}
 +			}
@@ -1455,18 +1475,17 @@ index 0000000..c91f209
 +		 * been made (they copy the property as they are created).
 +		 */
 +		{
-+			OSIterator *kids = armio->getChildIterator(gIODTPlane);
++			int dtstr = 1;          /* sagitdtstr=0 keeps the OSData form */
++
++			PE_parse_boot_argn("sagitdtstr", &dtstr, sizeof(dtstr));
++			OSIterator *kids = dtstr ?
++			    armio->getChildIterator(gIODTPlane) : NULL;
 +
 +			if (kids != NULL) {
 +				IORegistryEntry *kid;
 +
 +				while ((kid = (IORegistryEntry *)kids->getNextObject()) != NULL) {
-+					OSData *dt = OSDynamicCast(OSData,
-+					    kid->getProperty("device_type"));
-+
-+					if (dt == NULL || dt->getLength() < 18 ||
-+					    strncmp((const char *)dt->getBytesNoCopy(),
-+					    "display-subsystem", 17) != 0) {
++					if (!sagit_is_display(kid->getProperty("device_type"))) {
 +						continue;
 +					}
 +					kid->setProperty("device_type",
@@ -1491,12 +1510,7 @@ index 0000000..c91f209
 +				IOService *nub;
 +
 +				while ((nub = (IOService *)nubs->getNextObject()) != NULL) {
-+					OSData *dt = OSDynamicCast(OSData,
-+					    nub->getProperty("device_type"));
-+
-+					if (dt == NULL || dt->getLength() < 18 ||
-+					    strncmp((const char *)dt->getBytesNoCopy(),
-+					    "display-subsystem", 17) != 0) {
++					if (!sagit_is_display(nub->getProperty("device_type"))) {
 +						continue;
 +					}
 +					printf("SAGIT DT: display nub %s\n", nub->getName());
