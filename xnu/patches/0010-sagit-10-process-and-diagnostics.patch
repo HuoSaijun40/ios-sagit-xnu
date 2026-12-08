@@ -1,5 +1,5 @@
 diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
-index 4df41ba..808c6a1 100644
+index 4df41ba..c17d87c 100644
 --- a/bsd/kern/bsd_init.c
 +++ b/bsd/kern/bsd_init.c
 @@ -148,6 +148,17 @@
@@ -20,7 +20,35 @@ index 4df41ba..808c6a1 100644
  #include <sys/proc_uuid_policy.h>       /* proc_uuid_policy_init() */
  #include <netinet/flow_divert.h>        /* flow_divert_init() */
  #include <net/content_filter.h>         /* for cfil_init() */
-@@ -492,6 +503,47 @@ bsd_init(void)
+@@ -473,6 +484,27 @@ bsd_rooted_ramdisk(void)
+  * of the tro_ucred field so that the uthread structure can be
+  * used like any other.
+  */
++#if defined(SAGIT)
++/*
++ * Fires every two seconds and re-arms itself:
++ *   SAGIT FBSTATE: <state> dt=<display nodes> nub=<nub created>
++ * 0 not attempted, 1 no arm-io node, 2 no display nub, 3 attach/start failed,
++ * 4 running.
++ */
++static void
++sagit_fb_report(void *arg)
++{
++	extern int sagit_fb_state;
++	extern int sagit_fb_dt_displays;
++	extern int sagit_fb_nub;
++	struct timespec ts = { 2, 0 };
++
++	printf("SAGIT FBSTATE: %d dt=%d nub=%d\n", sagit_fb_state,
++	    sagit_fb_dt_displays, sagit_fb_nub);
++	bsd_timeout(sagit_fb_report, NULL, &ts);
++}
++#endif
++
+ void
+ bsd_init(void)
+ {
+@@ -492,6 +524,57 @@ bsd_init(void)
  
  #define DEBUG_BSDINIT 0
  
@@ -46,6 +74,16 @@ index 4df41ba..808c6a1 100644
 +	 * build produced it.  Bump the tag when the patch series changes.
 +	 */
 +	printf("SAGIT KERNEL: patch series through 0179 (display attach, review fixes)\n");
++	/*
++	 * Report the display bring-up every two seconds, for ever.  Waiting for a
++	 * process exit or a driver timer means the line lands in a window nobody
++	 * photographs; a fixed cadence puts it in every frame.
++	 */
++	{
++		struct timespec ts = { 2, 0 };
++
++		bsd_timeout(sagit_fb_report, NULL, &ts);
++	}
 +#endif
 +
 +#if defined(SAGIT)
@@ -68,7 +106,7 @@ index 4df41ba..808c6a1 100644
  #if DEBUG_BSDINIT
  #define bsd_init_kprintf(x, ...) kprintf("bsd_init: " x, ## __VA_ARGS__)
  #else
-@@ -500,6 +552,9 @@ bsd_init(void)
+@@ -500,6 +583,9 @@ bsd_init(void)
  
  	throttle_init();
  
@@ -78,7 +116,7 @@ index 4df41ba..808c6a1 100644
  	printf(copyright);
  
  #if CONFIG_DEV_KMEM
-@@ -511,6 +566,12 @@ bsd_init(void)
+@@ -511,6 +597,12 @@ bsd_init(void)
  	bsd_init_kprintf("calling kauth_init\n");
  	kauth_init();
  
@@ -91,7 +129,7 @@ index 4df41ba..808c6a1 100644
  	/* kernel_task->proc = kernproc; */
  	set_bsdtask_info(kernel_task, (void *)kernproc);
  
-@@ -681,20 +742,66 @@ bsd_init(void)
+@@ -681,20 +773,66 @@ bsd_init(void)
  	bsd_init_kprintf("calling bsd_bufferinit\n");
  	bsd_bufferinit();
  
@@ -158,7 +196,7 @@ index 4df41ba..808c6a1 100644
  #endif
  
  #if SOCKETS
-@@ -704,6 +811,12 @@ bsd_init(void)
+@@ -704,6 +842,12 @@ bsd_init(void)
  	/* Initialize mbuf's. */
  	bsd_init_kprintf("calling mbinit\n");
  	mbinit();
@@ -171,7 +209,7 @@ index 4df41ba..808c6a1 100644
  	restricted_in_port_init();
  #endif /* SOCKETS */
  
-@@ -720,6 +833,12 @@ bsd_init(void)
+@@ -720,6 +864,12 @@ bsd_init(void)
  	bsd_init_kprintf("calling knote_init\n");
  	knote_init();
  
@@ -184,7 +222,7 @@ index 4df41ba..808c6a1 100644
  	/* Initialize event handler */
  	bsd_init_kprintf("calling eventhandler_init\n");
  	eventhandler_init();
-@@ -750,6 +869,12 @@ bsd_init(void)
+@@ -750,6 +900,12 @@ bsd_init(void)
  	socketinit();
  	bsd_init_kprintf("calling domaininit\n");
  	domaininit();
@@ -197,7 +235,7 @@ index 4df41ba..808c6a1 100644
  	iptap_init();
  #if FLOW_DIVERT
  	flow_divert_init();
-@@ -856,18 +981,131 @@ bsd_init(void)
+@@ -856,18 +1012,131 @@ bsd_init(void)
  	bsd_init_kprintf("calling inittodr\n");
  	inittodr(0);
  
@@ -330,7 +368,7 @@ index 4df41ba..808c6a1 100644
  			break;
  		}
  		rootdevice[0] = '\0';
-@@ -887,15 +1125,32 @@ bsd_init(void)
+@@ -887,15 +1156,32 @@ bsd_init(void)
  		printf("cannot mount root, errno = %d\n", err);
  	}
  
@@ -363,7 +401,7 @@ index 4df41ba..808c6a1 100644
  	(void)vnode_ref(init_rootvnode);
  	(void)vnode_put(init_rootvnode);
  
-@@ -918,6 +1173,16 @@ bsd_init(void)
+@@ -918,6 +1204,16 @@ bsd_init(void)
  		require_rootauth = TRUE;
  #endif // XNU_TARGET_OS_OSX && defined(__arm64__)
  
@@ -380,7 +418,7 @@ index 4df41ba..808c6a1 100644
  		if (require_rootauth) {
  			/* enforce sealedness */
  			int autherr = VNOP_IOCTL(rootvnode, FSIOC_KERNEL_ROOTAUTH, NULL, 0, vfs_context_kernel());
-@@ -928,6 +1193,10 @@ bsd_init(void)
+@@ -928,6 +1224,10 @@ bsd_init(void)
  	}
  
  
@@ -391,7 +429,7 @@ index 4df41ba..808c6a1 100644
  #if CONFIG_NETBOOT
  	if (netboot) {
  		int err;
-@@ -969,16 +1238,25 @@ bsd_init(void)
+@@ -969,16 +1269,25 @@ bsd_init(void)
  
  	/* set initial time; all other resource data is  already zero'ed */
  	microtime_with_abstime(&kernproc->p_start, &kernproc->p_stats->ps_start);
@@ -417,7 +455,7 @@ index 4df41ba..808c6a1 100644
  #if CONFIG_BASESYSTEMROOT
  #if CONFIG_IMAGEBOOT
  	if (bsdmgroot_bootable()) {
-@@ -1015,15 +1293,28 @@ bsd_init(void)
+@@ -1015,15 +1324,28 @@ bsd_init(void)
  #error CONFIG_BASESYSTEMROOT requires CONFIG_IMAGEBOOT
  #endif /* CONFIG_IMAGEBOOT */
  #endif /* CONFIG_BASESYSTEMROOT */
@@ -446,7 +484,7 @@ index 4df41ba..808c6a1 100644
  
  	bsd_init_kprintf("calling mountroot_post_hook\n");
  
-@@ -1045,15 +1336,38 @@ bsd_init(void)
+@@ -1045,15 +1367,38 @@ bsd_init(void)
  	 */
  	machine_timeout_bsd_init();
  #endif /* DEVELOPMENT || DEBUG */
@@ -485,7 +523,7 @@ index 4df41ba..808c6a1 100644
  	process_name("init", p);
  
  	/* Set up exception-to-signal reflection */
-@@ -1064,6 +1378,7 @@ bsdinit_task(void)
+@@ -1064,6 +1409,7 @@ bsdinit_task(void)
  #endif
  
  	vm_init_before_launchd();
@@ -493,7 +531,7 @@ index 4df41ba..808c6a1 100644
  
  #if CONFIG_XNUPOST
  	int result = bsd_list_tests();
-@@ -1075,6 +1390,137 @@ bsdinit_task(void)
+@@ -1075,6 +1421,137 @@ bsdinit_task(void)
  
  	bsd_init_kprintf("bsd_do_post - done");
  
@@ -631,7 +669,7 @@ index 4df41ba..808c6a1 100644
  	load_init_program(p);
  	lock_trace = 1;
  }
-@@ -1145,14 +1591,17 @@ bsd_utaskbootstrap(void)
+@@ -1145,14 +1622,17 @@ bsd_utaskbootstrap(void)
  	thread_t thread;
  	struct uthread *ut;
  
@@ -649,7 +687,7 @@ index 4df41ba..808c6a1 100644
  #if __PROC_INTERNAL_DEBUG
  	if (initproc == PROC_NULL) {
  		panic("bsd_utaskbootstrap: initproc not set");
-@@ -1160,6 +1609,7 @@ bsd_utaskbootstrap(void)
+@@ -1160,6 +1640,7 @@ bsd_utaskbootstrap(void)
  #endif
  
  	zalloc_first_proc_made();
@@ -657,7 +695,7 @@ index 4df41ba..808c6a1 100644
  
  	/*
  	 * Since we aren't going back out the normal way to our parent,
-@@ -1167,14 +1617,49 @@ bsd_utaskbootstrap(void)
+@@ -1167,14 +1648,49 @@ bsd_utaskbootstrap(void)
  	 */
  	proc_signalend(initproc, 0);
  	proc_transend(initproc, 0);
@@ -707,7 +745,7 @@ index 4df41ba..808c6a1 100644
  }
  
  static void
-@@ -1566,3 +2051,268 @@ netboot_root(void)
+@@ -1566,3 +2082,268 @@ netboot_root(void)
  	return 0;
  }
  #endif
@@ -1037,10 +1075,10 @@ index 1d71c66..a2ce8d7 100644
  	if (proc_platform(p) == PLATFORM_IOS) {
  		struct _posix_spawnattr *psa = (struct _posix_spawnattr *) imgp->ip_px_sa;
 diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
-index 1161432..f3e5e76 100644
+index 1161432..0329c79 100644
 --- a/bsd/kern/kern_exit.c
 +++ b/bsd/kern/kern_exit.c
-@@ -1474,6 +1474,34 @@ exit_with_reason(proc_t p, int rv, int *retval, boolean_t thread_can_terminate,
+@@ -1474,6 +1474,28 @@ exit_with_reason(proc_t p, int rv, int *retval, boolean_t thread_can_terminate,
  	int error = 0;
  	bool proc_exiting = false;
  
@@ -1053,21 +1091,15 @@ index 1161432..f3e5e76 100644
 +	 */
 +	{
 +		static int sagit_exit_logged = 0;
-+		extern int sagit_fb_state;
 +
 +		if (sagit_exit_logged < 40) {
 +			sagit_exit_logged++;
 +			printf("SAGIT EXIT: %s pid %d status 0x%x\n", p->p_name,
 +			    proc_getpid(p), rv);
 +			/*
-+			 * The display bring-up lines scroll away long before anyone can
-+			 * photograph them; repeat the outcome here, where exits keep
-+			 * printing for minutes.
-+			 * 0 not attempted, 1 no arm-io, 2 no display nub, 3 failed, 4 up.
++			 * The display state is now reported on a two second timer in
++			 * bsd_init, which does not depend on anyone exiting.
 +			 */
-+			if ((sagit_exit_logged & 7) == 0) {
-+				printf("SAGIT FBSTATE: %d\n", sagit_fb_state);
-+			}
 +		}
 +	}
 +#endif
@@ -1075,7 +1107,7 @@ index 1161432..f3e5e76 100644
  #if DEVELOPMENT || DEBUG
  	/*
  	 * Debug boot-arg: panic here if matching process is exiting with non-zero code.
-@@ -1817,6 +1845,18 @@ proc_handle_critical_exit(proc_t p, int rv)
+@@ -1817,6 +1839,18 @@ proc_handle_critical_exit(proc_t p, int rv)
  		prefix_str = prefix_str_buf;
  	}
  

@@ -388,10 +388,10 @@ index 0000000..e1b85ed
 +#endif /* SAGIT */
 diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
 new file mode 100644
-index 0000000..bb4ac54
+index 0000000..95f0ec7
 --- /dev/null
 +++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
-@@ -0,0 +1,700 @@
+@@ -0,0 +1,701 @@
 +/*
 + * Built-in IOMobileFramebuffer for SWEET: the ABL's continuous-splash
 + * framebuffer (1080x2400 a8r8g8b8 in RAM, the panel scans it out by
@@ -1052,6 +1052,7 @@ index 0000000..bb4ac54
 +extern "C" {
 +int sagit_fb_state = 0;
 +int sagit_fb_dt_displays = 0;    /* filled in by the platform expert */
++int sagit_fb_nub = 0;            /* the display nub was made */
 +}
 +
 +extern "C" void
@@ -1349,10 +1350,10 @@ index 0000000..a237c0d
 +#endif /* SAGIT */
 diff --git a/iokit/Kernel/arm/SweetPlatformExpert.cpp b/iokit/Kernel/arm/SweetPlatformExpert.cpp
 new file mode 100644
-index 0000000..a704ee9
+index 0000000..f02279f
 --- /dev/null
 +++ b/iokit/Kernel/arm/SweetPlatformExpert.cpp
-@@ -0,0 +1,213 @@
+@@ -0,0 +1,220 @@
 +/*
 + * Minimal device-tree platform expert for Redmi Note 10 Pro (sagit).
 + * Uses XNU's normal platform, power-domain and nub initialization. Hardware
@@ -1372,6 +1373,7 @@ index 0000000..a704ee9
 +extern "C" void sagit_fb_attach_nub(IOService *nub);
 +extern "C" int sagit_fb_state;
 +extern "C" int sagit_fb_dt_displays;
++extern "C" int sagit_fb_nub;
 +
 +class SweetPlatformExpert : public IODTPlatformExpert {
 +	OSDeclareDefaultStructors(SweetPlatformExpert);
@@ -1465,6 +1467,7 @@ index 0000000..a704ee9
 +		 * name, so the name the display driver has to match is whatever this
 +		 * prints -- not the compatible string.
 +		 */
++		IORegistryEntry *dispEntry = NULL;
 +		OSIterator *kids = IODTFindMatchingEntries(armio, kIODTExclusive,
 +		    "('gic')");
 +
@@ -1481,6 +1484,10 @@ index 0000000..a704ee9
 +				 */
 +				if (sagit_is_display(kid->getProperty("device_type"))) {
 +					sagit_fb_dt_displays++;
++					if (dispEntry == NULL) {
++						dispEntry = kid;
++						dispEntry->retain();
++					}
 +				}
 +			}
 +			kids->release();
@@ -1521,26 +1528,27 @@ index 0000000..a704ee9
 +		}
 +
 +		/*
-+		 * The display belongs under its own node: IOMobileFramebuffer counts
-+		 * /arm-io children whose device_type starts with "display-subsystem"
-+		 * and pairs each with the service below it, so attach it here rather
-+		 * than hoping a personality matches the nub's name.
++		 * Attach the display to a nub made from the very entry we just
++		 * matched, instead of looking for it among our service children:
++		 * that scan came back empty (SAGIT FBSTATE: 2) even with both
++		 * property forms accepted, so the nub it was looking for was not
++		 * there to begin with.  Creating it here cannot miss.
 +		 */
-+		{
-+			OSIterator *nubs = getChildIterator(gIOServicePlane);
++		if (dispEntry != NULL) {
++			IOService *nub = createNub(dispEntry);
 +
-+			if (nubs != NULL) {
-+				IOService *nub;
-+
-+				while ((nub = (IOService *)nubs->getNextObject()) != NULL) {
-+					if (!sagit_is_display(nub->getProperty("device_type"))) {
-+						continue;
-+					}
-+					printf("SAGIT DT: display nub %s\n", nub->getName());
-+					sagit_fb_attach_nub(nub);
-+				}
-+				nubs->release();
++			if (nub != NULL) {
++				sagit_fb_nub = 1;
++				nub->attach(this);
++				nub->registerService();
++				printf("SAGIT DT: display nub %s\n", nub->getName());
++				sagit_fb_attach_nub(nub);
++				nub->release();
++			} else {
++				printf("SAGIT DT: createNub failed for %s\n",
++				    dispEntry->getName());
 +			}
++			dispEntry->release();
 +		}
 +		armio->release();
 +	}
