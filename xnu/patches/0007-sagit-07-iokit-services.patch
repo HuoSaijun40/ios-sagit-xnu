@@ -388,10 +388,10 @@ index 0000000..e1b85ed
 +#endif /* SAGIT */
 diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
 new file mode 100644
-index 0000000..b74175a
+index 0000000..bb4ac54
 --- /dev/null
 +++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
-@@ -0,0 +1,697 @@
+@@ -0,0 +1,700 @@
 +/*
 + * Built-in IOMobileFramebuffer for SWEET: the ABL's continuous-splash
 + * framebuffer (1080x2400 a8r8g8b8 in RAM, the panel scans it out by
@@ -448,6 +448,9 @@ index 0000000..b74175a
 +extern "C" {
 +extern int sagit_fb_state;
 +extern int sagit_fb_dt_displays;
++
++/* SweetPlatformExpert.cpp: create the display service on the nub it belongs to. */
++void sagit_fb_attach_nub(IOService *nub);
 +}
 +
 +enum {
@@ -754,8 +757,6 @@ index 0000000..b74175a
 +
 +static uint32_t sweet_fb_swaps_logged;
 +
-+/* Copy each enabled layer's surface into the panel memory (no scaling). */
-+void
 +/*
 + * Nobody has ever opened this service: not one "sel" line appears in any boot
 + * log, so the display stack either never finds us or the open itself fails.
@@ -774,6 +775,8 @@ index 0000000..b74175a
 +	    handler);
 +}
 +
++/* Copy each enabled layer's surface into the panel memory (no scaling). */
++void
 +AppleCLCD::swap(const uint8_t *rec)
 +{
 +	uint32_t mask = get32(rec, 0x104);
