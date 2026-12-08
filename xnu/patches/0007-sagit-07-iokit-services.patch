@@ -388,10 +388,10 @@ index 0000000..e1b85ed
 +#endif /* SAGIT */
 diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
 new file mode 100644
-index 0000000..d9669e2
+index 0000000..b74175a
 --- /dev/null
 +++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
-@@ -0,0 +1,677 @@
+@@ -0,0 +1,697 @@
 +/*
 + * Built-in IOMobileFramebuffer for SWEET: the ABL's continuous-splash
 + * framebuffer (1080x2400 a8r8g8b8 in RAM, the panel scans it out by
@@ -526,6 +526,8 @@ index 0000000..d9669e2
 +
 +	IOService *probe(IOService *provider, SInt32 *score) APPLE_KEXT_OVERRIDE;
 +	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++	IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type,
++	    OSDictionary *properties, IOUserClient **handler) APPLE_KEXT_OVERRIDE;
 +	void addClient(IOMobileFramebufferUserClient *client);
 +	void removeClient(IOMobileFramebufferUserClient *client);
 +	void swap(const uint8_t *rec);
@@ -754,6 +756,24 @@ index 0000000..d9669e2
 +
 +/* Copy each enabled layer's surface into the panel memory (no scaling). */
 +void
++/*
++ * Nobody has ever opened this service: not one "sel" line appears in any boot
++ * log, so the display stack either never finds us or the open itself fails.
++ * Say which, and with which type -- GetMainDisplay opens with type 0.
++ */
++IOReturn
++AppleCLCD::newUserClient(task_t owningTask, void *securityID, UInt32 type,
++    OSDictionary *properties, IOUserClient **handler)
++{
++	char name[32];
++
++	proc_selfname(name, sizeof(name));
++	printf("SWEET FB: %s opens the display, type %u\n", name, type);
++
++	return IOService::newUserClient(owningTask, securityID, type, properties,
++	    handler);
++}
++
 +AppleCLCD::swap(const uint8_t *rec)
 +{
 +	uint32_t mask = get32(rec, 0x104);
