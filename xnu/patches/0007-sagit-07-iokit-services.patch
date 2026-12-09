@@ -388,10 +388,10 @@ index 0000000..e1b85ed
 +#endif /* SAGIT */
 diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
 new file mode 100644
-index 0000000..5f55663
+index 0000000..07a7061
 --- /dev/null
 +++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
-@@ -0,0 +1,713 @@
+@@ -0,0 +1,716 @@
 +/*
 + * Built-in IOMobileFramebuffer for SWEET: the ABL's continuous-splash
 + * framebuffer (1080x2400 a8r8g8b8 in RAM, the panel scans it out by
@@ -448,6 +448,9 @@ index 0000000..5f55663
 +extern "C" {
 +extern int sagit_fb_state;
 +extern int sagit_fb_dt_displays;
++extern int sagit_fb_nub;
++extern int sagit_fb_opens;
++extern int sagit_fb_sels;
 +
 +/* SweetPlatformExpert.cpp: create the display service on the nub it belongs to. */
 +void sagit_fb_attach_nub(IOService *nub);
