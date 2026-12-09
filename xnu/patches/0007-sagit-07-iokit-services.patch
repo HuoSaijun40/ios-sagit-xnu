@@ -388,10 +388,10 @@ index 0000000..e1b85ed
 +#endif /* SAGIT */
 diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
 new file mode 100644
-index 0000000..9e9e9be
+index 0000000..0f9b666
 --- /dev/null
 +++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
-@@ -0,0 +1,748 @@
+@@ -0,0 +1,765 @@
 +/*
 + * Built-in IOMobileFramebuffer for SWEET: the ABL's continuous-splash
 + * framebuffer (1080x2400 a8r8g8b8 in RAM, the panel scans it out by
@@ -451,6 +451,7 @@ index 0000000..9e9e9be
 +extern int sagit_fb_nub;
 +extern int sagit_fb_opens;
 +extern int sagit_fb_sels;
++extern int sagit_fb_dtstr;
 +
 +/* SweetPlatformExpert.cpp: create the display service on the nub it belongs to. */
 +void sagit_fb_attach_nub(IOService *nub);
@@ -638,13 +639,24 @@ index 0000000..9e9e9be
 +	fClients = OSArray::withCapacity(4);
 +	fSurface = sweet_surface_create_physical(fPhys, fWidth, fHeight, fRowBytes, SWEET_FB_FORMAT_BGRA);
 +	fPixels = fSurface != NULL ? fSurface->kernelAddress() : 0;
-+	fWorkLoop = IOWorkLoop::workLoop();
++	/*
++	 * Take the platform's work loop when there is one: it is already running.
++	 * A loop made with IOWorkLoop::workLoop() never got a thread on this
++	 * kernel -- no vsync tick, no report, nothing -- while swaps (driven from
++	 * the user client path) kept working, which is what hid it.
++	 */
++	IOWorkLoop *sharedLoop = getWorkLoop();
++
++	fWorkLoop = sharedLoop;
++	if (fWorkLoop == NULL) {
++		fWorkLoop = IOWorkLoop::workLoop();
++	}
 +	if (fLock == NULL || fClients == NULL || fPixels == 0 || fWorkLoop == NULL) {
 +		printf("SWEET FB: setup failed\n");
 +		OSSafeReleaseNULL(fSurface);    /* stays published: also held by the table */
-+		OSSafeReleaseNULL(fWorkLoop);
 +		return false;
 +	}
++	printf("SWEET FB: work loop %s\n", sharedLoop ? "platform" : "private");
 +	fVsync = IOTimerEventSource::timerEventSource(this, &AppleCLCD::vsyncFired);
 +	if (fVsync == NULL || fWorkLoop->addEventSource(fVsync) != kIOReturnSuccess) {
 +		printf("SWEET FB: no vsync timer\n");
@@ -732,9 +744,9 @@ index 0000000..9e9e9be
 +	 */
 +	AppleCLCD *fb = (AppleCLCD *)owner;
 +
-+	printf("SAGIT FBSTATE: %d dt=%d nub=%d open=%d sel=%d vsync=%llu\n",
-+	    sagit_fb_state, sagit_fb_dt_displays, sagit_fb_nub,
-+	    sagit_fb_opens, sagit_fb_sels, fb->fVsyncCount);
++	printf("SAGIT FBSTATE: %d dt=%d str=%d nub=%d open=%d sel=%d vsync=%llu\n",
++	    sagit_fb_state, sagit_fb_dt_displays, sagit_fb_dtstr,
++	    sagit_fb_nub, sagit_fb_opens, sagit_fb_sels, fb->fVsyncCount);
 +	sender->setTimeoutMS(2000);
 +}
 +
@@ -947,6 +959,10 @@ index 0000000..9e9e9be
 +IOReturn
 +IOMobileFramebufferUserClient::clientClose(void)
 +{
++	char name[32];
++
++	proc_selfname(name, sizeof(name));
++	printf("SWEET FB: %s closes the display\n", name);
 +	if (fFB != NULL) {
 +		fFB->removeClient(this);
 +		IOLockLock(fFB->fLock);
@@ -1100,6 +1116,7 @@ index 0000000..9e9e9be
 +int sagit_fb_nub = 0;            /* the display nub was made */
 +int sagit_fb_opens = 0;          /* user clients opened */
 +int sagit_fb_sels = 0;           /* user client methods called */
++int sagit_fb_dtstr = 0;          /* device_type republished as a string */
 +}
 +
 +extern "C" void
@@ -1397,10 +1414,10 @@ index 0000000..a237c0d
 +#endif /* SAGIT */
 diff --git a/iokit/Kernel/arm/SweetPlatformExpert.cpp b/iokit/Kernel/arm/SweetPlatformExpert.cpp
 new file mode 100644
-index 0000000..a0348f0
+index 0000000..d061c87
 --- /dev/null
 +++ b/iokit/Kernel/arm/SweetPlatformExpert.cpp
-@@ -0,0 +1,210 @@
+@@ -0,0 +1,212 @@
 +/*
 + * Minimal device-tree platform expert for Redmi Note 10 Pro (sagit).
 + * Uses XNU's normal platform, power-domain and nub initialization. Hardware
@@ -1423,6 +1440,7 @@ index 0000000..a0348f0
 +extern "C" int sagit_fb_nub;
 +extern "C" int sagit_fb_opens;
 +extern "C" int sagit_fb_sels;
++extern "C" int sagit_fb_dtstr;
 +
 +class SweetPlatformExpert : public IODTPlatformExpert {
 +	OSDeclareDefaultStructors(SweetPlatformExpert);
@@ -1559,6 +1577,7 @@ index 0000000..a0348f0
 +			if (dtstr) {
 +				dispEntry->setProperty("device_type",
 +				    OSSymbol::withCStringNoCopy("display-subsystem"));
++				sagit_fb_dtstr++;
 +				printf("SAGIT DT: %s device_type is now a string\n",
 +				    dispEntry->getName());
 +			}

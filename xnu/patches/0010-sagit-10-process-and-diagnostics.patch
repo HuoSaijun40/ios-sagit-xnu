@@ -1037,10 +1037,10 @@ index 1d71c66..a2ce8d7 100644
  	if (proc_platform(p) == PLATFORM_IOS) {
  		struct _posix_spawnattr *psa = (struct _posix_spawnattr *) imgp->ip_px_sa;
 diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
-index 1161432..85055e6 100644
+index 1161432..1a3eae8 100644
 --- a/bsd/kern/kern_exit.c
 +++ b/bsd/kern/kern_exit.c
-@@ -1474,6 +1474,47 @@ exit_with_reason(proc_t p, int rv, int *retval, boolean_t thread_can_terminate,
+@@ -1474,6 +1474,49 @@ exit_with_reason(proc_t p, int rv, int *retval, boolean_t thread_can_terminate,
  	int error = 0;
  	bool proc_exiting = false;
  
@@ -1074,11 +1074,13 @@ index 1161432..85055e6 100644
 +				extern int sagit_fb_nub;
 +				extern int sagit_fb_opens;
 +				extern int sagit_fb_sels;
++				extern int sagit_fb_dtstr;
 +
 +				if ((sagit_exit_logged & 7) == 0) {
-+					printf("SAGIT FBSTATE: %d dt=%d nub=%d open=%d sel=%d\n",
++					printf("SAGIT FBSTATE: %d dt=%d str=%d nub=%d open=%d sel=%d\n",
 +					    sagit_fb_state, sagit_fb_dt_displays,
-+					    sagit_fb_nub, sagit_fb_opens, sagit_fb_sels);
++					    sagit_fb_dtstr, sagit_fb_nub,
++					    sagit_fb_opens, sagit_fb_sels);
 +				}
 +			}
 +		}
@@ -1088,7 +1090,7 @@ index 1161432..85055e6 100644
  #if DEVELOPMENT || DEBUG
  	/*
  	 * Debug boot-arg: panic here if matching process is exiting with non-zero code.
-@@ -1817,6 +1858,18 @@ proc_handle_critical_exit(proc_t p, int rv)
+@@ -1817,6 +1860,18 @@ proc_handle_critical_exit(proc_t p, int rv)
  		prefix_str = prefix_str_buf;
  	}
  
