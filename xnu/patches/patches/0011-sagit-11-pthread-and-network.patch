@@ -1,0 +1,140 @@
+diff --git a/bsd/netinet/tcp_subr.c b/bsd/netinet/tcp_subr.c
+index ed066a9..a89d694 100644
+--- a/bsd/netinet/tcp_subr.c
++++ b/bsd/netinet/tcp_subr.c
+@@ -533,7 +533,12 @@ tcp_init(struct protosw *pp, struct domain *dp)
+ 	SYSCTL_SKMEM_UPDATE_FIELD(tcp.microuptime_init, tcp_microuptime_init);
+ 	SYSCTL_SKMEM_UPDATE_FIELD(tcp.now_init, tcp_now_init);
+ 
++#if defined(SAGIT)
++	/* No corecrypto: the TFO cookie installs AES and would fault. */
++	printf("SAGIT: skipping tcp_tfo_init (no corecrypto)\n");
++#else
+ 	tcp_tfo_init();
++#endif /* SAGIT */
+ 
+ 	LIST_INIT(&tcb);
+ 	tcbinfo.ipi_listhead = &tcb;
+@@ -605,7 +610,11 @@ tcp_init(struct protosw *pp, struct domain *dp)
+ 	}
+ 
+ 	/* Initialize TCP Cache */
++#if defined(SAGIT)
++	/* TFO cache lives under the same crypto dependency. */
++#else
+ 	tcp_cache_init();
++#endif /* SAGIT */
+ 
+ 	tcp_mpkl_log_object = MPKL_CREATE_LOGOBJECT("com.apple.xnu.tcp");
+ 	if (tcp_mpkl_log_object == NULL) {
+diff --git a/bsd/pthread/pthread_shims.c b/bsd/pthread/pthread_shims.c
+index 84e350b..440ab0c 100644
+--- a/bsd/pthread/pthread_shims.c
++++ b/bsd/pthread/pthread_shims.c
+@@ -315,7 +315,17 @@ void
+ pthread_init(void)
+ {
+ 	if (!pthread_functions) {
++#if defined(SAGIT)
++		/*
++		 * No libpthread kext on this port yet.  Panicking here also blocks the
++		 * UFS root probe in vfs_mountroot(), so warn and carry on until the
++		 * open-source libpthread is built in.
++		 */
++		printf("SAGIT: no pthread function table, continuing without libpthread\n");
++		return;
++#else
+ 		panic("pthread kernel extension not loaded (function table is NULL).");
++#endif
+ 	}
+ 	pthread_functions->pthread_init();
+ }
+diff --git a/bsd/pthread/sagit_pthread_compat.h b/bsd/pthread/sagit_pthread_compat.h
+new file mode 100644
+index 0000000..7f04bf8
+--- /dev/null
++++ b/bsd/pthread/sagit_pthread_compat.h
+@@ -0,0 +1,25 @@
++/*
++ * Compile the matching libpthread provider with its kext view of BSD headers.
++ * It owns its full ksyn_waitq_element layout; the kernel's opaque counterpart
++ * reserves this layout. All communication with private BSD state uses callbacks.
++ */
++#ifndef SAGIT_PTHREAD_COMPAT_H
++#define SAGIT_PTHREAD_COMPAT_H
++#undef BSD_KERNEL_PRIVATE
++#undef XNU_KERNEL_PRIVATE
++#define __PTHREAD_EXPOSE_INTERNALS__ 1
++#define NEEDS_SCHED_CALL_T 1
++
++/* The seven-argument kext API forwards to the eight-argument kernel vm_fault. */
++#define vm_fault vm_fault_external
++
++/* Avoid collisions with the kernel side of the callback interface. */
++#define pthread_kern sagit_pthread_kern
++#define current_uthread sagit_pthread_current_uthread
++#define pthread_start sagit_pthread_start
++#define pthread_stop sagit_pthread_stop
++
++/* os/log passes &__dso_handle as the containing Mach-O image address. */
++extern void *sagit_pthread_log_image __asm("__mh_execute_header");
++#define __dso_handle sagit_pthread_log_image
++#endif
+\ No newline at end of file
+diff --git a/bsd/pthread/sagit_pthread_init.c b/bsd/pthread/sagit_pthread_init.c
+new file mode 100644
+index 0000000..1b2ee80
+--- /dev/null
++++ b/bsd/pthread/sagit_pthread_init.c
+@@ -0,0 +1,26 @@
++/* Built-in provider: Apple libpthread-514.100.2, paired with xnu-8796.141.3. */
++#if defined(ARM64_BOARD_CONFIG_SAGIT)
++#include "sagit_pthread_compat.h"
++#include "sagit_libpthread/kern/kern_init.c"
++
++/* Keep the provider's full layout within the kernel's reserved storage. */
++_Static_assert(sizeof(struct ksyn_waitq_element) == 56,
++    "update SAGIT ksyn storage in sys/pthread_internal.h");
++
++/* Restore the startup interface after compiling the provider's kext code. */
++#define XNU_KERNEL_PRIVATE 1
++#include <kern/startup.h>
++#include <pexpert/pexpert.h>
++
++__startup_func
++static void
++sagit_pthread_register(void)
++{
++    kern_return_t kr = sagit_pthread_start(NULL, NULL);
++    if (kr != KERN_SUCCESS || sagit_pthread_kern == NULL) {
++        panic("SAGIT: pthread provider registration failed: %d", kr);
++    }
++    kprintf("SAGIT pthread: libpthread-514.100.2 registered\n");
++}
++STARTUP(EARLY_BOOT, STARTUP_RANK_SECOND, sagit_pthread_register);
++#endif /* ARM64_BOARD_CONFIG_SAGIT */
+\ No newline at end of file
+diff --git a/bsd/pthread/sagit_pthread_support.c b/bsd/pthread/sagit_pthread_support.c
+new file mode 100644
+index 0000000..15d97a9
+--- /dev/null
++++ b/bsd/pthread/sagit_pthread_support.c
+@@ -0,0 +1,5 @@
++/* Built-in provider: Apple libpthread-514.100.2, paired with xnu-8796.141.3. */
++#if defined(ARM64_BOARD_CONFIG_SAGIT)
++#include "sagit_pthread_compat.h"
++#include "sagit_libpthread/kern/kern_support.c"
++#endif /* ARM64_BOARD_CONFIG_SAGIT */
+\ No newline at end of file
+diff --git a/bsd/pthread/sagit_pthread_synch.c b/bsd/pthread/sagit_pthread_synch.c
+new file mode 100644
+index 0000000..11ba388
+--- /dev/null
++++ b/bsd/pthread/sagit_pthread_synch.c
+@@ -0,0 +1,5 @@
++/* Built-in provider: Apple libpthread-514.100.2, paired with xnu-8796.141.3. */
++#if defined(ARM64_BOARD_CONFIG_SAGIT)
++#include "sagit_pthread_compat.h"
++#include "sagit_libpthread/kern/kern_synch.c"
++#endif /* ARM64_BOARD_CONFIG_SAGIT */
+\ No newline at end of file

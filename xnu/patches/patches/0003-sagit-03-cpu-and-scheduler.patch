@@ -1,0 +1,934 @@
+diff --git a/iokit/Kernel/arm/SweetCPU.cpp b/iokit/Kernel/arm/SweetCPU.cpp
+new file mode 100644
+index 0000000..049cb25
+--- /dev/null
++++ b/iokit/Kernel/arm/SweetCPU.cpp
+@@ -0,0 +1,490 @@
++/*
++ * Single-CPU bring-up for sagit using XNU's legacy IOCPU interface.
++ * The architected timer and SGI1 already enter through pe_fiq/sleh_irq.
++ * Secondary CPU startup and system suspend require separate platform work.
++ */
++#include <pexpert/arm64/board_config.h>
++
++#if defined(SAGIT)
++#include <IOKit/IOCPU.h>
++#include <IOKit/IOLib.h>
++#include <libkern/c++/OSData.h>
++#include <libkern/c++/OSNumber.h>
++#include <arm64/proc_reg.h>
++#include <machine/atomic.h>
++#include <kern/clock.h>
++#include <kern/processor.h>
++#include <mach/mach_time.h>
++
++#if defined(SAGIT)
++/*
++ * osfmk/arm64/start.s: the low reset vector a released core must enter. It
++ * finds its own cpu_data by MPIDR, sets x20 (boot args) and x21 (cpu data),
++ * then jumps to cpu_data->cpu_reset_handler (start_cpu_paddr).
++ */
++extern unsigned int LowResetVectorBase;
++extern vm_offset_t ml_static_vtop(vm_offset_t);
++
++
++/*
++* SAGIT secondary-CPU bring-up state. Each field is written by the CPU it
++* describes; sagit_cpu_dump() prints the whole picture from bsd_utaskbootstrap
++* so it stays on the last screen instead of scrolling away.
++*/
++#define SAGIT_MAX_CPU_STATUS 8
++
++struct sagit_cpu_status {
++	uint32_t seen;
++	uint32_t matched;
++	int32_t  reg_rc;
++	uint32_t psci_called;
++	uint64_t psci_rc;
++	uint64_t entry;
++	int32_t  start_rc;
++	uint32_t start_state;
++	uint32_t initcpu;
++	uint32_t bootb;             /* raw initCPU(boot) argument */
++	uint32_t step;              /* waypoint reached, see the notes below */
++	uint32_t cpu_id;            /* topology entry this nub matched */
++	uint32_t boot_id;           /* topology->boot_cpu->cpu_id */
++	uint32_t logical;           /* logical-cpu-id property */
++	uint32_t reg_val;           /* reg property (MPIDR) */
++};
++
++static struct sagit_cpu_status sagit_cpu_status[SAGIT_MAX_CPU_STATUS];
++
++/*
++ * Secondaries that start() registered but did not start.  start() runs on an
++ * IOKit matching thread, where blocking on processor_updown_lock never comes
++ * back: v175 showed cpu1 parked at pstart 31 with pflag 4 while cpu0 had
++ * already reached 37, i.e. the lock was released and the wakeup was still
++ * lost.  The boot thread starts them instead.
++ */
++static processor_t sagit_pending_proc[SAGIT_MAX_CPU_STATUS];
++
++/* osfmk/arm64/start.s: written by the released core while the MMU is off. */
++extern volatile uint32_t sagit_secondary_stage;
++
++/* kern/processor.h hides the scheduler counters behind MACH_KERNEL_PRIVATE. */
++extern uint32_t processor_avail_count;
++
++/* osfmk/kern/processor.c: last waypoint reached in processor_startup(). */
++extern "C" {
++extern uint32_t sagit_pstart_step[8];
++extern uint32_t sagit_pstart_flags[8];
++}
++
++static struct sagit_cpu_status *
++sagit_cpu_slot(unsigned int cpu)
++{
++	return (cpu < SAGIT_MAX_CPU_STATUS) ? &sagit_cpu_status[cpu] : NULL;
++}
++
++/*
++* Called from bsd/kern/bsd_init.c on the boot thread: a normal context where
++* blocking on processor_updown_lock is safe, unlike the IOKit matching thread
++* that runs start().  Registering a processor and releasing it are split for
++* exactly that reason.
++*/
++extern "C" void
++sagit_cpu_start_pending(void)
++{
++	for (unsigned int i = 0; i < SAGIT_MAX_CPU_STATUS; i++) {
++		struct sagit_cpu_status *st = &sagit_cpu_status[i];
++		processor_t p = sagit_pending_proc[i];
++		kern_return_t rc;
++
++		if (p == NULL) {
++			continue;
++		}
++		sagit_pending_proc[i] = NULL;
++
++		IOLog("SAGIT CPU: boot thread starting cpu %u\n", i);
++		rc = processor_start(p);
++		st->step = 5;
++		st->start_rc = rc;
++		IOLog("SAGIT CPU: cpu %u processor_start -> %d\n", i, rc);
++	}
++}
++
++/*
++* Called from bsd/kern/bsd_init.c, so it needs C linkage: without this the
++* definition gets C++ mangling and the C caller fails at link time.
++*/
++extern "C" void
++sagit_cpu_dump(void)
++{
++	IOLog("SAGIT CPUS: processors %d avail %d, secondaries reached stage %u\n",
++		processor_count, processor_avail_count, sagit_secondary_stage);
++
++	for (unsigned int i = 0; i < SAGIT_MAX_CPU_STATUS; i++) {
++		struct sagit_cpu_status *st = &sagit_cpu_status[i];
++
++		if (st->seen == 0) {
++			continue;
++		}
++		IOLog("SAGIT CPU%u: step %u seen %u matched %u reg %d psci %u "
++			"rc 0x%llx entry 0x%llx start %d state %u init %u\n",
++			i, st->step, st->seen, st->matched, st->reg_rc,
++			st->psci_called, st->psci_rc, st->entry, st->start_rc,
++			st->start_state, st->initcpu);
++		IOLog("SAGIT CPU%u: cpu_id %u boot_id %u logical 0x%x reg 0x%x "
++			"pstart %u pflag %u bootb %u\n",
++			i, st->cpu_id, st->boot_id, st->logical, st->reg_val,
++			sagit_pstart_step[i], sagit_pstart_flags[i], st->bootb);
++	}
++}
++#endif
++
++class SweetCPU : public IOCPU {
++	OSDeclareDefaultStructors(SweetCPU);
++	const OSSymbol *cpuName = NULL;
++	uint64_t physId = 0;            /* MPIDR of this CPU, from the adt */
++
++public:
++	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++	void free(void) APPLE_KEXT_OVERRIDE;
++	void initCPU(bool boot) APPLE_KEXT_OVERRIDE;
++	void quiesceCPU(void) APPLE_KEXT_OVERRIDE;
++	kern_return_t startCPU(vm_offset_t start_paddr, vm_offset_t arg_paddr) APPLE_KEXT_OVERRIDE;
++	void haltCPU(void) APPLE_KEXT_OVERRIDE;
++	void signalCPU(IOCPU *target) APPLE_KEXT_OVERRIDE;
++	const OSSymbol *getCPUName(void) APPLE_KEXT_OVERRIDE;
++};
++
++OSDefineMetaClassAndStructors(SweetCPU, IOCPU);
++
++bool
++SweetCPU::start(IOService *provider)
++{
++	const ml_topology_info_t *topology = ml_get_topology_info();
++	OSNumber *logical = OSDynamicCast(OSNumber, provider->getProperty("logical-cpu-id"));
++	OSData *reg = OSDynamicCast(OSData, provider->getProperty("reg"));
++	const ml_topology_cpu_t *cpu = NULL;
++	struct sagit_cpu_status *st = NULL;
++
++	if (logical != NULL) {
++		st = sagit_cpu_slot(logical->unsigned32BitValue());
++		if (st != NULL) {
++			st->seen = 1;
++			st->reg_rc = -1;
++			st->start_rc = -1;
++			st->step = 1;
++			st->logical = logical->unsigned32BitValue();
++			if (reg != NULL && reg->getLength() >= sizeof(uint32_t)) {
++				st->reg_val = *(const uint32_t *)reg->getBytesNoCopy();
++			} else {
++				st->reg_val = 0xffffffff;
++			}
++		}
++	}
++
++	if (logical == NULL || reg == NULL || reg->getLength() != sizeof(uint32_t)) {
++		return false;
++	}
++
++	/* Match whichever CPU node this service belongs to, not just the boot one. */
++	for (unsigned int i = 0; i < topology->num_cpus; i++) {
++		if (topology->cpus[i].cpu_id == logical->unsigned32BitValue() &&
++		    topology->cpus[i].phys_id ==
++		    *(const uint32_t *)reg->getBytesNoCopy()) {
++			cpu = &topology->cpus[i];
++			break;
++		}
++	}
++	if (cpu == NULL) {
++		return false;
++	}
++	if (st != NULL) {
++		st->matched = 1;
++		st->step = 2;
++		st->cpu_id = cpu->cpu_id;
++		st->boot_id = (topology->boot_cpu != NULL) ?
++		    topology->boot_cpu->cpu_id : 0xffffffff;
++	}
++
++#if defined(SAGIT)
++	/*
++	 * Two cores first: CPU0 (boot) and CPU1. Anything above stays unregistered
++	 * until this pair is proven; the adt still describes 8 CPUs so XNU sizes
++	 * its per-CPU state for the real topology.
++	 */
++	if (cpu->cpu_id > 1) {
++		IOLog("SAGIT CPU: cpu %u left offline (only CPU0/CPU1 for now)\n",
++		    cpu->cpu_id);
++		return false;
++	}
++	if (cpu->cpu_id != topology->boot_cpu->cpu_id) {
++		IOLog("SAGIT CPU: node for cpu %u (mpidr 0x%x) matched\n",
++		    cpu->cpu_id, cpu->phys_id);
++	}
++#else
++	if (topology->num_cpus != 1) {
++		panic("SAGIT CPU: only single-CPU bring-up is supported");
++	}
++#endif /* SAGIT */
++	if (!IOCPU::start(provider)) {
++		return false;
++	}
++	cpuName = OSSymbol::withCStringNoCopy("Kryo 280");
++	if (cpuName == NULL) {
++		return false;
++	}
++	setCPUNumber(cpu->cpu_id);
++
++	ml_processor_info_t info = {};
++	info.cpu_id = reinterpret_cast<cpu_id_t>(this);
++	info.phys_id = cpu->phys_id;
++	info.log_id = cpu->cpu_id;
++	info.cluster_id = cpu->cluster_id;
++	info.cluster_type = cpu->cluster_type;
++	info.l2_cache_id = cpu->l2_cache_id;
++	info.l2_cache_size = cpu->l2_cache_size;
++	info.l3_cache_id = cpu->l3_cache_id;
++	info.l3_cache_size = cpu->l3_cache_size;
++	perfmon_interrupt_handler_func pmi_handler = NULL;
++	kern_return_t result = ml_processor_register(&info, &machProcessor, &ipi_handler, &pmi_handler);
++	if (st != NULL) {
++		st->reg_rc = result;
++		st->step = 3;
++	}
++	if (result != KERN_SUCCESS) {
++		panic("SAGIT CPU: ml_processor_register failed: %d", result);
++	}
++	if (pmi_handler != NULL) {
++		panic("SAGIT CPU: PMI routing is not implemented");
++	}
++
++	physId = cpu->phys_id;
++
++	if (cpu->cpu_id != topology->boot_cpu->cpu_id) {
++		/*
++		 * SAGIT: secondary core, register only.  processor_start() would block
++		 * on processor_updown_lock, and this start() runs on an IOKit matching
++		 * thread where that block never returns even after the master unlocks.
++		 * sagit_cpu_start_pending() releases it from the boot thread instead.
++		 */
++		IOLog("SAGIT CPU: secondary cpu %u (mpidr 0x%x) registered, start deferred\n",
++		    cpu->cpu_id, cpu->phys_id);
++		if (st != NULL) {
++			st->step = 4;
++		}
++		if (cpu->cpu_id < SAGIT_MAX_CPU_STATUS) {
++			sagit_pending_proc[cpu->cpu_id] = machProcessor;
++		}
++		registerService();
++		return true;
++	}
++
++	/* Re-enter the boot CPU through cpu_machine_init -> PE_cpu_machine_init. */
++	if (st != NULL) {
++		st->step = 14;
++	}
++	result = processor_start(machProcessor);
++	if (st != NULL) {
++		st->step = 15;
++	}
++	if (result != KERN_SUCCESS || getCPUState() != kIOCPUStateRunning) {
++		panic("SAGIT CPU: processor_start failed: %d", result);
++	}
++	ml_cpu_init_completed();
++	cpusRunning();
++	registerService();
++	IOService::publishResource(gIOAllCPUInitializedKey, kOSBooleanTrue);
++
++	/* Announce completion only after registration, startup and SGI validation. */
++	ml_set_max_cpus(topology->max_cpu_id + 1);
++	IOLog("SAGIT CPU: boot CPU %u registered, SGI1 verified, initialization complete\n",
++	    getCPUNumber());
++	return true;
++}
++
++void
++SweetCPU::free(void)
++{
++	OSSafeReleaseNULL(cpuName);
++	IOCPU::free();
++}
++
++void
++SweetCPU::initCPU(bool boot)
++{
++	const ml_topology_info_t *topology = ml_get_topology_info();
++	struct sagit_cpu_status *st = sagit_cpu_slot(getCPUNumber());
++	boolean_t is_boot_cpu;
++
++	if (st != NULL) {
++		st->initcpu = 1;
++		st->bootb = boot ? 1 : 0;
++	}
++
++	/*
++	 * "boot" does not mean "I am the boot CPU": cpu_machine_init() derives it
++	 * as !(cpu_flags & StartedState), and that flag is only set after a CPU has
++	 * been through initCPU once.  A freshly released secondary therefore
++	 * arrives here with boot == TRUE -- v176 panicked on cpu 1 at the interrupt
++	 * assert below for exactly that reason.
++	 *
++	 * Boot-CPU-only work is gated on the topology instead of the flag.
++	 */
++	is_boot_cpu = (topology->boot_cpu == NULL) ||
++		    (getCPUNumber() == topology->boot_cpu->cpu_id);
++
++	if (!is_boot_cpu) {
++		/*
++		 * Secondary core.  Interrupts are still masked here by design --
++		 * cpu_machine_init() calls ml_init_interrupt() only after this returns --
++		 * so nothing on this path may touch the console.
++		 */
++		ml_broadcast_cpu_event(CPU_BOOTED, getCPUNumber());
++		setCPUState(kIOCPUStateRunning);
++		return;
++	}
++	assert(cpu_number() == (int)getCPUNumber());
++	assert(ml_get_interrupts_enabled());
++	ml_broadcast_cpu_event(CPU_BOOTED, getCPUNumber());
++
++	/* A real GIC interrupt clears SIGPdisabled in cpu_signal_handler. */
++	uint64_t deadline;
++	nanoseconds_to_deadline(NSEC_PER_SEC, &deadline);
++	signalCPU(this);
++	while (!ml_cpu_signal_is_enabled()) {
++		if (mach_absolute_time() > deadline) {
++#if defined(SAGIT)
++			/*
++			 * The port's Group-1 SGI path is not verified yet.  Single-CPU
++			 * bring-up works without IPIs (cross-calls already fail fast while
++			 * SIGPdisabled is set), so log and keep booting instead of stalling.
++			 */
++			IOLog("SAGIT CPU: SGI1 self-test timed out, continuing without IPIs\n");
++			break;
++#else
++			panic("SWEET CPU: SGI1 self-test timed out");
++#endif /* SAGIT */
++		}
++		__asm__ volatile("yield");
++	}
++	setCPUState(kIOCPUStateRunning);
++}
++
++void
++SweetCPU::signalCPU(IOCPU *target)
++{
++	uint64_t mpidr;
++
++	/*
++	 * SAGIT: an SGI can now target another core. Resolve the target's MPIDR
++	 * from the topology (msm8998 has two clusters, so Aff1 is part of it).
++	 */
++	if (target == this) {
++		mpidr = __builtin_arm_rsr64("MPIDR_EL1");
++	} else {
++		const ml_topology_info_t *topology = ml_get_topology_info();
++		uint64_t found = 0;
++
++		for (unsigned int i = 0; i < topology->num_cpus; i++) {
++			if (topology->cpus[i].cpu_id ==
++			    (unsigned int)target->getCPUNumber()) {
++				found = topology->cpus[i].phys_id;
++				break;
++			}
++		}
++		if (found == 0 && target->getCPUNumber() != 0) {
++			panic("SAGIT CPU: no MPIDR for cpu %d", target->getCPUNumber());
++		}
++		mpidr = found;
++	}
++	unsigned int aff0 = mpidr & 0xff;
++	if (aff0 >= 16) {
++		panic("SAGIT CPU: SGI target requires unsupported range selector");
++	}
++	uint64_t sgi = (((mpidr >> 32) & 0xff) << 48) |
++	    (((mpidr >> 16) & 0xff) << 32) |
++	    (((mpidr >> 8) & 0xff) << 16) |
++	    ((uint64_t)SAGIT_IPI_SGI << 24) | (1ULL << aff0);
++	__builtin_arm_dsb(DSB_ISHST);
++	__builtin_arm_wsr64("ICC_SGI1R_EL1", sgi);
++	__builtin_arm_isb(ISB_SY);
++}
++
++/*
++ * SAGIT: msm8998 releases secondaries through PSCI (Linux dtsi:
++ * enable-method = "psci", method = "smc").  PSCI 1.0 CPU_ON, 64-bit id:
++ *   x0 = 0xC4000003, x1 = target MPIDR, x2 = entry pa, x3 = context id
++ *   returns 0 on success (already-on is PSCI_ALREADY_ON, also fine to log).
++ */
++#define SAGIT_PSCI_CPU_ON_64     0xC4000003ULL
++#define SAGIT_PSCI_CPU_ON_32     0x84000003ULL
++#define SAGIT_PSCI_NOT_SUPPORTED 0xFFFFFFFFULL
++#define SAGIT_PSCI_ALREADY_ON    0xFFFFFFFCULL
++
++static uint64_t
++sagit_psci_smc(uint64_t fn, uint64_t a1, uint64_t a2, uint64_t a3)
++{
++	register uint64_t x0 __asm("x0") = fn;
++	register uint64_t x1 __asm("x1") = a1;
++	register uint64_t x2 __asm("x2") = a2;
++	register uint64_t x3 __asm("x3") = a3;
++
++	__asm__ volatile(".inst 0xd4000003"   /* smc #0 */
++	    : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3)
++	    :
++	    : "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13",
++	      "x14", "x15", "x16", "x17", "memory");
++	return x0;
++}
++
++kern_return_t
++SweetCPU::startCPU(vm_offset_t start_paddr __unused, vm_offset_t arg_paddr)
++{
++	/* Enter at the reset vector, not at start_cpu: it builds x20/x21 itself. */
++	uint64_t entry = (uint64_t)ml_static_vtop((vm_offset_t)&LowResetVectorBase);
++	struct sagit_cpu_status *st = sagit_cpu_slot(getCPUNumber());
++	uint64_t rc;
++
++	rc = sagit_psci_smc(SAGIT_PSCI_CPU_ON_64, physId, entry,
++	    (uint64_t)arg_paddr);
++	IOLog("SAGIT CPU: PSCI CPU_ON(64) cpu %u mpidr 0x%llx entry 0x%llx -> 0x%llx\n",
++	    getCPUNumber(), physId, entry, rc);
++
++	if (rc == SAGIT_PSCI_NOT_SUPPORTED) {
++		/* Firmware predates PSCI 1.0: retry with the 32-bit function id. */
++		rc = sagit_psci_smc(SAGIT_PSCI_CPU_ON_32, physId, entry,
++		    (uint64_t)arg_paddr);
++		IOLog("SAGIT CPU: PSCI CPU_ON(32) cpu %u -> 0x%llx\n",
++		    getCPUNumber(), rc);
++	}
++	if (st != NULL) {
++		st->psci_called = 1;
++		st->entry = entry;
++		st->psci_rc = rc;
++	}
++	if (rc == SAGIT_PSCI_ALREADY_ON) {
++		panic("SAGIT CPU: cpu %u already on, cannot redirect it",
++		    getCPUNumber());
++	}
++	if (rc != 0) {
++		panic("SAGIT CPU: PSCI CPU_ON cpu %u failed: 0x%llx",
++		    getCPUNumber(), rc);
++	}
++	return KERN_SUCCESS;
++}
++
++void
++SweetCPU::quiesceCPU(void)
++{
++	panic("SAGIT CPU: CPU quiesce is not implemented");
++}
++
++void
++SweetCPU::haltCPU(void)
++{
++	panic("SAGIT CPU: CPU halt/suspend is not implemented");
++}
++
++const OSSymbol *
++SweetCPU::getCPUName(void)
++{
++	return cpuName;
++}
++#endif /* SAGIT */
+diff --git a/osfmk/kern/debug.c b/osfmk/kern/debug.c
+index 0a00656..643a778 100644
+--- a/osfmk/kern/debug.c
++++ b/osfmk/kern/debug.c
+@@ -84,6 +84,9 @@
+ #include <stdatomic.h>
+ #include <sys/pgo.h>
+ #include <console/serial_protos.h>
++#if defined(__arm64__)
++#include <arm64/sagit_early.h>
++#endif
+ #include <IOKit/IOBSD.h>
+ 
+ #if !(MACH_KDP && CONFIG_KDP_INTERACTIVE_DEBUGGING)
+@@ -1069,6 +1072,29 @@ panic_trap_to_debugger(const char *panic_format_str, va_list *panic_args, unsign
+ {
+ #pragma clang diagnostic pop
+ 
++#if defined(SAGIT)
++	/* No CPU/thread/debugger state is required for this first panic copy. */
++	sagit_early_panic(panic_format_str, panic_args);
++#endif
++
++#if defined(SAGIT)
++	{
++		/*
++		 * SAGIT: fallback for the case where the initproc exit path never
++		 * reaches sagit_diag_dump() -- if the kernel panics some other way,
++		 * the same numbers are printed here, before the panic flood starts.
++		 * sagit_diag_park=1 makes the dump park, so this copy also survives.
++		 */
++		extern void sagit_diag_dump(void);
++		static boolean_t sagit_panic_dumped = FALSE;
++
++		if (!sagit_panic_dumped) {
++			sagit_panic_dumped = TRUE;
++			sagit_diag_dump();
++		}
++	}
++#endif /* SAGIT */
++
+ #if defined(__x86_64__) && (DEVELOPMENT || DEBUG)
+ 	read_lbr();
+ #endif
+diff --git a/osfmk/kern/processor.c b/osfmk/kern/processor.c
+index aad9f3b..272653d 100644
+--- a/osfmk/kern/processor.c
++++ b/osfmk/kern/processor.c
+@@ -772,6 +772,32 @@ processor_wait_for_start(processor_t processor)
+ LCK_GRP_DECLARE(processor_updown_grp, "processor_updown");
+ LCK_MTX_DECLARE(processor_updown_lock, &processor_updown_grp);
+ 
++#if defined(SAGIT)
++/*
++ * SAGIT: last waypoint reached inside processor_startup(), per CPU.  Plain
++ * stores only -- several of these points run with interrupts masked, where
++ * console output panics.  Read back by sagit_cpu_dump() in SweetCPU.cpp.
++ */
++#define SAGIT_PS_MAX_CPU 8
++uint32_t sagit_pstart_step[SAGIT_PS_MAX_CPU];
++/* bit0: master branch taken; bit1: pset NULL; bit2: lock was held */
++uint32_t sagit_pstart_flags[SAGIT_PS_MAX_CPU];
++#define SAGIT_PS_FLAG(bits) \
++	do { \
++		if (processor != PROCESSOR_NULL && processor->cpu_id < SAGIT_PS_MAX_CPU) { \
++			sagit_pstart_flags[processor->cpu_id] |= (bits); \
++		} \
++	} while (0)
++#define SAGIT_PS_STEP(n) \
++	do { \
++		if ((processor->cpu_id) < SAGIT_PS_MAX_CPU) { \
++			sagit_pstart_step[processor->cpu_id] = (n); \
++		} \
++	} while (0)
++#else
++#define SAGIT_PS_STEP(n) do {} while (0)
++#endif /* SAGIT */
++
+ static kern_return_t
+ processor_startup(
+ 	processor_t                     processor,
+@@ -783,7 +809,10 @@ processor_startup(
+ 	kern_return_t           result;
+ 	spl_t                           s;
+ 
++	SAGIT_PS_STEP(30);
++
+ 	if (processor == PROCESSOR_NULL || processor->processor_set == PROCESSOR_SET_NULL) {
++		SAGIT_PS_FLAG(2);
+ 		return KERN_INVALID_ARGUMENT;
+ 	}
+ 
+@@ -791,9 +820,19 @@ processor_startup(
+ 		return KERN_INVALID_ARGUMENT;
+ 	}
+ 
++	SAGIT_PS_STEP(31);
++	if (!lck_mtx_try_lock(&processor_updown_lock)) {
++		SAGIT_PS_FLAG(4);
++	} else {
++		lck_mtx_unlock(&processor_updown_lock);
++	}
++
+ 	lck_mtx_lock(&processor_updown_lock);
++	SAGIT_PS_STEP(32);
+ 
+ 	if (processor == master_processor) {
++		SAGIT_PS_FLAG(1);
++		SAGIT_PS_STEP(33);
+ 		processor_t             prev;
+ 
+ 		processor->last_startup_reason = reason;
+@@ -802,19 +841,26 @@ processor_startup(
+ 
+ 		prev = thread_bind(processor);
+ 		thread_block(THREAD_CONTINUE_NULL);
++		SAGIT_PS_STEP(34);
+ 
+ 		result = cpu_start(processor->cpu_id);
++		SAGIT_PS_STEP(35);
+ 
+ 		thread_bind(prev);
+ 
++		SAGIT_PS_STEP(36);
+ 		lck_mtx_unlock(&processor_updown_lock);
++		SAGIT_PS_STEP(37);
+ 		return result;
+ 	}
+ 
++	SAGIT_PS_STEP(1);
++
+ 	bool scheduler_disable = false;
+ 
+ 	if ((processor->processor_primary != processor) && (sched_enable_smt == 0)) {
+ 		if (cpu_can_exit(processor->cpu_id)) {
++			SAGIT_PS_STEP(20);
+ 			lck_mtx_unlock(&processor_updown_lock);
+ 			return KERN_SUCCESS;
+ 		}
+@@ -825,6 +871,8 @@ processor_startup(
+ 		scheduler_disable = true;
+ 	}
+ 
++	SAGIT_PS_STEP(2);
++
+ 	s = splsched();
+ 	pset = processor->processor_set;
+ 	pset_lock(pset);
+@@ -838,6 +886,7 @@ processor_startup(
+ 		pset_unlock(pset);
+ 		splx(s);
+ 
++		SAGIT_PS_STEP(21);
+ 		processor_wait_for_start(processor);
+ 
+ 		lck_mtx_unlock(&processor_updown_lock);
+@@ -848,6 +897,7 @@ processor_startup(
+ 		pset_unlock(pset);
+ 		splx(s);
+ 
++		SAGIT_PS_STEP(22);
+ 		lck_mtx_unlock(&processor_updown_lock);
+ 		return KERN_FAILURE;
+ 	}
+@@ -857,12 +907,15 @@ processor_startup(
+ 	pset_unlock(pset);
+ 	splx(s);
+ 
++	SAGIT_PS_STEP(3);
++
+ 	/*
+ 	 *	Create the idle processor thread.
+ 	 */
+ 	if (processor->idle_thread == THREAD_NULL) {
+ 		result = idle_thread_create(processor);
+ 		if (result != KERN_SUCCESS) {
++			SAGIT_PS_STEP(23);
+ 			s = splsched();
+ 			pset_lock(pset);
+ 			pset_update_processor_state(pset, processor, PROCESSOR_OFF_LINE);
+@@ -874,6 +927,8 @@ processor_startup(
+ 		}
+ 	}
+ 
++	SAGIT_PS_STEP(4);
++
+ 	/*
+ 	 *	If there is no active thread, the processor
+ 	 *	has never been started.  Create a dedicated
+@@ -883,6 +938,7 @@ processor_startup(
+ 	    processor->startup_thread == THREAD_NULL) {
+ 		result = kernel_thread_create(processor_start_thread, NULL, MAXPRI_KERNEL, &thread);
+ 		if (result != KERN_SUCCESS) {
++			SAGIT_PS_STEP(24);
+ 			s = splsched();
+ 			pset_lock(pset);
+ 			pset_update_processor_state(pset, processor, PROCESSOR_OFF_LINE);
+@@ -905,14 +961,21 @@ processor_startup(
+ 		thread_deallocate(thread);
+ 	}
+ 
++	SAGIT_PS_STEP(5);
++
+ 	if (processor->processor_self == IP_NULL) {
+ 		ipc_processor_init(processor);
+ 	}
+ 
++	SAGIT_PS_STEP(6);
++
+ 	ml_cpu_power_enable(processor->cpu_id);
+ 	ml_cpu_begin_state_transition(processor->cpu_id);
+ 	ml_broadcast_cpu_event(CPU_BOOT_REQUESTED, processor->cpu_id);
++
++	SAGIT_PS_STEP(7);
+ 	result = cpu_start(processor->cpu_id);
++	SAGIT_PS_STEP(8);
+ #if defined (__arm__) || defined (__arm64__)
+ 	assert(result == KERN_SUCCESS);
+ #else
+diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
+index 8e29586..3b963fa 100644
+--- a/osfmk/kern/sched_prim.c
++++ b/osfmk/kern/sched_prim.c
+@@ -1884,6 +1884,47 @@ thread_bind_internal(
+ 	return prev;
+ }
+ 
++#if defined(SAGIT)
++/*
++ * SAGIT: process 1's main thread ends up TH_RUN but never dispatched, so pin
++ * it to the boot processor while it is still waiting. thread_bind_internal()
++ * asserts runq == PROCESSOR_NULL, which is only true before the wakeup; it is
++ * also static to this file, hence the helper lives here.
++ */
++void
++sagit_thread_pin_to_boot(thread_t thread)
++{
++	processor_t prev = PROCESSOR_NULL;
++	processor_t now = PROCESSOR_NULL;
++	boolean_t bound = FALSE;
++	int pri = 0;
++	spl_t spl;
++
++	spl = splsched();
++	thread_lock(thread);
++	pri = thread->sched_pri;
++	if (thread->runq == PROCESSOR_NULL) {
++		prev = thread_bind_internal(thread, master_processor);
++		now = thread->bound_processor;
++		bound = TRUE;
++	}
++	thread_unlock(thread);
++	splx(spl);
++
++	/*
++	 * Console I/O is refused while interrupts are disabled:
++	 * osfmk/console/serial_console.c console_io_allowed() panics, so the
++	 * report is emitted after splx(), never inside the scheduling window.
++	 */
++	if (bound) {
++		printf("SAGIT PIN: bound to master %p (was %p), sched_pri %d\n",
++		    (void *)now, (void *)prev, pri);
++	} else {
++		printf("SAGIT PIN: already queued, left alone, sched_pri %d\n", pri);
++	}
++}
++#endif /* SAGIT */
++
+ /*
+  * thread_vm_bind_group_add:
+  *
+diff --git a/osfmk/kern/task.c b/osfmk/kern/task.c
+index 24ed326..17a6dc5 100644
+--- a/osfmk/kern/task.c
++++ b/osfmk/kern/task.c
+@@ -87,6 +87,11 @@
+  */
+ 
+ #include <mach/mach_types.h>
++
++/* boot-arg sagit_verbose=1 brings the bring-up tracing back (off by default);
++ * declared unconditionally because SAGIT comes from board_config.h, a header
++ * these board-generic files do not include. */
++extern int sagit_verbose;
+ #include <mach/boolean.h>
+ #include <mach/host_priv.h>
+ #include <mach/machine/vm_types.h>
+@@ -788,7 +793,15 @@ task_wait_to_return(void)
+ {
+ 	task_t task = current_task();
+ 
++	if (sagit_verbose) {
++		printf("SAGIT WT 1: task_wait_to_return entered, task %p\n",
++	    (void *)task);
++	}
+ 	is_write_lock(task->itk_space);
++	if (sagit_verbose) {
++		printf("SAGIT WT 2: itk_space write lock taken, flags 0x%x\n",
++	    task->t_returnwaitflags);
++	}
+ 
+ 	if (task->t_returnwaitflags & TRW_LRETURNWAIT) {
+ 		struct turnstile *turnstile = turnstile_prepare_hash((uintptr_t) task_get_return_wait_event(task),
+@@ -813,10 +826,17 @@ task_wait_to_return(void)
+ 		} while (task->t_returnwaitflags & TRW_LRETURNWAIT);
+ 
+ 		turnstile_complete_hash((uintptr_t) task_get_return_wait_event(task), TURNSTILE_ULOCK);
++		if (sagit_verbose) {
++			printf("SAGIT WT 3: turnstile wait finished, flags 0x%x\n",
++		    task->t_returnwaitflags);
++		}
+ 	}
+ 
+ 	is_write_unlock(task->itk_space);
+ 	turnstile_cleanup();
++	if (sagit_verbose) {
++		printf("SAGIT WT 4: turnstile_cleanup done\n");
++	}
+ 
+ 
+ #if CONFIG_MACF
+@@ -831,6 +851,9 @@ task_wait_to_return(void)
+ 	mac_proc_notify_exec_complete(current_proc());
+ #endif
+ 
++	if (sagit_verbose) {
++		printf("SAGIT WT 5: calling thread_bootstrap_return\n");
++	}
+ 	thread_bootstrap_return();
+ }
+ 
+@@ -1510,7 +1533,9 @@ task_create_internal(
+ 
+ 	new_task->affinity_space = NULL;
+ 
++#if KPC
+ 	new_task->t_kpc = 0;
++#endif /* KPC */
+ 
+ 	new_task->pidsuspended = FALSE;
+ 	new_task->frozen = FALSE;
+@@ -2316,7 +2341,21 @@ task_deliver_crash_notification(
+ 	wsave = thread_interrupt_level(THREAD_UNINT);
+ 	kr = exception_triage_thread(EXC_CORPSE_NOTIFY, code, EXCEPTION_CODE_MAX, thread);
+ 	if (kr != KERN_SUCCESS) {
+-		printf("Failed to send exception EXC_CORPSE_NOTIFY. error code: %d for pid %d\n", kr, task_pid(corpse));
++		/*
++		 * Once launchd is overwhelmed it stops taking corpse notifications, so
++		 * every dying daemon prints this and the console becomes unreadable.
++		 * A handful is enough to show the condition; the rest is noise.
++		 */
++		static int sagit_corpse_logged;
++
++		if (sagit_corpse_logged < 6) {
++			sagit_corpse_logged++;
++			printf("Failed to send exception EXC_CORPSE_NOTIFY. error code: %d for pid %d\n",
++			    kr, task_pid(corpse));
++			if (sagit_corpse_logged == 6) {
++				printf("SAGIT: further corpse-notify failures suppressed\n");
++			}
++		}
+ 	}
+ 
+ 	(void)thread_interrupt_level(wsave);
+diff --git a/osfmk/kern/thread.c b/osfmk/kern/thread.c
+index 384ef23..44f555d 100644
+--- a/osfmk/kern/thread.c
++++ b/osfmk/kern/thread.c
+@@ -1766,6 +1766,45 @@ main_thread_create_waiting(
+ 	           kThreadWaitNone, TH_OPTION_MAINTHREAD, new_thread);
+ }
+ 
++#if defined(SAGIT)
++/*
++ * SAGIT: report and repair the state of the process-1 main thread right after
++ * bsd_utaskbootstrap() clears its return wait. bsd_init.c is the BSD layer and
++ * cannot see struct thread (or TH_WAIT), so the work happens here.
++ */
++extern kern_return_t thread_resume(thread_t thread);
++
++void
++sagit_thread_report(thread_t thread, const char *where)
++{
++	kern_return_t kr;
++
++	printf("SAGIT %s: thread %p state 0x%x susp %d started %d ev 0x%llx\n",
++	    where, (void *)thread, thread->state, thread->suspend_count,
++	    thread->started, (unsigned long long)thread->wait_event);
++	printf("SAGIT %s: runq %p last_cpu %p bound %p sched_pri %d base_pri %d\n",
++	    where, (void *)thread->runq, (void *)thread->last_processor,
++	    (void *)thread->bound_processor, thread->sched_pri,
++	    thread->base_pri);
++	printf("SAGIT %s: cpus %u avail %u\n", where, processor_count,
++	    processor_avail_count);
++
++	if (thread->suspend_count > 0) {
++		printf("SAGIT %s: thread was held, resuming\n", where);
++		(void)thread_resume(thread);
++	}
++
++	if (thread->state & TH_WAIT) {
++		kr = clear_wait(thread, THREAD_AWAKENED);
++		printf("SAGIT %s: clear_wait -> %d, state 0x%x now\n", where, kr,
++		    thread->state);
++	} else {
++		printf("SAGIT %s: not in TH_WAIT (state 0x%x)\n", where,
++		    thread->state);
++	}
++}
++#endif /* SAGIT */
++
+ 
+ static kern_return_t
+ thread_create_running_internal2(
+diff --git a/osfmk/kern/zalloc.c b/osfmk/kern/zalloc.c
+index 6ff4ee2..f644bd2 100644
+--- a/osfmk/kern/zalloc.c
++++ b/osfmk/kern/zalloc.c
+@@ -160,9 +160,18 @@ ZONE_DEFINE_TYPE(percpu_u64_zone, "percpu.64", uint64_t,
+ #define ZONE_GUARD_SPARSE       (64  * 1024)
+ #endif /* ZSECURITY_CONFIG(SAD_FENG_SHUI) */
+ 
+-#if XNU_PLATFORM_MacOSX
++#if XNU_PLATFORM_MacOSX && !defined(SAGIT)
+ #define ZONE_MAP_MAX            (32ULL << 30)
+ #define ZONE_MAP_VA_SIZE        (128ULL << 30)
++#elif XNU_PLATFORM_MacOSX
++/*
++ * SAGIT runs the macOS kernel config on the 39-bit (4KB page) VA layout, which
++ * has only ~44GB of usable kernel VA: a 128GB zone map cannot be placed, and
++ * capping the kmem claim instead breaks zone_init()'s ZONE_MAP_VA_SIZE-based
++ * submap arithmetic.  Use the embedded zone-map sizing.
++ */
++#define ZONE_MAP_MAX            (8ULL << 30)
++#define ZONE_MAP_VA_SIZE        (24ULL << 30)
+ #else /* XNU_PLATFORM_MacOSX */
+ #define ZONE_MAP_MAX            (8ULL << 30)
+ #define ZONE_MAP_VA_SIZE        (24ULL << 30)

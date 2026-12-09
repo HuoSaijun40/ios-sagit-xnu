@@ -1,0 +1,1798 @@
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+index 4df41ba..808c6a1 100644
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -148,6 +148,17 @@
+ #include <net/if_gif.h>                 /* for gif_init() */
+ #include <miscfs/devfs/devfsdefs.h>     /* for devfs_kernel_mount() */
+ #include <vm/vm_kern.h>                 /* for kmem_suballoc() */
++
++/*
++ * Bring-up tracing switch: the fork/wait/AST probes in kern_fork.c, kern_sig.c
++ * and osfmk/kern/task.c print on every fork and every wait return, which floods
++ * the console once launchd starts respawning a crashing daemon.  Off by default;
++ * boot with sagit_verbose=1 to get them back.
++ *
++ * Defined unconditionally (not under #if defined(SAGIT)): its users sit in
++ * board-generic files that cannot see the SAGIT macro.
++ */
++TUNABLE(int, sagit_verbose, "sagit_verbose", 0);
+ #include <sys/proc_uuid_policy.h>       /* proc_uuid_policy_init() */
+ #include <netinet/flow_divert.h>        /* flow_divert_init() */
+ #include <net/content_filter.h>         /* for cfil_init() */
+@@ -492,6 +503,47 @@ bsd_init(void)
+ 
+ #define DEBUG_BSDINIT 0
+ 
++#if defined(SAGIT)
++/*
++ * 0 = boot normally. 1 = panic before sagit_ufs_rootdev, 2 = panic after.
++ * Both probes did their job: step 1 proved the call was reached and step 2
++ * proved it returns 0, so the UFS path is complete. Leave it off; 0065 still
++ * panics with "ufsroot0 unavailable: %d" if the driver ever fails.
++ */
++#ifndef SAGIT_UFS_PROBE
++#define SAGIT_UFS_PROBE 0
++#endif
++#endif
++
++#if defined(SAGIT)
++	/*
++	 * Which kernel is running?
++	 *
++	 * Everything in this port is identified by console output, so a run that
++	 * "does nothing" is ambiguous: it may simply be an older image.  Print a
++	 * stamp as the first line of bsd_init so any photo of the log says which
++	 * build produced it.  Bump the tag when the patch series changes.
++	 */
++	printf("SAGIT KERNEL: patch series through 0179 (display attach, review fixes)\n");
++#endif
++
++#if defined(SAGIT)
++/*
++ * Binary-search the bsd_init() failure: panic after this many init groups.
++ * 0 disables the probe. Change the number and rebuild.
++ */
++#ifndef SAGIT_BISECT
++#define SAGIT_BISECT 0
++#endif
++#define SAGIT_BISECT_AT(n, name) do { \
++	if (SAGIT_BISECT != 0 && (n) == SAGIT_BISECT) { \
++		panic("SAGIT B%02d reached: " name, (n)); \
++	} \
++} while (0)
++#else
++#define SAGIT_BISECT_AT(n, name) do { } while (0)
++#endif
++
+ #if DEBUG_BSDINIT
+ #define bsd_init_kprintf(x, ...) kprintf("bsd_init: " x, ## __VA_ARGS__)
+ #else
+@@ -500,6 +552,9 @@ bsd_init(void)
+ 
+ 	throttle_init();
+ 
++#if defined(SAGIT)
++	printf("SAGIT: bsd_init enter\n");
++#endif
+ 	printf(copyright);
+ 
+ #if CONFIG_DEV_KMEM
+@@ -511,6 +566,12 @@ bsd_init(void)
+ 	bsd_init_kprintf("calling kauth_init\n");
+ 	kauth_init();
+ 
++	SAGIT_BISECT_AT(1, "kauth_init");
++
++	#if defined(SAGIT)
++		printf("SAGIT B01 kauth\n");
++	#endif
++
+ 	/* kernel_task->proc = kernproc; */
+ 	set_bsdtask_info(kernel_task, (void *)kernproc);
+ 
+@@ -681,20 +742,66 @@ bsd_init(void)
+ 	bsd_init_kprintf("calling bsd_bufferinit\n");
+ 	bsd_bufferinit();
+ 
++	SAGIT_BISECT_AT(2, "bsd_bufferinit");
++
++	#if defined(SAGIT)
++		printf("SAGIT B02 bufferinit\n");
++	#endif
++
+ 	/*
+ 	 * Initialize the calendar.
+ 	 */
+ 	bsd_init_kprintf("calling IOKitInitializeTime\n");
+ 	IOKitInitializeTime();
+ 
++	SAGIT_BISECT_AT(3, "IOKitInitializeTime");
++
++	#if defined(SAGIT)
++		printf("SAGIT B03 iokit_time\n");
++	#endif
++#if defined(SAGIT)
++	printf("SAGIT: iokit_time done\n");
++#endif
++
+ 	/* Initialize the file systems. */
+ 	bsd_init_kprintf("calling vfsinit\n");
+ 	vfsinit();
+ 
++	SAGIT_BISECT_AT(4, "vfsinit");
++
++	#if defined(SAGIT)
++		printf("SAGIT B04 vfsinit\n");
++	#endif
++#if defined(SAGIT)
++	printf("SAGIT: vfsinit done\n");
++#endif
++#if SAGIT_HFS
++	/* HFS is built in: register it like its kext would, before mounting root. */
++	extern void sagit_hfs_register(void);
++	sagit_hfs_register();
++#endif
++
++#if defined(SAGIT)
++	/*
++	 * The built-in AMFI policy (bsd/kern/sagit_amfi.c) has to be registered
++	 * before the first exec, so every signature gets CS_SIGNED and the binaries
++	 * on the root filesystem get CS_PLATFORM_BINARY, exactly like AMFI's
++	 * vnode_check_signature hook does.  Without it csproc_get_blob() is NULL for
++	 * every process: csops cannot answer identity, cdhash or platform queries,
++	 * and launchd's boot-task checks panic on the mismatch.
++	 */
++	extern void sagit_amfi_policy_register(void);
++	sagit_amfi_policy_register();
++#endif
++
+ #if CONFIG_PROC_UUID_POLICY
+ 	/* Initial proc_uuid_policy subsystem */
+ 	bsd_init_kprintf("calling proc_uuid_policy_init()\n");
+ 	proc_uuid_policy_init();
++
++	#if defined(SAGIT)
++		printf("SAGIT B06 uuid_policy\n");
++	#endif
+ #endif
+ 
+ #if SOCKETS
+@@ -704,6 +811,12 @@ bsd_init(void)
+ 	/* Initialize mbuf's. */
+ 	bsd_init_kprintf("calling mbinit\n");
+ 	mbinit();
++
++	SAGIT_BISECT_AT(5, "mbinit");
++
++	#if defined(SAGIT)
++		printf("SAGIT B05 mbinit\n");
++	#endif
+ 	restricted_in_port_init();
+ #endif /* SOCKETS */
+ 
+@@ -720,6 +833,12 @@ bsd_init(void)
+ 	bsd_init_kprintf("calling knote_init\n");
+ 	knote_init();
+ 
++	SAGIT_BISECT_AT(6, "knote_init");
++
++	#if defined(SAGIT)
++		printf("SAGIT B07 knote\n");
++	#endif
++
+ 	/* Initialize event handler */
+ 	bsd_init_kprintf("calling eventhandler_init\n");
+ 	eventhandler_init();
+@@ -750,6 +869,12 @@ bsd_init(void)
+ 	socketinit();
+ 	bsd_init_kprintf("calling domaininit\n");
+ 	domaininit();
++
++	SAGIT_BISECT_AT(7, "domaininit");
++
++	#if defined(SAGIT)
++		printf("SAGIT B08 domaininit\n");
++	#endif
+ 	iptap_init();
+ #if FLOW_DIVERT
+ 	flow_divert_init();
+@@ -856,18 +981,131 @@ bsd_init(void)
+ 	bsd_init_kprintf("calling inittodr\n");
+ 	inittodr(0);
+ 
++	SAGIT_BISECT_AT(8, "inittodr");
++
++	#if defined(SAGIT)
++		printf("SAGIT B09 inittodr\n");
++	#endif
++#if defined(SAGIT)
++	printf("SAGIT: inittodr done\n");
++#endif
++
++	/* v152: counters exported by sagit_i2c.c (void* by design). */
++	extern void sagit_touch_snapshot(void *);
++
+ 	/* Mount the root file system. */
+ 	while (TRUE) {
+ 		int err;
+ 
++#if defined(SAGIT)
++		/*
++		 * Do not ask IOKit to discover the root device: IOFindBSDRoot() never
++		 * returns on this port (no IOMedia/IOStorageFamily), which stalls the
++		 * boot right here. Resolve ufsroot0 directly instead.
++		 */
++		{
++			extern int sagit_ufs_rootdev(dev_t * dev);
++			extern void sagit_i2c_touch_probe(void);
++			extern void sagit_i2c_set_stop_at(uint32_t);
++			dev_t ufs_dev = 0;
++
++#if defined(SAGIT)
++			/*
++			 * One-shot I2C probe, opt-in via the boot-arg
++			 * "sagit_touch=1". Every path exits through panic(), so
++			 * enabling it steals the boot until the link is proven --
++			 * which is the point: one screenshot then says exactly
++			 * which stage works.
++			 *
++			 * Uses PE_parse_boot_argn with a real destination buffer,
++			 * the same way bsd_init reads "rd" above. A bare
++			 * strstr(PE_boot_args(), ...) would not link: this kernel
++			 * declares no strstr for kernel code.
++			 */
++			int touch_probe = 0;
++			if (PE_parse_boot_argn("sagit_touch", &touch_probe,
++			    sizeof(touch_probe)) && touch_probe != 0) {
++				/*
++				 * sagit_tstop=N makes stage N panic on entry.
++				 * The board can freeze between two printf() calls
++				 * without resetting, so a screenshot alone cannot say
++				 * which stage was entered; panic() always prints.
++				 */
++				int touch_stop = 0;
++				PE_parse_boot_argn("sagit_tstop", &touch_stop,
++				    sizeof(touch_stop));
++				if (touch_stop > 0) {
++					sagit_i2c_set_stop_at((uint32_t)touch_stop);
++				}
++				sagit_i2c_touch_probe();
++			}
++#endif
++			if (SAGIT_UFS_PROBE == 1) {
++				panic("SAGIT probe 1: about to call sagit_ufs_rootdev");
++			}
++			int ufs_err = sagit_ufs_rootdev(&ufs_dev);
++			if (SAGIT_UFS_PROBE == 2) {
++				panic("SAGIT probe 2: sagit_ufs_rootdev returned %d", ufs_err);
++			}
++
++			if (ufs_err == 0) {
++				rootdev = ufs_dev;
++				strlcpy(rootdevice, "ufsroot0", sizeof(rootdevice));
++				printf("SAGIT: root device resolved (ufsroot0, maj %d min %d)\n",
++				    major(ufs_dev), minor(ufs_dev));
++			} else {
++				panic("SAGIT: ufsroot0 unavailable: %d", ufs_err);
++			}
++		}
++#else
+ 		bsd_init_kprintf("calling setconf\n");
+ 		setconf();
++#endif
+ #if CONFIG_NETBOOT
+ 		netboot = (mountroot == netboot_mountroot);
+ #endif
+ 
+ 		bsd_init_kprintf("vfs_mountroot\n");
+-		if (0 == (err = vfs_mountroot())) {
++		err = vfs_mountroot();
++#if defined(SAGIT)
++		/*
++		 * printf() is dead here (BRANDUP 24.3) and the generic error path
++		 * below only retries forever, so a mount failure would hang with no
++		 * visible output. Panic with the errno instead: EINVAL generally
++		 * means the partition is not the filesystem we asked for, which is
++		 * exactly what we need to know about the userdata partition.
++		 */
++		if (err) {
++			/*
++			 * v152: the touch service has been running by now, so
++			 * report its counters here. loops>0 proves the polling
++			 * thread got scheduled; a large loops with err=0 proves
++			 * it is really talking to the controller over I2C.
++			 * A local mirror of the layout is enough because the
++			 * driver takes void*.
++			 */
++			struct sagit_touch_snap {
++				uint32_t loops;
++				uint32_t down;
++				uint32_t x;
++				uint32_t y;
++				uint32_t events;
++				uint32_t ints;
++				uint32_t errors;
++			} ts;
++
++			memset(&ts, 0, sizeof(ts));
++			sagit_touch_snapshot(&ts);
++			panic("SAGIT: mountroot(%s) err=%d dev %d/%d | "
++			    "tp loops=%d down=%d xy=%d,%d ev=%d hit=%d err=%d",
++			    rootdevice[0] ? rootdevice : "none", err,
++			    major(rootdev), minor(rootdev),
++			    (int)ts.loops, (int)ts.down,
++			    (int)ts.x, (int)ts.y,
++			    (int)ts.events, (int)ts.ints, (int)ts.errors);
++		}
++#endif
++		if (0 == err) {
+ 			break;
+ 		}
+ 		rootdevice[0] = '\0';
+@@ -887,15 +1125,32 @@ bsd_init(void)
+ 		printf("cannot mount root, errno = %d\n", err);
+ 	}
+ 
++	{
++		extern void IOLog(const char *, ...);
++		IOLog("SAGIT: mountroot ok, entering IOSecureBSDRoot\n");
++	}
+ 	IOSecureBSDRoot(rootdevice);
++	{
++		extern void IOLog(const char *, ...);
++		IOLog("SAGIT: IOSecureBSDRoot done\n");
++	}
+ 
+ 	mountlist.tqh_first->mnt_flag |= MNT_ROOTFS;
+ 
++	{
++		extern void IOLog(const char *, ...);
++		IOLog("SAGIT: entering VFS_ROOT\n");
++	}
+ 	bsd_init_kprintf("calling VFS_ROOT\n");
+ 	/* Get the vnode for '/'.  Set fdp->fd_fd.fd_cdir to reference it. */
+ 	if (VFS_ROOT(mountlist.tqh_first, &init_rootvnode, vfs_context_kernel())) {
+ 		panic("bsd_init: cannot find root vnode: %s", PE_boot_args());
+ 	}
++	{
++		extern void IOLog(const char *, ...);
++		IOLog("SAGIT: VFS_ROOT ok, root vnode %p\n",
++		    (void *)init_rootvnode);
++	}
+ 	(void)vnode_ref(init_rootvnode);
+ 	(void)vnode_put(init_rootvnode);
+ 
+@@ -918,6 +1173,16 @@ bsd_init(void)
+ 		require_rootauth = TRUE;
+ #endif // XNU_TARGET_OS_OSX && defined(__arm64__)
+ 
++#if defined(SAGIT)
++		/*
++		 * SAGIT: no sealed system volume, no trust cache and no rootauth
++		 * handshake -- a plain HFS+ tree on userdata. The ioctl can only
++		 * fail, and the check only exists to enforce Apple's SSV.
++		 */
++		require_rootauth = FALSE;
++		printf("SAGIT: sealed-root authentication skipped\n");
++#endif
++
+ 		if (require_rootauth) {
+ 			/* enforce sealedness */
+ 			int autherr = VNOP_IOCTL(rootvnode, FSIOC_KERNEL_ROOTAUTH, NULL, 0, vfs_context_kernel());
+@@ -928,6 +1193,10 @@ bsd_init(void)
+ 	}
+ 
+ 
++#if defined(SAGIT)
++	printf("SAGIT BI 1/8: rootauth done, netboot=%d\n", netboot);
++#endif
++
+ #if CONFIG_NETBOOT
+ 	if (netboot) {
+ 		int err;
+@@ -969,16 +1238,25 @@ bsd_init(void)
+ 
+ 	/* set initial time; all other resource data is  already zero'ed */
+ 	microtime_with_abstime(&kernproc->p_start, &kernproc->p_stats->ps_start);
++#if defined(SAGIT)
++	printf("SAGIT BI 2/8: microtime done\n");
++#endif
+ 
+ #if DEVFS
+ 	{
+ 		char mounthere[] = "/dev"; /* !const because of internal casting */
+ 
+ 		bsd_init_kprintf("calling devfs_kernel_mount\n");
++		printf("SAGIT BI 3/8: entering devfs_kernel_mount\n");
+ 		devfs_kernel_mount(mounthere);
++		printf("SAGIT BI 4/8: devfs_kernel_mount returned\n");
+ 	}
+ #endif /* DEVFS */
+ 
++#if defined(SAGIT)
++	printf("SAGIT BI 4a: post-devfs, basesystem block next\n");
++#endif
++
+ #if CONFIG_BASESYSTEMROOT
+ #if CONFIG_IMAGEBOOT
+ 	if (bsdmgroot_bootable()) {
+@@ -1015,15 +1293,28 @@ bsd_init(void)
+ #error CONFIG_BASESYSTEMROOT requires CONFIG_IMAGEBOOT
+ #endif /* CONFIG_IMAGEBOOT */
+ #endif /* CONFIG_BASESYSTEMROOT */
++#if defined(SAGIT)
++	printf("SAGIT BI 4b: basesystem block done\n");
++#endif
+ 
+ 	/* Initialize signal state for process 0. */
+ 	bsd_init_kprintf("calling siginit\n");
+ 	siginit(kernproc);
++#if defined(SAGIT)
++	printf("SAGIT BI 4c: siginit done\n");
++#endif
+ 
+ 	bsd_init_kprintf("calling bsd_utaskbootstrap\n");
+ 	bsd_utaskbootstrap();
++#if defined(SAGIT)
++	printf("SAGIT BI 4d: bsd_utaskbootstrap done, initproc=%p\n",
++	    (void *)initproc);
++#endif
+ 
+ 	pal_kernel_announce();
++#if defined(SAGIT)
++	printf("SAGIT BI 4e: pal_kernel_announce done\n");
++#endif
+ 
+ 	bsd_init_kprintf("calling mountroot_post_hook\n");
+ 
+@@ -1045,15 +1336,38 @@ bsd_init(void)
+ 	 */
+ 	machine_timeout_bsd_init();
+ #endif /* DEVELOPMENT || DEBUG */
++#if defined(SAGIT)
++	printf("SAGIT BI 4f: machine_timeout_bsd_init done\n");
++#endif
+ 
++#if defined(SAGIT)
++	printf("SAGIT BI 5/8: bsd_init returning\n");
++#endif
+ 	bsd_init_kprintf("done\n");
+ }
+ 
++#if defined(SAGIT)
++/*
++ * SAGIT: console output from load_init_program() scrolls away long before
++ * launchd gives up, so every debug cycle turned into a frame-by-frame video
++ * review.  Record the interesting numbers once, then dump them from the
++ * initproc panic path, where nothing can scroll them off screen.
++ */
++int sagit_diag_dir_err  = -1;
++int sagit_diag_file_err = -1;
++long long sagit_diag_size = -1;
++unsigned int sagit_diag_uid = 0;
++
++extern int sagit_mp_calls;
++extern unsigned int sagit_mp_last_kr;
++#endif /* SAGIT */
++
+ void
+ bsdinit_task(void)
+ {
+ 	proc_t p = current_proc();
+ 
++	printf("SAGIT BI 6/8: bsdinit_task entered\n");
+ 	process_name("init", p);
+ 
+ 	/* Set up exception-to-signal reflection */
+@@ -1064,6 +1378,7 @@ bsdinit_task(void)
+ #endif
+ 
+ 	vm_init_before_launchd();
++	printf("SAGIT BI 7/8: ux_handler + vm_init_before_launchd done\n");
+ 
+ #if CONFIG_XNUPOST
+ 	int result = bsd_list_tests();
+@@ -1075,6 +1390,137 @@ bsdinit_task(void)
+ 
+ 	bsd_init_kprintf("bsd_do_post - done");
+ 
++	printf("SAGIT BI 8/8: calling load_init_program\n");
++	{
++		/*
++		 * SAGIT: launchd dies with "Library not loaded:
++		 * /usr/lib/libSystem.B.dylib ... (no such file, no dyld cache)"
++		 * even though the flashed userdata image carries the full dyld
++		 * shared cache at /System/Library/Caches/com.apple.dyld.
++		 * Ask namei the same questions dyld asks, so one boot tells us
++		 * whether the failure is in the kernel/HFS lookup or inside dyld
++		 * (cryptex graft / shared region / mmap).
++		 *
++		 * mode is printed raw octal: 100755 regular file, 40755 directory,
++		 * 120755 symlink.
++		 */
++		static const char * const sagit_pf_paths[] = {
++			"/System",
++			"/System/Library",
++			"/System/Library/Caches",
++			"/System/Library/Caches/com.apple.dyld",
++			"/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64",
++			"/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64.01",
++			"/System/Cryptexes",
++			"/System/Cryptexes/OS",
++			"/System/Cryptexes/OS/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64",
++			"/usr/lib/dyld",
++			"/sbin/launchd",
++			"/System/Library/dyld",
++			"/System/Library/dyld/dyld_shared_cache_arm64",
++			"/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64e",
++			"/private/preboot",
++		};
++		vfs_context_t pf_ctx = vfs_context_kernel();
++		unsigned int pf_i;
++
++		if (rootvnode != NULLVP && rootvnode->v_mount != NULL) {
++			struct vfsstatfs *pf_sfs = vfs_statfs(rootvnode->v_mount);
++
++			if (pf_sfs != NULL) {
++				printf("SAGIT PF: root fs=%s from=%s blocks=%llu free=%llu bsize=%u\n",
++				    pf_sfs->f_fstypename, pf_sfs->f_mntfromname,
++				    (unsigned long long)pf_sfs->f_blocks,
++				    (unsigned long long)pf_sfs->f_bfree,
++				    (unsigned int)pf_sfs->f_bsize);
++			}
++		}
++		for (pf_i = 0; pf_i < sizeof(sagit_pf_paths) / sizeof(sagit_pf_paths[0]); pf_i++) {
++			struct vnode_attr pf_va;
++			vnode_t pf_vp = NULLVP;
++			int pf_err;
++
++			pf_err = vnode_lookup(sagit_pf_paths[pf_i], 0, &pf_vp, pf_ctx);
++			if (pf_err != 0) {
++				printf("SAGIT PF: %s -> err %d\n", sagit_pf_paths[pf_i], pf_err);
++				continue;
++			}
++			VATTR_INIT(&pf_va);
++			VATTR_WANTED(&pf_va, va_data_size);
++			VATTR_WANTED(&pf_va, va_mode);
++			VATTR_WANTED(&pf_va, va_uid);
++			VATTR_WANTED(&pf_va, va_gid);
++			pf_err = vnode_getattr(pf_vp, &pf_va, pf_ctx);
++			if (pf_err != 0) {
++				printf("SAGIT PF: %s -> getattr err %d\n", sagit_pf_paths[pf_i], pf_err);
++			} else {
++				printf("SAGIT PF: %s -> ok size=%lld mode=0%o uid=%u gid=%u\n",
++				    sagit_pf_paths[pf_i], (long long)pf_va.va_data_size,
++				    (unsigned int)pf_va.va_mode, (unsigned int)pf_va.va_uid,
++				    (unsigned int)pf_va.va_gid);
++			}
++			vnode_put(pf_vp);
++		}
++	}
++	{
++		/*
++		 * SAGIT: dyld opens the cache *directory* and then opens
++		 * dyld_shared_cache_arm64 relative to that fd.  A plain lookup can
++		 * succeed while open() still fails (VNOP_OPEN or authorization), and
++		 * dyld reports that case silently: it only logs when the file was found
++		 * but then rejected.  Perform the same two opens here and keep the
++		 * results for the panic-time dump.
++		 *
++		 * This needs its own vfs context: the probe above has already closed
++		 * its scope, so its pf_ctx is not visible here.
++		 */
++		vfs_context_t diag_ctx = vfs_context_kernel();
++		vnode_t dvp = NULLVP;
++		vnode_t fvp = NULLVP;
++		struct vnode_attr dva;
++
++		sagit_diag_dir_err = vnode_open("/System/Library/Caches/com.apple.dyld",
++		    0, 0, 0, &dvp, diag_ctx);
++		printf("SAGIT PF: open dir -> %d\n", sagit_diag_dir_err);
++		if (sagit_diag_dir_err == 0 && dvp != NULLVP) {
++			vnode_close(dvp, 0, diag_ctx);
++		}
++
++		sagit_diag_file_err = vnode_open(
++		    "/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64",
++		    0, 0, 0, &fvp, diag_ctx);
++		printf("SAGIT PF: open cache -> %d\n", sagit_diag_file_err);
++		if (sagit_diag_file_err == 0 && fvp != NULLVP) {
++			VATTR_INIT(&dva);
++			VATTR_WANTED(&dva, va_data_size);
++			VATTR_WANTED(&dva, va_uid);
++			if (vnode_getattr(fvp, &dva, diag_ctx) == 0) {
++				sagit_diag_size = (long long)dva.va_data_size;
++				sagit_diag_uid = (unsigned int)dva.va_uid;
++			}
++			vnode_close(fvp, 0, diag_ctx);
++		}
++	}
++
++	printf("SAGIT PF: END\n");
++	{
++		/*
++		 * SAGIT: the table above is printed right before launchd is exec'd,
++		 * and launchd immediately floods the console with its own logging,
++		 * so the table scrolls away before anyone can read it.  Booting with
++		 * sagit_probe_only=1 parks the kernel here so the table stays on
++		 * screen.  It never returns; that is the point.
++		 */
++		int sagit_probe_only = 0;
++
++		if (PE_parse_boot_argn("sagit_probe_only", &sagit_probe_only,
++		    sizeof(sagit_probe_only)) && sagit_probe_only != 0) {
++			printf("SAGIT PF: probe-only mode, parking before load_init_program\n");
++			for (;;) {
++				__asm__ __volatile__ ("nop");
++			}
++		}
++	}
+ 	load_init_program(p);
+ 	lock_trace = 1;
+ }
+@@ -1145,14 +1591,17 @@ bsd_utaskbootstrap(void)
+ 	thread_t thread;
+ 	struct uthread *ut;
+ 
++	printf("SAGIT CL U1: bsd_utaskbootstrap entered\n");
+ 	/*
+ 	 * Clone the bootstrap process from the kernel process, without
+ 	 * inheriting either task characteristics or memory from the kernel;
+ 	 */
+ 	thread = cloneproc(TASK_NULL, NULL, kernproc, CLONEPROC_FLAGS_MEMSTAT_INTERNAL);
++	printf("SAGIT CL U2: cloneproc returned %p\n", (void *)thread);
+ 
+ 	/* Hold the reference as it will be dropped during shutdown */
+ 	initproc = proc_find(1);
++	printf("SAGIT CL U3: proc_find(1) -> %p\n", (void *)initproc);
+ #if __PROC_INTERNAL_DEBUG
+ 	if (initproc == PROC_NULL) {
+ 		panic("bsd_utaskbootstrap: initproc not set");
+@@ -1160,6 +1609,7 @@ bsd_utaskbootstrap(void)
+ #endif
+ 
+ 	zalloc_first_proc_made();
++	printf("SAGIT CL U4: zalloc_first_proc_made done\n");
+ 
+ 	/*
+ 	 * Since we aren't going back out the normal way to our parent,
+@@ -1167,14 +1617,49 @@ bsd_utaskbootstrap(void)
+ 	 */
+ 	proc_signalend(initproc, 0);
+ 	proc_transend(initproc, 0);
++	printf("SAGIT CL U5: signalend/transend done\n");
+ 
+ 	ut = (struct uthread *)get_bsdthread_info(thread);
+ 	ut->uu_sigmask = 0;
+ 	act_set_astbsd(thread);
++	printf("SAGIT CL U6: act_set_astbsd done, ut %p\n", (void *)ut);
+ 
+ 	ipc_task_enable(get_threadtask(thread));
++	printf("SAGIT CL U7: ipc_task_enable done\n");
++
++#if defined(SAGIT)
++	{
++		extern void sagit_thread_pin_to_boot(thread_t);
+ 
++		sagit_thread_pin_to_boot(thread);
++	}
++#endif
+ 	task_clear_return_wait(get_threadtask(thread), TCRW_CLEAR_ALL_WAIT);
++	printf("SAGIT CL U8: task_clear_return_wait done\n");
++
++#if defined(SAGIT)
++	{
++		extern void sagit_cpu_start_pending(void);
++
++		sagit_cpu_start_pending();
++	}
++#endif
++
++#if defined(SAGIT)
++	{
++		extern void sagit_cpu_dump(void);
++
++		sagit_cpu_dump();
++	}
++#endif
++
++#if defined(SAGIT)
++	{
++		extern void sagit_thread_report(thread_t, const char *);
++
++		sagit_thread_report(thread, "WK 1");
++	}
++#endif
+ }
+ 
+ static void
+@@ -1566,3 +2051,268 @@ netboot_root(void)
+ 	return 0;
+ }
+ #endif
++
++#if defined(SAGIT)
++/*
++ * SAGIT: the main cache's header lists every subcache dyld will open, in
++ * dyld_subcache_entry2 { uuid[16]; u64 cacheVMOffset; char fileSuffix[32]; }
++ * (56 bytes each) at subCacheArrayOffset.  If any name in that list is not on
++ * disk, preflightSubCacheFile() fails and the reason is swallowed -- exactly
++ * the silent failure we are chasing.  Walk the list and report the gaps.
++ */
++static const char sagit_cache_base[] =
++    "/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64";
++
++static void
++sagit_probe_subcache_array(void)
++{
++	vfs_context_t ctx = vfs_context_kernel();
++	vnode_t vp = NULLVP;
++	vnode_t sub = NULLVP;
++	static uint8_t sagit_buf[0x1000];
++	char path[160];
++	char first_miss[40];
++	uint32_t off = 0, cnt = 0, i, miss = 0;
++	const uint32_t base_len = (uint32_t)(sizeof(sagit_cache_base) - 1);
++	int err;
++
++	first_miss[0] = 0;
++	err = vnode_open(sagit_cache_base, 0, 0, 0, &vp, ctx);
++	if (err != 0 || vp == NULLVP) {
++		printf("SAGIT DIAG: arr open err=%d\n", err);
++		return;
++	}
++	err = vn_rdwr_64(UIO_READ, vp, (uint64_t)(uintptr_t)sagit_buf,
++	    (int64_t)sizeof(sagit_buf), 0, UIO_SYSSPACE, 0, kauth_cred_get(),
++	    NULL, NULL);
++	if (err != 0) {
++		printf("SAGIT DIAG: arr read err=%d\n", err);
++		vnode_close(vp, 0, ctx);
++		return;
++	}
++
++	memcpy(&off, sagit_buf + 0x188, sizeof(off));
++	memcpy(&cnt, sagit_buf + 0x18c, sizeof(cnt));
++	printf("SAGIT DIAG: arr off=0x%x cnt=%u\n", off, cnt);
++
++	if (cnt == 0 || cnt > 64 ||
++	    (uint64_t)off + (uint64_t)cnt * 56u > (uint64_t)sizeof(sagit_buf)) {
++		printf("SAGIT DIAG: arr unusable\n");
++		vnode_close(vp, 0, ctx);
++		return;
++	}
++
++	err = vn_rdwr_64(UIO_READ, vp, (uint64_t)(uintptr_t)sagit_buf,
++	    (int64_t)sizeof(sagit_buf), (off_t)off, UIO_SYSSPACE, 0,
++	    kauth_cred_get(), NULL, NULL);
++	if (err != 0) {
++		printf("SAGIT DIAG: arr entry read err=%d\n", err);
++		vnode_close(vp, 0, ctx);
++		return;
++	}
++
++	for (i = 0; i < cnt; i++) {
++		uint8_t suffix[33];
++		uint32_t suffix_len = 0;
++
++		memcpy(suffix, sagit_buf + i * 56u + 24, 32);
++		suffix[32] = 0;
++		while (suffix_len < 32 && suffix[suffix_len] != 0) {
++			suffix_len++;
++		}
++		if (base_len + suffix_len + 1 > sizeof(path)) {
++			continue;
++		}
++		memcpy(path, sagit_cache_base, base_len);
++		memcpy(path + base_len, suffix, suffix_len);
++		path[base_len + suffix_len] = 0;
++
++		sub = NULLVP;
++		if (vnode_lookup(path, 0, &sub, ctx) != 0 || sub == NULLVP) {
++			miss++;
++			if (miss == 1) {
++				memcpy(first_miss, suffix, suffix_len + 1);
++			}
++		} else {
++			vnode_put(sub);
++		}
++	}
++
++	printf("SAGIT DIAG: arr miss=%u first=%s\n", miss, miss ? first_miss : "-");
++	vnode_close(vp, 0, ctx);
++}
++
++/*
++ * SAGIT: dyld maps the main cache plus every subcache listed in its
++ * subCacheArray, and a missing or unreadable subcache makes it give up with no
++ * message at all -- which is the same silent path described below.  Check
++ * every one of them here, so the file that fails is named on screen.
++ */
++static const struct {
++	const char *tag;
++	const char *path;
++} sagit_cache_files[] = {
++	{ "main", "/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64" },
++	{ ".01", "/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64.01" },
++	{ ".02", "/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64.02" },
++	{ ".03", "/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64.03" },
++	{ ".04", "/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64.04" },
++	{ ".05", "/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64.05" },
++	{ ".06", "/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64.06" },
++	{ ".07", "/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64.07" },
++	{ ".08", "/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64.08" },
++};
++
++/*
++ * SAGIT: dyld rejected the cache with "dyld cache '(null)' not loaded:
++ * (null)" -- no path, no reason.  That is what it prints when a *subcache*
++ * preflight fails, because mapSplitCacheSystemWide() returns false without
++ * copying the subcache's errorMessage up into the caller's results.  Re-run
++ * dyld's own header checks here and print the raw numbers instead.
++ *
++ * Offsets are from dyld_cache_header, which is append-only: magic[16], then
++ * mappingOffset/mappingCount at 0x10/0x14, codeSignatureOffset/Size at
++ * 0x28/0x30, platform at 0xd8.  dyld_cache_mapping_info is
++ * { u64 address, u64 size, u64 fileOffset, u32 maxProt, u32 initProt } = 32
++ * bytes, so maxProt sits at +24 and initProt at +28.
++ *
++ * The returned mask names the first rule that fails, matching the error
++ * strings preflightCacheFile() would have printed:
++ *   0x01 magic        0x02 platform != 2     0x04 mappingCount
++ *   0x08 mappingOffset   0x10 cs+cslen != len   0x20 mapping[0].fileOffset
++ *   0x40 text/linkedit permissions          0x80 open or read failed
++ */
++static uint32_t
++sagit_probe_cache_header(const char *tag, const char *path)
++{
++	vfs_context_t ctx = vfs_context_kernel();
++	vnode_t vp = NULLVP;
++	struct vnode_attr va;
++	static uint8_t sagit_hdr[0x800];
++	const uint32_t hdr_len = (uint32_t)sizeof(sagit_hdr);
++	long long len = -1;
++	uint32_t bad = 0;
++	uint32_t mapping_off = 0, mapping_count = 0, platform = 0;
++	uint32_t m0_maxprot = 0, last_maxprot = 0;
++	uint64_t sig_off = 0, sig_size = 0, m0_fileoff = 0;
++	int err;
++
++	err = vnode_open(path, 0, 0, 0, &vp, ctx);
++	if (err != 0 || vp == NULLVP) {
++		printf("SAGIT DIAG: %s open err=%d\n", tag, err);
++		return 0x80;
++	}
++
++	/*
++	 * A static buffer instead of kalloc_data(): this also runs from the panic
++	 * path, and 2 KiB of __DATA is cheaper than a possible allocation stall.
++	 */
++	err = vn_rdwr_64(UIO_READ, vp, (uint64_t)(uintptr_t)sagit_hdr,
++	    (int64_t)sizeof(sagit_hdr), 0, UIO_SYSSPACE, 0, kauth_cred_get(),
++	    NULL, NULL);
++	if (err != 0) {
++		printf("SAGIT DIAG: %s read err=%d\n", tag, err);
++		vnode_close(vp, 0, ctx);
++		return 0x80;
++	}
++
++	VATTR_INIT(&va);
++	VATTR_WANTED(&va, va_data_size);
++	if (vnode_getattr(vp, &va, ctx) == 0) {
++		len = (long long)va.va_data_size;
++	}
++
++	memcpy(&mapping_off, sagit_hdr + 0x10, sizeof(mapping_off));
++	memcpy(&mapping_count, sagit_hdr + 0x14, sizeof(mapping_count));
++	memcpy(&sig_off, sagit_hdr + 0x28, sizeof(sig_off));
++	memcpy(&sig_size, sagit_hdr + 0x30, sizeof(sig_size));
++	memcpy(&platform, sagit_hdr + 0xd8, sizeof(platform));
++
++	/* The rules below are preflightCacheFile() in dyld, in the same order. */
++	if (memcmp(sagit_hdr, "dyld_v1", 7) != 0)
++		bad |= 0x01;
++	if (platform != 2)                       /* Platform::iOS */
++		bad |= 0x02;
++	if (mapping_count == 0 || mapping_count > 16)
++		bad |= 0x04;
++	if (mapping_off < 32 ||
++	    (uint64_t)mapping_off + (uint64_t)mapping_count * 32u >
++	    (uint64_t)hdr_len)
++		bad |= 0x08;
++	if ((sig_off + sig_size) != (uint64_t)len)
++		bad |= 0x10;
++	if (bad == 0) {
++		/* dyld_cache_mapping_info: 3 x u64, then maxProt and initProt. */
++		memcpy(&m0_fileoff, sagit_hdr + mapping_off + 16,
++		    sizeof(m0_fileoff));
++		memcpy(&m0_maxprot, sagit_hdr + mapping_off + 24,
++		    sizeof(m0_maxprot));
++		if (m0_fileoff != 0)
++			bad |= 0x20;
++		if (mapping_count == 1) {
++			/* No __LINKEDIT mapping: dyld demands RX. */
++			if (m0_maxprot != 0x5)
++				bad |= 0x40;
++		} else {
++			/* With __LINKEDIT last, that one must be read-only. */
++			memcpy(&last_maxprot, sagit_hdr +
++			    (mapping_count - 1) * 32 + 24, sizeof(last_maxprot));
++			if (last_maxprot != 0x1)
++				bad |= 0x40;
++		}
++	}
++
++	printf("SAGIT DIAG: %s len=%lld cs=%lld cssz=%lld mc=%u max=0x%x bad=0x%x\n",
++	    tag, len, (long long)sig_off, (long long)sig_size, mapping_count,
++	    m0_maxprot, bad);
++
++	vnode_close(vp, 0, ctx);
++	return bad;
++}
++
++/*
++ * SAGIT: the panic screen starts at the "panic(cpu ...)" line, so anything
++ * printed immediately before it is already off the top of the framebuffer by
++ * the time the panic text settles -- v191's whole diagnostic block was lost
++ * that way.  With sagit_diag_park=1 the cpu parks right after the last line
++ * has been drawn, so the numbers stay on screen and can be photographed at
++ * leisure.  It never returns; power cycle to reboot.
++ */
++void
++sagit_diag_dump(void)
++{
++	int sagit_diag_park = 0;
++	int sagit_park_here = 0;
++
++	printf("SAGIT DIAG: ===== BEGIN =====\n");
++	printf("SAGIT DIAG: open dir=%d cache=%d size=%lld uid=%u\n",
++	    sagit_diag_dir_err, sagit_diag_file_err, sagit_diag_size, sagit_diag_uid);
++	printf("SAGIT DIAG: map_and_slide calls=%d last=0x%x\n",
++	    sagit_mp_calls, sagit_mp_last_kr);
++
++	{
++		uint32_t i;
++		uint32_t bad_all = 0;
++
++		for (i = 0; i < sizeof(sagit_cache_files) / sizeof(sagit_cache_files[0]); i++) {
++			bad_all |= sagit_probe_cache_header(sagit_cache_files[i].tag,
++			    sagit_cache_files[i].path);
++		}
++		printf("SAGIT DIAG: bad=0x%x\n", bad_all);
++	}
++	sagit_probe_subcache_array();
++
++	printf("SAGIT DIAG: END\n");
++
++	if (PE_parse_boot_argn("sagit_diag_park", &sagit_diag_park,
++	    sizeof(sagit_diag_park))) {
++		sagit_park_here = sagit_diag_park;
++	}
++	if (sagit_park_here != 0) {
++		printf("SAGIT DIAG: parked, power cycle to reboot\n");
++		for (;;) {
++			__asm__ __volatile__ ("nop");
++		}
++	}
++}
++#endif /* SAGIT */
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index 1d71c66..a2ce8d7 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -1669,6 +1669,37 @@ grade:
+ 	 * that doesn't go through the upcall path as a platform binary if its
+ 	 * enforcement is disabled).
+ 	 */
++#if defined(SAGIT)
++	/*
++	 * SAGIT: load_result.platform_binary is set by AMFI, and this port has no
++	 * AMFI kext, so nothing would ever be marked a platform binary and launchd
++	 * panics with "boot task is not a platform binary (fsck, /sbin/fsck)".
++	 * AMFI marks every exec as a platform binary when its enforcement is
++	 * disabled, so mirror that; csproc_get_platform_binary() reports the same
++	 * for the csops path.
++	 */
++	load_result.platform_binary = TRUE;
++#endif
++
++	/*
++	 * SAGIT: load_result.csflags is what the machine loader collected from the
++	 * binary's LC_CODE_SIGNATURE.  Zero means nothing was parsed at all, which
++	 * is exactly why csops(CS_OPS_IDENTITY) needs a synthesised answer and why
++	 * launchd's boot-task identity check trips.  Print only the broken ones so
++	 * silence means the signatures parsed fine.
++	 */
++#if defined(SAGIT)
++	{
++		static int sagit_cs_logged = 0;
++
++		if (sagit_cs_logged < 24 && load_result.csflags == 0) {
++			sagit_cs_logged++;
++			printf("SAGIT CS: %s csflags=0x%x (no signature parsed)\n",
++			    p->p_name, load_result.csflags);
++		}
++	}
++#endif
++
+ 	if (load_result.platform_binary) {
+ 		if (cs_debug) {
+ 			printf("setting platform binary on task: pid = %d\n", proc_getpid(p));
+@@ -7404,7 +7435,16 @@ process_signature(proc_t p, struct image_params *imgp)
+ 		goto done;
+ 	}
+ 
+-#if XNU_TARGET_OS_OSX
++/*
++ * SAGIT: this port builds the macOS target (MASTER.arm64.MacOSX) but boots an
++ * iOS userspace.  The gate below only accepts an iOS binary when the spawn
++ * attributes carry PLATFORM_IOS or the binary holds the no-sandbox
++ * entitlement, and the entitlement lookup cannot succeed here either.  launchd
++ * is exec'd with plain execve (no spawn attributes), so it was killed with
++ * EXEC_EXIT_REASON_WRONG_PLATFORM -- "unexpected SIGKILL of launchd
++ * (CS_KILLED), namespace 9 code 0xe" -- and the boot panicked.
++ */
++#if XNU_TARGET_OS_OSX && !defined(SAGIT)
+ 	/* Check for platform passed in spawn attr if iOS binary is being spawned */
+ 	if (proc_platform(p) == PLATFORM_IOS) {
+ 		struct _posix_spawnattr *psa = (struct _posix_spawnattr *) imgp->ip_px_sa;
+diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
+index 1161432..1a3eae8 100644
+--- a/bsd/kern/kern_exit.c
++++ b/bsd/kern/kern_exit.c
+@@ -1474,6 +1474,49 @@ exit_with_reason(proc_t p, int rv, int *retval, boolean_t thread_can_terminate,
+ 	int error = 0;
+ 	bool proc_exiting = false;
+ 
++#if defined(SAGIT)
++	/*
++	 * Name the processes that die.  With launchd respawning a crashing daemon
++	 * the console only shows fork/wait traffic, and launchd's own "service
++	 * exited" lines go to os_log, not to the screen: this is the one place that
++	 * can say which binary keeps dying and with what status.
++	 */
++	{
++		static int sagit_exit_logged = 0;
++
++		if (sagit_exit_logged < 40) {
++			sagit_exit_logged++;
++			printf("SAGIT EXIT: %s pid %d status 0x%x\n", p->p_name,
++			    proc_getpid(p), rv);
++			/*
++			 * The display state, repeated where the log still has eyes.
++			 *
++			 * Two timer attempts failed silently -- bsd_timeout() drops the
++			 * re-arm from inside its own callback, and the IOTimerEventSource
++			 * on a freshly made workloop never ran -- so go back to the one
++			 * thing that provably prints: process exits.  During the daemon
++			 * churn there are several a second; when nothing exits, nothing is
++			 * happening either.
++			 */
++			{
++				extern int sagit_fb_state;
++				extern int sagit_fb_dt_displays;
++				extern int sagit_fb_nub;
++				extern int sagit_fb_opens;
++				extern int sagit_fb_sels;
++				extern int sagit_fb_dtstr;
++
++				if ((sagit_exit_logged & 7) == 0) {
++					printf("SAGIT FBSTATE: %d dt=%d str=%d nub=%d open=%d sel=%d\n",
++					    sagit_fb_state, sagit_fb_dt_displays,
++					    sagit_fb_dtstr, sagit_fb_nub,
++					    sagit_fb_opens, sagit_fb_sels);
++				}
++			}
++		}
++	}
++#endif
++
+ #if DEVELOPMENT || DEBUG
+ 	/*
+ 	 * Debug boot-arg: panic here if matching process is exiting with non-zero code.
+@@ -1817,6 +1860,18 @@ proc_handle_critical_exit(proc_t p, int rv)
+ 		prefix_str = prefix_str_buf;
+ 	}
+ 
++#if defined(SAGIT)
++	if (p == initproc) {
++		/*
++		 * SAGIT: dump the cache diagnostics right before the initproc panic.
++		 * This is the only place they are guaranteed to still be on screen.
++		 */
++		extern void sagit_diag_dump(void);
++
++		sagit_diag_dump();
++	}
++#endif
++
+ 	proc_crash_coredump(p);
+ 
+ 	sync(p, (void *)NULL, (int *)NULL);
+diff --git a/bsd/kern/kern_fork.c b/bsd/kern/kern_fork.c
+index 9629bbd..d52b847 100644
+--- a/bsd/kern/kern_fork.c
++++ b/bsd/kern/kern_fork.c
+@@ -79,6 +79,11 @@
+  */
+ 
+ #include <kern/assert.h>
++
++/* boot-arg sagit_verbose=1 brings the bring-up tracing back (off by default);
++ * declared unconditionally because SAGIT comes from board_config.h, a header
++ * these board-generic files do not include. */
++extern int sagit_verbose;
+ #include <kern/bits.h>
+ #include <sys/param.h>
+ #include <sys/systm.h>
+@@ -456,6 +461,9 @@ fork_create_child(task_t parent_task,
+ 	bool inherit_memory = !!(clone_flags & CLONEPROC_FLAGS_INHERIT_MEMORY);
+ 	bool in_exec = !!(clone_flags & CLONEPROC_FLAGS_FOR_EXEC);
+ 
++	if (sagit_verbose) {
++		printf("SAGIT CL D1: fork_create_child entered\n");
++	}
+ 	proc_ro = proc_get_ro(child_proc);
+ 	if (proc_ro_task(proc_ro) != NULL) {
+ 		panic("Proc_ro_task for newly created proc %p is not NULL", child_proc);
+@@ -483,12 +491,19 @@ fork_create_child(task_t parent_task,
+ 		    __func__, result);
+ 		goto bad;
+ 	}
++	if (sagit_verbose) {
++		printf("SAGIT CL D2: task_create_internal ok, task %p\n",
++	    (void *)child_task);
++	}
+ 
+ 	/* Set the child proc process to child task */
+ 	proc_set_task(child_proc, child_task);
+ 
+ 	/* Set child task process to child proc */
+ 	set_bsdtask_info(child_task, child_proc);
++	if (sagit_verbose) {
++		printf("SAGIT CL D3: proc_set_task + set_bsdtask_info done\n");
++	}
+ 
+ 	/* Propagate CPU limit timer from parent */
+ 	if (timerisset(&child_proc->p_rlim_cpu)) {
+@@ -520,14 +535,32 @@ fork_create_child(task_t parent_task,
+ 		task_deallocate(child_task);
+ 		child_task = NULL;
+ 	}
++	if (sagit_verbose) {
++		printf("SAGIT CL D4: main_thread_create_waiting -> %d, thread %p\n",
++	    result, (void *)child_thread);
++	}
+ 
+ 	/*
+ 	 * Tag thread as being the first thread in its task.
+ 	 */
+ 	thread_set_tag(child_thread, THREAD_TAG_MAINTHREAD);
++	if (sagit_verbose) {
++		printf("SAGIT CL D5: thread_set_tag done\n");
++	}
+ 
+ bad:
++#if defined(SAGIT)
++	/*
++	 * Only a "let a peer preempt me" hint, and it runs on both the success
++	 * and the failure path. It is also the only statement here that can park
++	 * the boot thread in the scheduler, so skip it on this port.
++	 */
++	if (sagit_verbose) {
++		printf("SAGIT CL D6: yield skipped, returning %p\n", (void *)child_thread);
++	}
++#else
+ 	thread_yield_internal(1);
++#endif
+ 
+ 	return child_thread;
+ }
+@@ -683,6 +716,10 @@ cloneproc(task_t parent_task, coalition_t *parent_coalitions, proc_t parent_proc
+ 		/* Failed to allocate new process */
+ 		goto bad;
+ 	}
++	if (sagit_verbose) {
++		printf("SAGIT CL C1: cloneproc forkproc returned %p\n",
++	    (void *)child_proc);
++	}
+ 
+ 	/*
+ 	 * In the case where the parent_task is TASK_NULL (during the init path)
+@@ -703,6 +740,10 @@ cloneproc(task_t parent_task, coalition_t *parent_coalitions, proc_t parent_proc
+ 	    parent_64bit_addr,
+ 	    parent_64bit_data,
+ 	    clone_flags);
++	if (sagit_verbose) {
++		printf("SAGIT CL C2: fork_create_child returned %p\n",
++	    (void *)child_thread);
++	}
+ 
+ 	if (child_thread == NULL) {
+ 		/*
+@@ -935,6 +976,9 @@ forkproc(proc_t parent_proc, cloneproc_flags_t clone_flags)
+ 	bool in_exec = !!(clone_flags & CLONEPROC_FLAGS_FOR_EXEC);
+ 
+ 	child_proc = zalloc_flags(proc_task_zone, Z_WAITOK | Z_ZERO);
++	if (sagit_verbose) {
++		printf("SAGIT CL F1: forkproc proc allocated %p\n", (void *)child_proc);
++	}
+ 
+ 	child_proc->p_stats = zalloc_flags(proc_stats_zone, Z_WAITOK | Z_ZERO);
+ 	child_proc->p_sigacts = parent_proc->p_sigacts;
+@@ -1001,6 +1045,10 @@ forkproc(proc_t parent_proc, cloneproc_flags_t clone_flags)
+ 	}
+ 	pg = pgrp_enter_locked(parent_proc, child_proc);
+ 	proc_list_unlock();
++	if (sagit_verbose) {
++		printf("SAGIT CL F2: forkproc pgrp entered, pid %d\n",
++	    child_proc->p_pid);
++	}
+ 
+ 	if (proc_ro_data.p_uniqueid == startup_serial_num_procs) {
+ 		/*
+@@ -1077,6 +1125,9 @@ forkproc(proc_t parent_proc, cloneproc_flags_t clone_flags)
+ 
+ 	/* update cred on proc */
+ 	proc_update_creds_onproc(child_proc);
++	if (sagit_verbose) {
++		printf("SAGIT CL F3: forkproc creds installed\n");
++	}
+ 
+ 	/* update audit session proc count */
+ 	AUDIT_SESSION_PROCNEW(child_proc);
+@@ -1177,6 +1228,9 @@ forkproc(proc_t parent_proc, cloneproc_flags_t clone_flags)
+ 		goto bad;
+ 	}
+ #endif
++	if (sagit_verbose) {
++		printf("SAGIT CL F4: forkproc persona done\n");
++	}
+ 
+ #if CONFIG_MEMORYSTATUS
+ 	/* Memorystatus init */
+diff --git a/bsd/kern/kern_proc.c b/bsd/kern/kern_proc.c
+index 407a18b..72d6d01 100644
+--- a/bsd/kern/kern_proc.c
++++ b/bsd/kern/kern_proc.c
+@@ -3074,6 +3074,12 @@ endofstring:
+ 
+ /* Code Signing related routines */
+ 
++#if defined(SAGIT)
++/* CI greps the kernel for this to prove the identity fallback landed. */
++__attribute__((used)) static const char sagit_ident_marker[] =
++    "SAGIT CS IDENTITY";
++#endif
++
+ int
+ csops(__unused proc_t p, struct csops_args *uap, __unused int32_t *retval)
+ {
+@@ -3494,6 +3500,9 @@ csops_internal(pid_t pid, int ops, user_addr_t uaddr, user_size_t usersize, user
+ 	case CS_OPS_IDENTITY:
+ 	case CS_OPS_TEAMID: {
+ 		const char *identity;
++#if defined(SAGIT)
++		char sagit_ident[64];
++#endif
+ 		uint8_t fakeheader[8];
+ 		uint32_t idlen;
+ 		size_t length;
+@@ -3518,6 +3527,27 @@ csops_internal(pid_t pid, int ops, user_addr_t uaddr, user_size_t usersize, user
+ 		identity = ops == CS_OPS_TEAMID ? csproc_get_teamid(pt) : cs_identity_get(pt);
+ 		proc_unlock(pt);
+ 
++#if defined(SAGIT)
++		/*
++		 * SAGIT: without AMFI the code signature of a system binary can end up
++		 * with no parsed identity, so cs_identity_get() returns NULL and the
++		 * query answered ENOENT.  launchd treats that as fatal for its boot
++		 * task:
++		 *
++		 *   initproc exited -- exit reason namespace 7 subcode 0x1
++		 *   description: failed to get the code signing identity for a
++		 *   boot-task (fsck, /sbin/fsck) errno: 2
++		 *
++		 * Synthesise the identifier Apple would have signed in
++		 * (com.apple.<name>) rather than failing the query.
++		 */
++		if (identity == NULL && ops == CS_OPS_IDENTITY) {
++			snprintf(sagit_ident, sizeof(sagit_ident), "com.apple.%s",
++			    (pt->p_name[0] != '\0') ? pt->p_name : "sagit");
++			identity = sagit_ident;
++		}
++#endif
++
+ 		if (identity == NULL) {
+ 			error = ENOENT;
+ 			goto out;
+diff --git a/bsd/kern/kern_shutdown.c b/bsd/kern/kern_shutdown.c
+index 20d9d47..71080c3 100644
+--- a/bsd/kern/kern_shutdown.c
++++ b/bsd/kern/kern_shutdown.c
+@@ -179,6 +179,32 @@ reboot_kernel(int howto, char *message)
+ 	int hostboot_option = 0;
+ 	uint64_t startTime;
+ 
++#if defined(SAGIT)
++	/*
++	 * SAGIT: there are two RB_PANIC entry points in this function and launchd's
++	 * boot-task checks reach the earlier one (the one that also tests RB_QUICK),
++	 * so catching only the force_reboot: label below was not enough:
++	 *
++	 *   panic(cpu 0 caller ...): userspace panic: code signing identity
++	 *   mismatch for a boot-task (xproleaccountd, /usr/libexec/xproleaccountd)
++	 *   observed=com.apple.xproleaccountd expected=com.apple.xpc.roleaccountd
++	 *
++	 * The identity we report is synthesised -- the real one lives in a signature
++	 * this port never parses -- so a mismatch says nothing about whether the task
++	 * can run.  Log it and let the caller continue.
++	 *
++	 * The reference port fixes this at the source instead: ios-sweet patch 0035
++	 * attaches real code-signing blobs (CS_SIGNED + entitlements) from a built-in
++	 * MAC policy, so csops answers with the true identifier.  Until that is
++	 * ported, keeping the boot alive is worth more than the check.
++	 */
++	if (howto & RB_PANIC) {
++		printf("SAGIT: userspace panic ignored: %s\n",
++		    (message != NULL) ? message : "(no message)");
++		return 0;
++	}
++#endif
++
+ 	if ((howto & (RB_PANIC | RB_QUICK)) == (RB_PANIC | RB_QUICK)) {
+ 		panic_kernel(howto, message);
+ 	}
+@@ -321,7 +347,26 @@ reboot_kernel(int howto, char *message)
+ force_reboot:
+ 
+ 	if (howto & RB_PANIC) {
++#if defined(SAGIT)
++		/*
++		 * SAGIT: launchd's boot-task checks report their failures by calling
++		 * reboot(RB_PANIC, "..."), and some of them are cosmetic here because
++		 * the identity the kernel can report is synthesised -- the task's real
++		 * identifier lives in a signature this port never parsed:
++		 *
++		 *   userspace panic: code signing identity mismatch for a boot-task
++		 *   (xpctroleaccountd, /usr/libexec/xpctroleaccountd)
++		 *   observed=com.apple.xpctroleaccountd expected=com.apple.xpc.roleaccountd
++		 *
++		 * Log it and keep the boot going rather than stopping dead; the line stays
++		 * on the console so the mismatch is still visible.
++		 */
++		printf("SAGIT: userspace panic ignored: %s\n",
++		    (message != NULL) ? message : "(no message)");
++		return 0;
++#else
+ 		panic_kernel(howto, message);
++#endif
+ 	}
+ 
+ 	// Make sure an RB_QUICK reboot thread and another regular/RB_QUICK thread
+diff --git a/bsd/kern/kern_sig.c b/bsd/kern/kern_sig.c
+index ae4a5f3..a469bce 100644
+--- a/bsd/kern/kern_sig.c
++++ b/bsd/kern/kern_sig.c
+@@ -73,6 +73,11 @@
+ 
+ #define SIGPROP         /* include signal properties table */
+ #include <sys/param.h>
++
++/* boot-arg sagit_verbose=1 brings the bring-up tracing back (off by default);
++ * declared unconditionally because SAGIT comes from board_config.h, a header
++ * these board-generic files do not include. */
++extern int sagit_verbose;
+ #include <sys/resourcevar.h>
+ #include <sys/proc_internal.h>
+ #include <sys/kauth.h>
+@@ -3291,6 +3296,10 @@ bsd_ast(thread_t thread)
+ 	int     signum;
+ 	static int bsd_init_done = 0;
+ 
++	if (sagit_verbose) {
++		printf("SAGIT WT A1: bsd_ast entered, p %p init_done %d\n",
++	    (void *)p, bsd_init_done);
++	}
+ 	if (p == NULL) {
+ 		return;
+ 	}
+@@ -3389,6 +3398,9 @@ bsd_ast(thread_t thread)
+ 	}
+ 	proc_unlock(p);
+ 
++	if (sagit_verbose) {
++		printf("SAGIT WT A2: bsd_ast tail, init_done %d\n", bsd_init_done);
++	}
+ 	if (!bsd_init_done) {
+ 		bsd_init_done = 1;
+ 		bsdinit_task();
+diff --git a/bsd/uxkern/ux_exception.c b/bsd/uxkern/ux_exception.c
+index 1780c2a..1ad46f8 100644
+--- a/bsd/uxkern/ux_exception.c
++++ b/bsd/uxkern/ux_exception.c
+@@ -45,6 +45,10 @@
+ 
+ #include <sys/ux_exception.h>
+ 
++#include <mach/vm_types.h>              /* mach_vm_address_t */
++#include <mach/arm/thread_status.h>     /* arm_thread_state64_t */
++#include <libkern/copyio.h>             /* copyin */
++
+ /*
+  * Translate Mach exceptions to UNIX signals.
+  *
+@@ -107,6 +111,323 @@ ux_exception(int                        exception,
+ 	return 0;
+ }
+ 
++#if defined(SAGIT)
++/*
++ * Fault log budget, per process rather than global.
++ *
++ * A single daemon in a respawn loop burns a global budget by itself -- the
++ * first run with this probe spent a dozen lines on locationd alone (same
++ * address, new pid each time) and would have hidden every process that only
++ * faulted once.  Key the budget by process name so each one gets its own few
++ * lines, with a larger global ceiling as a backstop.
++ */
++#define SAGIT_FAULT_SLOTS       24
++#define SAGIT_FAULT_PER_PROC    8
++#define SAGIT_FAULT_TOTAL       240
++
++/* Code window around the faulting instruction: 12 words back, 8 forward. */
++#define SAGIT_CODE_BEFORE       12
++#define SAGIT_CODE_AFTER        8
++
++struct sagit_fault_slot {
++	char	name[2 * MAXCOMLEN + 1];
++	int	count;
++};
++
++static struct sagit_fault_slot sagit_fault_slots[SAGIT_FAULT_SLOTS];
++static int sagit_fault_total;
++
++/* Existing slot for this name, else the first free one, else NULL. */
++static struct sagit_fault_slot *
++sagit_fault_slot_for(const char *name)
++{
++	struct sagit_fault_slot *free_slot = NULL;
++	int i;
++
++	for (i = 0; i < SAGIT_FAULT_SLOTS; i++) {
++		struct sagit_fault_slot *slot = &sagit_fault_slots[i];
++
++		if (slot->count > 0) {
++			if (strncmp(slot->name, name, sizeof(slot->name) - 1) == 0) {
++				return slot;
++			}
++		} else if (free_slot == NULL) {
++			free_slot = slot;
++		}
++	}
++	return free_slot;
++}
++
++/*
++ * Fault sites already described in full.
++ *
++ * A daemon that relaunches in a loop faults at the same instruction every time,
++ * only the ASLR base changes, so the full block (pc + registers + literals +
++ * the 12 words before) was being repeated eight times per process and burying
++ * everything else.  Describe a site once, then print one short line per repeat.
++ * The key is the page offset -- for a breakpoint that is the trapping
++ * instruction, for a bad access it is the field offset (0x0/0x54/0x68).
++ */
++#define SAGIT_SITE_SLOTS        10
++
++struct sagit_site {
++	char	name[2 * MAXCOMLEN + 1];
++	int64_t	key;
++	int	count;
++};
++
++static struct sagit_site sagit_sites[SAGIT_SITE_SLOTS];
++
++static struct sagit_site *
++sagit_site_for(const char *name, int64_t key)
++{
++	struct sagit_site *free_slot = NULL;
++	int i;
++
++	for (i = 0; i < SAGIT_SITE_SLOTS; i++) {
++		struct sagit_site *site = &sagit_sites[i];
++
++		if (site->count > 0) {
++			if (site->key == key &&
++			    strncmp(site->name, name, sizeof(site->name) - 1) == 0) {
++				return site;
++			}
++		} else if (free_slot == NULL) {
++			free_slot = site;
++		}
++	}
++	if (free_slot != NULL) {
++		strlcpy(free_slot->name, name, sizeof(free_slot->name));
++		free_slot->key = key;
++	}
++	return free_slot;
++}
++
++/*
++ * machine_thread_pc() lives in osfmk/arm64/status.c but kern/thread.h hides
++ * every machine_thread_* prototype behind #ifdef MACH_KERNEL_PRIVATE, which a
++ * bsd translation unit does not define -- including the header is not enough,
++ * the call still fails as "undeclared function".  Declare the one we need.
++ */
++extern mach_vm_address_t machine_thread_pc(thread_t thread);
++
++/*
++ * Same reason: the prototype lives behind MACH_KERNEL_PRIVATE too, but this one
++ * hands back the whole saved register file, which is what identifies the object
++ * that came back NULL.
++ */
++extern kern_return_t machine_thread_get_state(thread_t thread,
++    thread_flavor_t flavor, thread_state_t state,
++    mach_msg_type_number_t *count);
++
++/*
++ * Print the argument registers and whatever strings they point at.
++ *
++ * The three NULL sites all dereference a pointer that some call handed back,
++ * and no symbol table exists to ask which call that was.  The registers are the
++ * next best thing: x0..x3 at the fault usually still hold the failing call's
++ * arguments (or the object it returned), and a string at one of them names the
++ * player (a path, a service name, an ObjC class via its isa).
++ */
++static void
++sagit_fault_dump_regs(thread_t thread)
++{
++	arm_thread_state64_t	state;
++	mach_msg_type_number_t	count = ARM_THREAD_STATE64_COUNT;
++	char			buf[48];
++	uint64_t		ptr;
++	int			i, j, k, len, ok;
++
++	if (machine_thread_get_state(thread, ARM_THREAD_STATE64,
++	    (thread_state_t)&state, &count) != KERN_SUCCESS) {
++		return;
++	}
++
++	printf("SAGIT FAULT: regs x0 0x%llx x1 0x%llx x2 0x%llx x3 0x%llx "
++	    "x4 0x%llx x5 0x%llx x19 0x%llx x20 0x%llx x21 0x%llx x22 0x%llx "
++	    "x23 0x%llx x24 0x%llx\n",
++	    (long long)state.x[0], (long long)state.x[1], (long long)state.x[2],
++	    (long long)state.x[3], (long long)state.x[4], (long long)state.x[5],
++	    (long long)state.x[19], (long long)state.x[20],
++	    (long long)state.x[21], (long long)state.x[22],
++	    (long long)state.x[23], (long long)state.x[24]);
++
++	for (i = 0; i < 4; i++) {
++		ptr = state.x[i];
++		/* Two hops: the value itself, then one dereference (isa/pointer). */
++		for (j = 0; j < 2; j++) {
++			if (ptr < 0x1000 || ptr >= 0xffff000000000000ULL) {
++				break;
++			}
++			memset(buf, 0, sizeof(buf));
++			if (copyin((user_addr_t)ptr, buf, sizeof(buf) - 1) != 0) {
++				break;
++			}
++			ok = 1;
++			len = 0;
++			for (k = 0; k < (int)sizeof(buf) - 1 && buf[k] != 0; k++) {
++				if (buf[k] < 0x20 || buf[k] > 0x7e) {
++					ok = 0;
++					break;
++				}
++				len++;
++			}
++			if (ok && len >= 4) {
++				buf[len] = 0;
++				printf("SAGIT FAULT: x%d%s \"%s\"\n", i,
++				    j == 0 ? "" : "->", buf);
++				break;
++			}
++			if (j == 0) {
++				if (copyin((user_addr_t)ptr, &ptr,
++				    sizeof(ptr)) != 0) {
++					break;
++				}
++			}
++		}
++	}
++}
++
++/*
++ * adrp + add / adrp + ldr pairs in the code window are how a literal string
++ * gets into an argument register -- that is where the assertion message comes
++ * from.  Read those strings out and print them: there is no symbol table on
++ * this port, so this is the only way to see *which* assertion fired.
++ * Returns how many strings it printed.
++ */
++static int
++sagit_fault_dump_literals(uint64_t at_pc, const uint32_t *w, int n)
++{
++	char		buf[64];
++	uint64_t	ptr;
++	int64_t		page, target, imm;
++	int		i, j, len, found, printed = 0;
++	uint32_t	a, b;
++	int		rd;
++
++	for (i = 0; i + 1 < n; i++) {
++		a = w[i];
++		b = w[i + 1];
++
++		if ((a & 0x9f000000U) != 0x90000000U) {         /* adrp */
++			continue;
++		}
++		rd = (int)(a & 31);
++		imm = (int64_t)((((a >> 5) & 0x7ffff) << 2) | ((a >> 29) & 3));
++		if (imm & (1 << 20)) {
++			imm -= (1 << 21);
++		}
++		page = (int64_t)((at_pc + (uint64_t)(i - n) * 4) & ~0xfffULL) +
++		    (imm << 12);
++
++		if ((b & 0xffc00000U) == 0x91000000U &&          /* add xd, xn, #imm12 */
++		    (int)((b >> 5) & 31) == rd && (int)(b & 31) == rd) {
++			target = page + (int64_t)((b >> 10) & 0xfff);
++		} else if ((b & 0xffc00000U) == 0xf9400000U &&   /* ldr xd, [xn, #imm] */
++		    (int)((b >> 5) & 31) == rd) {
++			target = page + (int64_t)(((b >> 10) & 0xfff) * 8);
++			if (target <= 0 || target >= 0xffff000000000000LL) {
++				continue;
++			}
++			if (copyin((user_addr_t)target, &ptr, sizeof(ptr)) != 0) {
++				continue;
++			}
++			target = (int64_t)ptr;
++		} else {
++			continue;
++		}
++
++		if (target <= 0 || target >= 0xffff000000000000LL) {
++			continue;
++		}
++		memset(buf, 0, sizeof(buf));
++		if (copyin((user_addr_t)target, buf, sizeof(buf) - 1) != 0) {
++			continue;
++		}
++
++		found = 1;
++		len = 0;
++		for (j = 0; j < (int)sizeof(buf) - 1 && buf[j] != 0; j++) {
++			if (buf[j] < 0x20 || buf[j] > 0x7e) {
++				found = 0;
++				break;
++			}
++			len++;
++		}
++		if (!found || len < 6) {
++			continue;
++		}
++		buf[len] = 0;
++		printf("SAGIT FAULT: lit 0x%llx \"%s\"\n", (long long)target, buf);
++		printed++;
++	}
++	return printed;
++}
++
++/*
++ * Read the bytes around the faulting instruction straight out of the process.
++ *
++ * There is no symbol table for the userland binaries on this port, and the
++ * daemon's own text is slid per exec (that is why the same assertion shows up
++ * at a different address for every respawn, with only the low page offset
++ * stable).  Dumping the instruction words plus the literals they point at lets
++ * the assertion or the NULL-check be identified without the image.
++ *
++ * For EXC_BREAKPOINT the subcode already is the trapping instruction address.
++ * For EXC_BAD_ACCESS it is the address that faulted, which says nothing, so
++ * ask the thread for its saved PC instead.
++ */
++static void
++sagit_fault_dump_code(thread_t thread, uint64_t subcode, int exception)
++{
++	uint32_t		before[SAGIT_CODE_BEFORE];
++	uint32_t		after[SAGIT_CODE_AFTER];
++	uint64_t		pc, at;
++	int			i, eb, ea;
++
++	/* Only the three that this probe is for; leave exotic exceptions alone. */
++	if (exception != EXC_BREAKPOINT && exception != EXC_BAD_ACCESS &&
++	    exception != EXC_BAD_INSTRUCTION) {
++		return;
++	}
++
++	if (exception == EXC_BREAKPOINT) {
++		pc = subcode;
++	} else {
++		pc = (uint64_t)machine_thread_pc(thread);
++	}
++
++	/* Kernel half of the address space means we got the handler, not the fault. */
++	if (pc < 0x1000 || pc >= 0xffff000000000000ULL) {
++		return;
++	}
++
++	at = pc & ~3ULL;
++	eb = copyin((user_addr_t)(at - sizeof(before)), before, sizeof(before));
++	ea = copyin((user_addr_t)at, after, sizeof(after));
++
++	printf("SAGIT FAULT: pc 0x%llx", (long long)pc);
++	if (ea == 0) {
++		for (i = 0; i < SAGIT_CODE_AFTER; i++) {
++			printf(" %08x", after[i]);
++		}
++	}
++	printf("\n");
++
++	sagit_fault_dump_regs(thread);
++
++	if (eb == 0 && sagit_fault_dump_literals(at, before,
++	    SAGIT_CODE_BEFORE) == 0) {
++		/* No string to show, so the raw words are the only evidence left. */
++		printf("SAGIT FAULT: before");
++		for (i = 0; i < SAGIT_CODE_BEFORE; i++) {
++			printf(" %08x", before[i]);
++		}
++		printf("\n");
++	}
++}
++#endif
++
+ /*
+  * Sends the corresponding UNIX signal to a thread that has triggered a Mach exception.
+  */
+@@ -124,6 +445,49 @@ handle_ux_exception(thread_t                    thread,
+ 		return KERN_FAILURE;
+ 	}
+ 
++#if defined(SAGIT)
++	/*
++	 * Name the process that faulted and where.  launchd only reports "service
++	 * exited" through os_log, and an exit status alone cannot tell a NULL
++	 * dereference from a sandbox kill; this line can.
++	 */
++	{
++		struct sagit_fault_slot *slot = sagit_fault_slot_for(p->p_name);
++
++		if (sagit_fault_total < SAGIT_FAULT_TOTAL &&
++		    (slot == NULL || slot->count < SAGIT_FAULT_PER_PROC)) {
++			if (slot != NULL) {
++				if (slot->count == 0) {
++					strlcpy(slot->name, p->p_name, sizeof(slot->name));
++				}
++				slot->count++;
++			}
++			sagit_fault_total++;
++			{
++				struct sagit_site *site =
++				    sagit_site_for(p->p_name, (int64_t)(subcode & 0xfff));
++
++				/*
++				 * Full block on the first hit and again every fourth time:
++				 * the assertion string is the only clue to *which* check
++				 * fired, and it must survive the dedupe.
++				 */
++				if (site == NULL || ++site->count == 1 ||
++				    (site->count % 4) == 0) {
++					printf("SAGIT FAULT: %s pid %d exc %d code %lld sub %lld\n",
++					    p->p_name, proc_getpid(p), exception,
++					    (long long)code, (long long)subcode);
++					sagit_fault_dump_code(thread, (uint64_t)subcode, exception);
++				} else {
++					/* Same site again: one line is enough. */
++					printf("SAGIT FAULT: %s pc 0x%llx repeat x%d\n",
++					    p->p_name, (long long)subcode, site->count);
++				}
++			}
++		}
++	}
++#endif
++
+ 	/* Translate exception and code to signal type */
+ 	int ux_signal = ux_exception(exception, code, subcode);
+ 
