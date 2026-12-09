@@ -388,10 +388,10 @@ index 0000000..e1b85ed
 +#endif /* SAGIT */
 diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
 new file mode 100644
-index 0000000..07a7061
+index 0000000..9e9e9be
 --- /dev/null
 +++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
-@@ -0,0 +1,716 @@
+@@ -0,0 +1,748 @@
 +/*
 + * Built-in IOMobileFramebuffer for SWEET: the ABL's continuous-splash
 + * framebuffer (1080x2400 a8r8g8b8 in RAM, the panel scans it out by
@@ -510,6 +510,8 @@ index 0000000..07a7061
 +
 +	IOWorkLoop         *fWorkLoop;
 +	IOTimerEventSource *fVsync;
++	IOTimerEventSource *fReport;
++	static void reportFired(OSObject *owner, IOTimerEventSource *sender);
 +	IOTimerEventSource *fLate;      /* re-prints the bring-up summary later */
 +	uint32_t            fLateCount;
 +	uint64_t            fVsyncCount;
@@ -650,6 +652,18 @@ index 0000000..07a7061
 +	}
 +	fVsync->setTimeoutUS(SWEET_FB_VSYNC_US);
 +
++	/*
++	 * The report timer goes on this work loop, not a fresh one made in the
++	 * platform expert's start(): that runs before IOKit's threads are up, and
++	 * a timer armed there never fired (v229 printed no FBSTATE at all).  This
++	 * loop is the one that already drives the vsync timer.
++	 */
++	fReport = IOTimerEventSource::timerEventSource(this,
++	    &AppleCLCD::reportFired);
++	if (fReport != NULL && fWorkLoop->addEventSource(fReport) == kIOReturnSuccess) {
++		fReport->setTimeoutMS(2000);
++	}
++
 +	setProperty(kIOUserClientClassKey, "IOMobileFramebufferUserClient");
 +	setProperty("external", false);
 +	setProperty("DisplayPipePlaneBaseAlignment", 64ULL, 32);
@@ -710,6 +724,21 @@ index 0000000..07a7061
 +}
 +
 +void
++AppleCLCD::reportFired(OSObject *owner, IOTimerEventSource *sender)
++{
++	/*
++	 * Static callback: fVsyncCount is a member, so it has to come through
++	 * the owner handle.  Naming it directly does not compile.
++	 */
++	AppleCLCD *fb = (AppleCLCD *)owner;
++
++	printf("SAGIT FBSTATE: %d dt=%d nub=%d open=%d sel=%d vsync=%llu\n",
++	    sagit_fb_state, sagit_fb_dt_displays, sagit_fb_nub,
++	    sagit_fb_opens, sagit_fb_sels, fb->fVsyncCount);
++	sender->setTimeoutMS(2000);
++}
++
++void
 +AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
 +{
 +	AppleCLCD *fb = (AppleCLCD *)owner;
@@ -728,6 +757,9 @@ index 0000000..07a7061
 +		client->notify(SWEET_FB_NOTIFY_VSYNC, values, 6);
 +	}
 +	IOLockUnlock(fb->fLock);
++	if (count == 1 || (count % 120) == 0) {
++		printf("SWEET FB: vsync %llu\n", count);
++	}
 +	sender->setTimeoutUS(SWEET_FB_VSYNC_US);
 +}
 +
@@ -1365,10 +1397,10 @@ index 0000000..a237c0d
 +#endif /* SAGIT */
 diff --git a/iokit/Kernel/arm/SweetPlatformExpert.cpp b/iokit/Kernel/arm/SweetPlatformExpert.cpp
 new file mode 100644
-index 0000000..c87cd81
+index 0000000..a0348f0
 --- /dev/null
 +++ b/iokit/Kernel/arm/SweetPlatformExpert.cpp
-@@ -0,0 +1,251 @@
+@@ -0,0 +1,210 @@
 +/*
 + * Minimal device-tree platform expert for Redmi Note 10 Pro (sagit).
 + * Uses XNU's normal platform, power-domain and nub initialization. Hardware
@@ -1380,8 +1412,6 @@ index 0000000..c87cd81
 +#include <IOKit/IOPlatformExpert.h>
 +#include <IOKit/IODeviceTreeSupport.h>
 +#include <IOKit/IOLib.h>
-+#include <IOKit/IOWorkLoop.h>
-+#include <IOKit/IOTimerEventSource.h>
 +#include <sys/systm.h>
 +#include <pexpert/pexpert.h>
 +#include <libkern/c++/OSData.h>
@@ -1404,10 +1434,6 @@ index 0000000..c87cd81
 +	const char *excludeList(void) APPLE_KEXT_OVERRIDE;
 +	bool getTargetName(char *name, int maxLength) APPLE_KEXT_OVERRIDE;
 +	bool getProductName(char *name, int maxLength) APPLE_KEXT_OVERRIDE;
-+
-+	IOWorkLoop *fWorkLoop;
-+	IOTimerEventSource *fReport;
-+	static void reportFired(OSObject *owner, IOTimerEventSource *sender);
 +};
 +
 +OSDefineMetaClassAndStructors(SweetPlatformExpert, IODTPlatformExpert);
@@ -1419,32 +1445,9 @@ index 0000000..c87cd81
 +	if (!IODTPlatformExpert::start(provider)) {
 +		return false;
 +	}
-+	/*
-+	 * Report the display state every two seconds from here, not from a
-+	 * bsd_timeout: that one only ever fired once, because re-arming the same
-+	 * shared function call from inside its own callback is dropped.  A timer
-+	 * event source re-arms reliably.
-+	 */
-+	fWorkLoop = IOWorkLoop::workLoop();
-+	fReport = IOTimerEventSource::timerEventSource(this,
-+	    &SweetPlatformExpert::reportFired);
-+	if (fWorkLoop != NULL && fReport != NULL &&
-+	    fWorkLoop->addEventSource(fReport) == kIOReturnSuccess) {
-+		fReport->setTimeoutMS(2000);
-+	}
-+
 +	registerService();
 +	IOLog("SAGIT: platform expert registered\n");
 +	return true;
-+}
-+
-+void
-+SweetPlatformExpert::reportFired(__unused OSObject *owner, IOTimerEventSource *sender)
-+{
-+	printf("SAGIT FBSTATE: %d dt=%d nub=%d open=%d sel=%d\n",
-+	    sagit_fb_state, sagit_fb_dt_displays, sagit_fb_nub,
-+	    sagit_fb_opens, sagit_fb_sels);
-+	sender->setTimeoutMS(2000);
 +}
 +
 +const char *
@@ -1541,35 +1544,23 @@ index 0000000..c87cd81
 +		createNubs(this, IODTFindMatchingEntries(armio, kIODTExclusive, "('gic')"));
 +
 +		/*
-+		 * IOMobileFramebuffer counts the /arm-io children whose device_type
-+		 * starts with "display-subsystem" and reads that property as a CFString
-+		 * (ios-sweet's iomfb-match notes).  What the device tree gives us is
-+		 * OSData -- that is how createNubs() itself reads it, with
-+		 * getBytesNoCopy() -- so a CFStringGetCString() on it fails and the
-+		 * count comes out zero, which is exactly "Failed to find the main
-+		 * CDLDisplay".  Publish the same value as a string, after the nubs have
-+		 * been made (they copy the property as they are created).
++		 * Publish device_type as a string on the very entry the framework
++		 * counts.  0178 re-iterated arm-io's device-tree children to find it,
++		 * and never printed its line, so the rewrite very likely did nothing:
++		 * we already hold the entry, so set the property on it directly.
++		 *
++		 * createNubs() above has already copied the OSData form into the nubs
++		 * it made, so doing this afterwards cannot upset it.
 +		 */
-+		{
++		if (dispEntry != NULL) {
 +			int dtstr = 1;          /* sagitdtstr=0 keeps the OSData form */
 +
 +			PE_parse_boot_argn("sagitdtstr", &dtstr, sizeof(dtstr));
-+			OSIterator *kids = dtstr ?
-+			    armio->getChildIterator(gIODTPlane) : NULL;
-+
-+			if (kids != NULL) {
-+				IORegistryEntry *kid;
-+
-+				while ((kid = (IORegistryEntry *)kids->getNextObject()) != NULL) {
-+					if (!sagit_is_display(kid->getProperty("device_type"))) {
-+						continue;
-+					}
-+					kid->setProperty("device_type",
-+					    OSSymbol::withCStringNoCopy("display-subsystem"));
-+					printf("SAGIT DT: %s device_type is now a string\n",
-+					    kid->getName());
-+				}
-+				kids->release();
++			if (dtstr) {
++				dispEntry->setProperty("device_type",
++				    OSSymbol::withCStringNoCopy("display-subsystem"));
++				printf("SAGIT DT: %s device_type is now a string\n",
++				    dispEntry->getName());
 +			}
 +		}
 +
