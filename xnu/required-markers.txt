@@ -28,3 +28,33 @@ SAGIT FAULT:
 SAGIT HFS:
 blk %u num %u who %s
 SAGIT HFS: bad node blk
+SAGIT FAULT: pc 0x
+SAGIT FAULT: lit 0x
+SAGIT CS: reject
+SAGIT CS: accept page
+SAGIT KERNEL: patch series through
+SAGIT FAULT: regs x0
+lastmap %u ff %lld
+SAGIT HFS: %s is marked inconsistent
+SAGIT IOKit: waitForService(%s) found nothing
+repeat x%d
+SWEET FB: AppleCLCD
+SWEET SURF: IOCoreSurfaceRoot registered
+SWEET FB: summary
+SWEET FB: disabled (boot-arg sagitfb=0)
+SAGIT DT: arm-io child
+SAGIT VFS: RENAME_SWAP via exchangedata
+SWEET FB: AppleCLCD attached to
+SAGIT DT: display nub
+SAGIT FBSTATE: %d
+SWEET FB: dt displays=
+SWEET FB: path 
+SAGIT DT: %s device_type is now a string
+SAGIT FBSTATE: %d dt=%d str=%d nub=%d open=%d sel=%d vsync=%llu
+SWEET FB: work loop %s
+SWEET FB: vsync %llu
+SWEET FB: %s closes the display
+DisplayWidth
+IOFBDependentIndex
+IOMFBMaxSrcPixels
+DisplayPipeStrideRequirements
