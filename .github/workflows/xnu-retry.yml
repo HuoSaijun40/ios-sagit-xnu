@@ -1,0 +1,129 @@
+name: xnu-retry
+
+# Re-run an xnu build only when the failure says nothing about the code.
+#
+# Four failures look similar in the UI and mean different things.  Two of them
+# must not be retried, and both of those are *cancellations*:
+#
+#   * "Cancelling since a higher priority waiting request for xnu-refs/heads/main
+#     exists" -- concurrency.cancel-in-progress killed this one because a newer
+#     push arrived.  Re-running it would rebuild a commit nobody is waiting for.
+#   * "The run was canceled by @someone" -- a human stopped it on purpose.
+#
+# and two are *failures*, only one of which is the runner's fault:
+#
+#   * "The job was not acquired by Runner of type hosted even after multiple
+#     attempts" / "Internal server error" -- the runner never arrived, nothing was
+#     compiled, nothing was learned; run it again.  Note GitHub records this as a
+#     plain job *failure*, not a cancellation, which is exactly why the run
+#     conclusion alone cannot classify these.
+#   * "Process completed with exit code 1." (then 2 on the serial rebuild) -- the
+#     compiler answered, and the answer is about the source or the patch series.
+#     Leave it red.
+#
+# So the job's conclusion separates cancelled from failed, and the Build step's
+# conclusion separates "the runner never got here" from "the compiler spoke".
+#
+# There is no attempt cap on purpose: keep retrying until the compiler reports
+# something.  The branch-head check is what keeps an abandoned run from being
+# resurrected after a newer push.
+#
+# This cannot live in xnu.yml: the re-run API only accepts a *completed* run, and
+# any job inside xnu.yml is part of the run it would be re-running.
+#
+# Two things this needs from the repository, or it silently does nothing:
+#   * the file has to be on the default branch -- workflow_run only fires for
+#     workflows that exist there;
+#   * the token has to be allowed actions: write (Settings -> Actions -> Workflow
+#     permissions).  A read-only policy cannot be raised by the permissions block.
+
+on:
+  workflow_run:
+    workflows: ["xnu"]
+    types: [completed]
+
+permissions:
+  actions: write
+  contents: read
+
+jobs:
+  retry-if-no-runner:
+    # A cancelled run is either a manual stop or a superseded one; neither is
+    # worth a rebuild, but the reason is worth printing, so let them through and
+    # decide inside the step.
+    if: github.event.workflow_run.conclusion != 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Re-run only when the compile never reported a result
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+        run: |
+          set -euo pipefail
+
+          # concurrency.cancel-in-progress cancels the previous run whenever a
+          # new push lands.  Re-running that one would rebuild a commit nobody is
+          # waiting for, so only ever retry the branch head.
+          head=$(gh api "/repos/$REPO/actions/runs/$RUN_ID" --jq '.head_sha')
+          latest=$(gh api "/repos/$REPO/commits?per_page=1" --jq '.[0].sha')
+          if [ "$head" != "$latest" ]; then
+            echo "superseded by $latest -- not re-running"
+            exit 0
+          fi
+
+          jobs_json=$(gh api "/repos/$REPO/actions/runs/$RUN_ID/jobs")
+
+          job_conclusion=$(printf '%s' "$jobs_json" \
+            | jq -r '[.jobs[] | select(.name == "build") | .conclusion] | first // "none"' 2>/dev/null) || job_conclusion=none
+          echo "build job conclusion: $job_conclusion"
+
+          # `// []` and `[]?` matter here: a job that never acquired a runner has
+          # no steps at all, and jq refuses to iterate over null -- that would
+          # abort this very step under `set -e`, i.e. exactly the case we retry.
+          echo "build job steps:"
+          printf '%s' "$jobs_json" \
+            | jq -r '.jobs[] | select(.name == "build") | (.steps // [])[]? | "  \(.number). \(.name): \(.conclusion // "not run")"' \
+            || echo "  (no steps recorded)"
+
+          # A cancellation is a decision somebody made -- a manual stop, or
+          # concurrency making room for a newer push -- not a verdict on the code.
+          # Neither is a reason to build again.
+          if [ "$job_conclusion" = "cancelled" ]; then
+            echo "the job was cancelled (manual stop, or superseded by a newer run) -- not re-running"
+            exit 0
+          fi
+
+          # "Build" is the step that runs build.sh.  Its conclusion is the only
+          # honest record of whether the compiler ever answered.
+          build_conclusion=$(printf '%s' "$jobs_json" \
+            | jq -r '[.jobs[] | select(.name == "build") | (.steps // [])[]? | select(.name == "Build") | .conclusion] | first // "none"' 2>/dev/null) || build_conclusion=none
+          echo "Build step conclusion: $build_conclusion"
+
+          case "$build_conclusion" in
+            failure|success)
+              echo "the compile reported $build_conclusion -- a real result about the code, leaving the run red"
+              exit 0
+              ;;
+          esac
+
+          # No cap on retries, so the runner must be the only thing that can be
+          # wrong.  Steps before Build are not innocent: "Dry-run the patch
+          # series" failing means the series is stale, "Fetch build script"
+          # failing may mean vendor/*.tar.gz is missing -- retrying those forever
+          # would hide a real error behind an endless queue of red runs.
+          failed_step=$(printf '%s' "$jobs_json" \
+            | jq -r '[.jobs[] | select(.name == "build") | (.steps // [])[]? | select(.conclusion == "failure") | .name] | first // ""' 2>/dev/null) || failed_step=""
+          echo "first failed step: ${failed_step:-none}"
+
+          case "$failed_step" in
+            ""|"Set up job")
+              echo "::notice title=no runner::the job never got as far as a compile result -- re-running"
+              echo "attempt ${{ github.event.workflow_run.run_attempt }} produced no compile result; retrying until one does"
+              gh api --method POST "/repos/$REPO/actions/runs/$RUN_ID/rerun"
+              ;;
+            *)
+              echo "\"$failed_step\" failed before the compile -- that is a real result about the tree, leaving the run red"
+              exit 0
+              ;;
+          esac
