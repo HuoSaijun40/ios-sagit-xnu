@@ -1,3 +1,122 @@
+diff --git a/bsd/dev/mem.c b/bsd/dev/mem.c
+index c64e636..99cc27d 100644
+--- a/bsd/dev/mem.c
++++ b/bsd/dev/mem.c
+@@ -112,6 +112,100 @@ int mmwrite(dev_t dev, struct uio *uio);
+ int mmioctl(dev_t dev, u_long cmd, caddr_t data, int flag, struct proc *p);
+ int mmrw(dev_t dev, struct uio *uio, enum uio_rw rw);
+ 
++#if defined(SAGIT)
++/*
++ * Which processes' writes to /dev/null come back out on the console.
++ *
++ * launchd points every job's stderr at /dev/null, so a daemon that aborts with
++ * status 6 leaves no reason behind -- abort() is a signal, not a Mach exception,
++ * so the fault dump never runs for it.  Echoing the bytes that were thrown away
++ * is the only way to read the exception text without repacking the root image.
++ * Boot-arg sagitnull=<comma separated names>, sagitnullon=0 to switch off.
++ */
++static char sagit_null_names[64] = "backboardd,SpringBoard";
++static int  sagit_null_on;
++static int  sagit_null_ready;
++static int  sagit_null_lines;
++
++static boolean_t
++sagit_null_wanted(const char *name)
++{
++	const char *p = sagit_null_names;
++
++	if (name == NULL) {
++		return FALSE;
++	}
++	while (*p != 0) {
++		const char *start = p;
++		size_t len;
++
++		while (*p != 0 && *p != ',') {
++			p++;
++		}
++		len = (size_t)(p - start);
++		/*
++		 * No strncmp here: nothing in this kernel declares it (dtrace has to
++		 * carry its own copy), and an implicit declaration is an error.
++		 */
++		if (len > 0) {
++			size_t i;
++
++			for (i = 0; i < len; i++) {
++				if (name[i] != start[i]) {
++					break;
++				}
++			}
++			if (i == len && name[len] == 0) {
++				return TRUE;
++			}
++		}
++		if (*p == ',') {
++			p++;
++		}
++	}
++	return FALSE;
++}
++
++/* Copies up to one line out of the uio and returns true when it took bytes. */
++static boolean_t
++sagit_null_tee(struct uio *uio)
++{
++	proc_t p;
++	char buf[200];
++	size_t n;
++
++	if (!sagit_null_ready) {
++		int on = 1;
++
++		PE_parse_boot_argn("sagitnull", sagit_null_names,
++		    sizeof(sagit_null_names));
++		PE_parse_boot_argn("sagitnullon", &on, sizeof(on));
++		sagit_null_on = on;
++		sagit_null_ready = 1;
++	}
++	if (!sagit_null_on || sagit_null_lines >= 200 ||
++	    uio->uio_rw != UIO_WRITE || uio_resid(uio) <= 0) {
++		return FALSE;
++	}
++	p = current_proc();
++	if (p == NULL || !sagit_null_wanted(p->p_name)) {
++		return FALSE;
++	}
++
++	n = (size_t)uio_resid(uio);
++	if (n > sizeof(buf) - 1) {
++		n = sizeof(buf) - 1;
++	}
++	if (uiomove(buf, (int)n, uio) != 0) {
++		return FALSE;
++	}
++	buf[n] = 0;
++	sagit_null_lines++;
++	printf("|%s| %s", p->p_name, buf);
++	return TRUE;
++}
++#endif
++
+ int
+ mmread(dev_t dev, struct uio *uio)
+ {
+@@ -217,7 +311,12 @@ mmrw(dev_t dev, struct uio *uio, enum uio_rw rw)
+ 				return 0;
+ 			}
+ 			c = uio_curriovlen(uio);
+-
++#if defined(SAGIT)
++			if (sagit_null_tee(uio)) {
++				/* The tee already consumed this chunk. */
++				c = 0;
++			}
++#endif
+ 			error = 0; /* Always succeeds, always consumes all input */
+ 			break;
+ 		case 3:
 diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
 index 4df41ba..808c6a1 100644
 --- a/bsd/kern/bsd_init.c

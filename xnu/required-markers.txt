@@ -58,3 +58,4 @@ DisplayWidth
 IOFBDependentIndex
 IOMFBMaxSrcPixels
 DisplayPipeStrideRequirements
+|%s| %s
