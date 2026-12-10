@@ -1,8 +1,8 @@
 diff --git a/bsd/dev/mem.c b/bsd/dev/mem.c
-index c64e636..99cc27d 100644
+index c64e636..8766f1b 100644
 --- a/bsd/dev/mem.c
 +++ b/bsd/dev/mem.c
-@@ -112,6 +112,100 @@ int mmwrite(dev_t dev, struct uio *uio);
+@@ -112,6 +112,105 @@ int mmwrite(dev_t dev, struct uio *uio);
  int mmioctl(dev_t dev, u_long cmd, caddr_t data, int flag, struct proc *p);
  int mmrw(dev_t dev, struct uio *uio, enum uio_rw rw);
  
@@ -64,7 +64,7 @@ index c64e636..99cc27d 100644
 +static boolean_t
 +sagit_null_tee(struct uio *uio)
 +{
-+	proc_t p;
++	char name[32];
 +	char buf[200];
 +	size_t n;
 +
@@ -81,8 +81,13 @@ index c64e636..99cc27d 100644
 +	    uio->uio_rw != UIO_WRITE || uio_resid(uio) <= 0) {
 +		return FALSE;
 +	}
-+	p = current_proc();
-+	if (p == NULL || !sagit_null_wanted(p->p_name)) {
++	/*
++	 * struct proc is not a complete type in this translation unit (proc.h only
++	 * forward-declares it here), so p->p_name does not compile.  proc_selfname()
++	 * is declared right there and is what the rest of bsd/ uses for this.
++	 */
++	proc_selfname(name, sizeof(name));
++	if (!sagit_null_wanted(name)) {
 +		return FALSE;
 +	}
 +
@@ -95,7 +100,7 @@ index c64e636..99cc27d 100644
 +	}
 +	buf[n] = 0;
 +	sagit_null_lines++;
-+	printf("|%s| %s", p->p_name, buf);
++	printf("|%s| %s", name, buf);
 +	return TRUE;
 +}
 +#endif
@@ -103,7 +108,7 @@ index c64e636..99cc27d 100644
  int
  mmread(dev_t dev, struct uio *uio)
  {
-@@ -217,7 +311,12 @@ mmrw(dev_t dev, struct uio *uio, enum uio_rw rw)
+@@ -217,7 +316,12 @@ mmrw(dev_t dev, struct uio *uio, enum uio_rw rw)
  				return 0;
  			}
  			c = uio_curriovlen(uio);
