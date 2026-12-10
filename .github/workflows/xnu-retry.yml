@@ -10,6 +10,10 @@ name: xnu-retry
 #     push arrived.  Re-running it would rebuild a commit nobody is waiting for.
 #   * "The run was canceled by @someone" -- a human stopped it on purpose.
 #
+# Both of those are cancellations, but so is "not acquired by Runner": run #485
+# shows "Failure" in the UI while its build *job* conclusion is cancelled.  The
+# annotation text, not the conclusion, is what tells them apart.
+#
 # and two are *failures*, only one of which is the runner's fault:
 #
 #   * "The job was not acquired by Runner of type hosted even after multiple
@@ -44,6 +48,7 @@ on:
 
 permissions:
   actions: write
+  checks: read
   contents: read
 
 jobs:
@@ -61,6 +66,14 @@ jobs:
           RUN_ID: ${{ github.event.workflow_run.id }}
         run: |
           set -euo pipefail
+
+          # One place that actually re-runs, so the three reasons to do it cannot
+          # drift apart.
+          rerun_because() {
+            echo "::notice title=$1::$2"
+            gh api --method POST "/repos/$REPO/actions/runs/$RUN_ID/rerun"
+            exit 0
+          }
 
           # concurrency.cancel-in-progress cancels the previous run whenever a
           # new push lands.  Re-running that one would rebuild a commit nobody is
@@ -86,11 +99,51 @@ jobs:
             | jq -r '.jobs[] | select(.name == "build") | (.steps // [])[]? | "  \(.number). \(.name): \(.conclusion // "not run")"' \
             || echo "  (no steps recorded)"
 
-          # A cancellation is a decision somebody made -- a manual stop, or
-          # concurrency making room for a newer push -- not a verdict on the code.
-          # Neither is a reason to build again.
+          # The conclusions alone are not enough.  Run #485 was "Manually
+          # triggered ... Failure" with "The job was not acquired by Runner of
+          # type hosted", yet its *job* conclusion is cancelled -- so a plain
+          # "cancelled means a human did it" rule skips exactly the case worth
+          # retrying.  The annotation text is what separates them:
+          #
+          #   not acquired by Runner / Internal server error -> the runner's fault
+          #   higher priority waiting request                 -> superseded
+          #   was canceled by @...                            -> a human stopped it
+          check_id=$(printf '%s' "$jobs_json" \
+            | jq -r '.jobs[] | select(.name == "build") | .check_run_url // ""' 2>/dev/null \
+            | sed -e 's#.*/##' -e 's#[^0-9].*##') || check_id=""
+          annotations=""
+          if [ -n "$check_id" ]; then
+            annotations=$(gh api "/repos/$REPO/check-runs/$check_id/annotations" \
+              --jq '[.[] | ((.title // "") + " " + (.message // ""))] | join(" | ")' 2>/dev/null) || annotations=""
+          fi
+          echo "annotations: ${annotations:-none}"
+
+          if printf '%s' "$annotations" | grep -qi 'not acquired by runner'; then
+            echo "the runner was never acquired -- that says nothing about the code"
+            rerun_because "no runner" "the job never acquired a runner; re-running"
+          fi
+          if printf '%s' "$annotations" | grep -qi 'internal server error'; then
+            echo "GitHub reported an internal server error -- nothing was learned"
+            rerun_because "github error" "GitHub reported an internal server error; re-running"
+          fi
+          if printf '%s' "$annotations" | grep -qiE 'higher priority waiting request|was canceled by'; then
+            echo "the run was cancelled on purpose (superseded or stopped by hand) -- not re-running"
+            exit 0
+          fi
+
+          # Annotations unreadable (no checks: read, or an older run): fall back
+          # to the shape of the run itself.  "Run failed while its job was
+          # cancelled" is the no-runner signature -- a manual cancel or a
+          # superseded run leaves the *run* cancelled, not failed.
+          if [ -z "$annotations" ] && [ "$job_conclusion" = "cancelled" ] \
+              && [ "${{ github.event.workflow_run.conclusion }}" = "failure" ]; then
+            echo "run failed but the job was cancelled, and no annotation says why -- treating it as a missing runner"
+            rerun_because "no runner" "no annotation explains the cancellation; treating it as a missing runner"
+          fi
+
+          # Nothing explained itself, so fall back to what the job actually did.
           if [ "$job_conclusion" = "cancelled" ]; then
-            echo "the job was cancelled (manual stop, or superseded by a newer run) -- not re-running"
+            echo "cancelled with no explanation in the annotations -- not re-running"
             exit 0
           fi
 
@@ -118,9 +171,8 @@ jobs:
 
           case "$failed_step" in
             ""|"Set up job")
-              echo "::notice title=no runner::the job never got as far as a compile result -- re-running"
               echo "attempt ${{ github.event.workflow_run.run_attempt }} produced no compile result; retrying until one does"
-              gh api --method POST "/repos/$REPO/actions/runs/$RUN_ID/rerun"
+              rerun_because "no runner" "the job never got as far as a compile result; re-running"
               ;;
             *)
               echo "\"$failed_step\" failed before the compile -- that is a real result about the tree, leaving the run red"
