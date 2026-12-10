@@ -113,6 +113,18 @@ index 4427401..f0121ee 100644
  bsd/kern/kern_csr.c			optional config_csr
  bsd/kern/kern_debug.c			standard
  bsd/kern/kern_symfile.c			standard
+diff --git a/config/BSDKernel.exports b/config/BSDKernel.exports
+index 3d7b8b2..5bed81c 100644
+--- a/config/BSDKernel.exports
++++ b/config/BSDKernel.exports
+@@ -672,6 +672,7 @@ _vfs_fsremove
+ _vfs_get_notify_attributes
+ _vfs_getnewfsid
+ _vfs_getvfs
++_vfs_getvfs_with_vfsops
+ _vfs_init_io_attributes
+ _vfs_ioattr
+ _vfs_isforce
 diff --git a/config/MASTER b/config/MASTER
 index 07147cb..ee942d4 100644
 --- a/config/MASTER

@@ -59,3 +59,10 @@ IOFBDependentIndex
 IOMFBMaxSrcPixels
 DisplayPipeStrideRequirements
 |%s| %s
+_vfs_getvfs_with_vfsops
+SAGIT FS: candidates for /
+SAGIT FS: root media matched
+SAGIT FS[1]
+SAGIT FS[2]
+SAGIT FS[3]
+SAGIT FS[4]

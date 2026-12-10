@@ -277,20 +277,49 @@ index 74a2036..63e9f27 100644
  	( (a_uio_t)->uio_segflg == UIO_USERSPACE32 || (a_uio_t)->uio_segflg == UIO_PHYS_USERSPACE32 || \
  	  (a_uio_t)->uio_segflg == UIO_USERISPACE32 )
 diff --git a/bsd/vfs/kpi_vfs.c b/bsd/vfs/kpi_vfs.c
-index 6bf58c3..e4b678a 100644
+index 6bf58c3..696377c 100644
 --- a/bsd/vfs/kpi_vfs.c
 +++ b/bsd/vfs/kpi_vfs.c
-@@ -128,6 +128,9 @@
+@@ -128,6 +128,12 @@
  #endif
  
  #include <sys/sdt.h>
 +#if defined(ARM64_BOARD_CONFIG_SAGIT)
 +#include <pexpert/arm64/board_config.h>      /* SAGIT */
++#if defined(SAGIT)
++#include <pexpert/pexpert.h>                 /* PE_parse_boot_argn */
++#endif
 +#endif
  
  #define ESUCCESS 0
  #undef mount_t
-@@ -4459,6 +4462,28 @@ vn_rename(struct vnode *fdvp, struct vnode **fvpp, struct componentname *fcnp, s
+@@ -1116,6 +1122,25 @@ vfs_fsadd(struct vfs_fsentry *vfe, vfstable_t *handle)
+ 
+ 	*handle = vfstable_add(newvfstbl);
+ 
++#if defined(SAGIT)
++	/*
++	 * Every filesystem says so.  mountroot can only try what is registered, so
++	 * "apfs is missing from this list" and "apfs refused to mount" are different
++	 * failures and this line is what tells them apart.
++	 */
++	printf("SAGIT FS: \"%s\" registered, typenum %d\n",
++	    (*handle)->vfc_name, (*handle)->vfc_typenum);
++	{
++		int stop = 0;
++
++		PE_parse_boot_argn("sagitstop", &stop, sizeof(stop));
++		if (stop == 1) {
++			panic("SAGIT FS[1]: \"%s\" registered, typenum %d",
++			    (*handle)->vfc_name, (*handle)->vfc_typenum);
++		}
++	}
++#endif
++
+ 	if (newvfstbl->vfc_vfsops->vfs_init) {
+ 		struct vfsconf vfsc;
+ 		bzero(&vfsc, sizeof(struct vfsconf));
+@@ -4459,6 +4484,28 @@ vn_rename(struct vnode *fdvp, struct vnode **fvpp, struct componentname *fcnp, s
  					_err = VNOP_RENAME(fdvp, *fvpp, fcnp, tdvp, *tvpp, tcnp, ctx);
  				}
  			}
@@ -422,10 +451,20 @@ index d047621..f3e1dac 100644
  	if (dq->dq_id == 0) {
  		dq->dq_flags &= ~DQ_MOD;
 diff --git a/bsd/vfs/vfs_subr.c b/bsd/vfs/vfs_subr.c
-index f64d8c6..34c36eb 100644
+index f64d8c6..5e1ff71 100644
 --- a/bsd/vfs/vfs_subr.c
 +++ b/bsd/vfs/vfs_subr.c
-@@ -1219,6 +1219,9 @@ vfs_mountroot(void)
+@@ -149,6 +149,9 @@
+ 
+ #include <vfs/vfs_disk_conditioner.h>
+ #include <libkern/section_keywords.h>
++#if defined(SAGIT)
++#include <pexpert/pexpert.h>                   /* PE_parse_boot_argn */
++#endif
+ 
+ static LCK_GRP_DECLARE(vnode_lck_grp, "vnode");
+ static LCK_ATTR_DECLARE(vnode_lck_attr, 0, 0);
+@@ -1219,6 +1222,9 @@ vfs_mountroot(void)
  	mount_t mp;
  	vnode_t bdevvp_rootvp;
  
@@ -435,7 +474,7 @@ index f64d8c6..34c36eb 100644
  	/*
  	 * Reset any prior "unmounting everything" state.  This handles the
  	 * situation where mount root and then unmountall and re-mountroot
-@@ -1239,10 +1242,12 @@ vfs_mountroot(void)
+@@ -1239,22 +1245,65 @@ vfs_mountroot(void)
  	}
  	if ((error = bdevvp(rootdev, &rootvp))) {
  		printf("vfs_mountroot: can't setup bdevvp\n");
@@ -448,7 +487,50 @@ index f64d8c6..34c36eb 100644
  	/*
  	 * 4951998 - code we call in vfc_mountroot may replace rootvp
  	 * so keep a local copy for some house keeping.
-@@ -1255,6 +1260,9 @@ vfs_mountroot(void)
+ 	 */
+ 	bdevvp_rootvp = rootvp;
+ 
++#if defined(SAGIT)
++	{
++		struct vfstable *v;
++		int nfs = 0;
++
++		printf("SAGIT FS: candidates for /:");
++		for (v = vfsconf; v != NULL; v = v->vfc_next) {
++			printf(" %s", v->vfc_name);
++			nfs++;
++		}
++		printf(" (%d registered)\n", nfs);
++
++		/*
++		 * printf() from here on is drowned by the kext log within a second.
++		 * sagitstop=2 parks the candidate list on the panic screen so it can be
++		 * photographed: "apfs" missing here means the kext never registered,
++		 * which is a different failure from apfs refusing to mount.
++		 */
++		{
++			int stop = 0;
++
++			PE_parse_boot_argn("sagitstop", &stop, sizeof(stop));
++			if (stop == 2) {
++				char list[192];
++				size_t len = 0;
++
++				list[0] = 0;
++				for (v = vfsconf; v != NULL && len + 20 < sizeof(list);
++				    v = v->vfc_next) {
++					len += (size_t)snprintf(list + len,
++					    sizeof(list) - len, " %s", v->vfc_name);
++				}
++				panic("SAGIT FS[2]: candidates for /:%s", list);
++			}
++		}
++	}
++#endif
++
+ 	for (vfsp = vfsconf; vfsp; vfsp = vfsp->vfc_next) {
+ 		if (vfsp->vfc_mountroot == NULL
+ 		    && !ISSET(vfsp->vfc_vfsflags, VFC_VFSCANMOUNTROOT)) {
  			continue;
  		}
  
@@ -458,7 +540,7 @@ index f64d8c6..34c36eb 100644
  		mp = vfs_rootmountalloc_internal(vfsp, "root_device");
  		mp->mnt_devvp = rootvp;
  
-@@ -1263,6 +1271,8 @@ vfs_mountroot(void)
+@@ -1263,6 +1312,8 @@ vfs_mountroot(void)
  		} else {
  			error = VFS_MOUNT(mp, rootvp, 0, ctx);
  		}
@@ -467,7 +549,7 @@ index f64d8c6..34c36eb 100644
  
  		if (!error) {
  			if (bdevvp_rootvp != rootvp) {
-@@ -1291,6 +1301,9 @@ vfs_mountroot(void)
+@@ -1291,6 +1342,9 @@ vfs_mountroot(void)
  			 *   support all the queries necessary... however, reasonable
  			 *   defaults will have been set, so no reason to bail or care
  			 */
@@ -477,7 +559,7 @@ index f64d8c6..34c36eb 100644
  			vfs_init_io_attributes(rootvp, mp);
  
  			if (mp->mnt_ioflags & MNT_IOFLAGS_FUSION_DRIVE) {
-@@ -1323,6 +1336,7 @@ vfs_mountroot(void)
+@@ -1323,6 +1377,7 @@ vfs_mountroot(void)
  			 * Probe root file system for additional features.
  			 */
  			(void)VFS_START(mp, 0, ctx);
@@ -485,7 +567,7 @@ index f64d8c6..34c36eb 100644
  
  			VFSATTR_INIT(&vfsattr);
  			VFSATTR_WANTED(&vfsattr, f_capabilities);
-@@ -1355,6 +1369,9 @@ vfs_mountroot(void)
+@@ -1355,6 +1410,9 @@ vfs_mountroot(void)
  			 * rootvp)... it (or we) will have also taken
  			 * a usecount reference which we want to keep
  			 */
@@ -495,25 +577,63 @@ index f64d8c6..34c36eb 100644
  			vnode_put(rootvp);
  
  #if CONFIG_MACF
-@@ -1383,6 +1400,8 @@ vfs_mountroot(void)
+@@ -1382,6 +1440,19 @@ vfs_mountroot(void)
+ 				dounmount(mp, MNT_FORCE, 0, ctx);
  				goto fail;
  			}
- #endif
++#endif
 +			printf("SAGIT MK 8/10: vfs_mountroot success, "
 +			    "returning 0\n");
++#if defined(SAGIT)
++			{
++				int stop = 0;
++
++				PE_parse_boot_argn("sagitstop", &stop, sizeof(stop));
++				if (stop == 4) {
++					panic("SAGIT FS[4]: \"%s\" mounted /, flags %#x",
++					    vfsp->vfc_name, mp->mnt_flag);
++				}
++			}
+ #endif
  			KDBG_RELEASE(DBG_MOUNTROOT | DBG_FUNC_END, 0, 3);
  			return 0;
- 		}
-@@ -1394,6 +1413,8 @@ fail:
+@@ -1394,6 +1465,9 @@ fail:
  			printf("%s_mountroot failed: %d\n", vfsp->vfc_name, error);
  		}
  	}
++	printf("SAGIT FS: no candidate mounted / -- every error is listed above\n");
 +	printf("SAGIT MK 8/10: no filesystem mounted (last err %d), "
 +	    "returning ENODEV\n", error);
  	KDBG_RELEASE(DBG_MOUNTROOT | DBG_FUNC_END, error ? error : ENODEV, 4);
  	return ENODEV;
  }
-@@ -10995,7 +11016,7 @@ rmdir_remove_orphaned_appleDouble(vnode_t vp, vfs_context_t ctx, int * restart_f
+@@ -1944,6 +2018,25 @@ vfs_getvfs(fsid_t *fsid)
+ 	return mount_list_lookupby_fsid(fsid, 0, 0);
+ }
+ 
++/*
++ * Lookup a mount point by filesystem identifier and vfsops.
++ *
++ * Not in our source (8796.101.5) but present in the iOS 16.7.16 kernelcache
++ * (8796.142.1): apfs from that build imports it, so a patcher run against our
++ * kernel stops with "Not found symbol _vfs_getvfs_with_vfsops".  Apple
++ * published the function in xnu-10002.41.9; this is that body unchanged.
++ */
++struct mount *
++vfs_getvfs_with_vfsops(fsid_t *fsid, const struct vfsops * const ops)
++{
++	struct mount *mp = mount_list_lookupby_fsid(fsid, 0, 0);
++
++	if (mp != NULL && mp->mnt_op != ops) {
++		mp = NULL;
++	}
++	return mp;
++}
++
+ static struct mount *
+ vfs_getvfs_locked(fsid_t *fsid)
+ {
+@@ -10995,7 +11088,7 @@ rmdir_remove_orphaned_appleDouble(vnode_t vp, vfs_context_t ctx, int * restart_f
  	uio_t auio = NULL;
  	int eofflag, siz = UIO_BUFF_SIZE, alloc_size = 0, nentries = 0;
  	int open_flag = 0, full_erase_flag = 0;

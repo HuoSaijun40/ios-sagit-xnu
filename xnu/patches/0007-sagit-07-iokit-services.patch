@@ -2724,10 +2724,22 @@ index 2b14eda..0c9a74a 100644
      "     'IOClass'         = IOPanicPlatform;"
      "     'IOProviderClass' = IOPlatformExpertDevice;"
 diff --git a/iokit/bsddev/IOKitBSDInit.cpp b/iokit/bsddev/IOKitBSDInit.cpp
-index 5219fb0..670887c 100644
+index 5219fb0..4ac1d98 100644
 --- a/iokit/bsddev/IOKitBSDInit.cpp
 +++ b/iokit/bsddev/IOKitBSDInit.cpp
-@@ -766,6 +766,24 @@ IOFindBSDRoot( char * rootName, unsigned int rootNameSize,
+@@ -716,6 +716,11 @@ IOFindBSDRoot( char * rootName, unsigned int rootNameSize,
+ 				unserializedContainer = OSUnserializeXML((char *)data->getBytesNoCopy());
+ 				matching = OSDynamicCast(OSDictionary, unserializedContainer);
+ 				if (matching) {
++#if defined(ARM64_BOARD_CONFIG_SAGIT)
++					printf("SAGIT FS: /chosen/root-matching = %.*s\n",
++					    (int)data->getLength(),
++					    (const char *)data->getBytesNoCopy());
++#endif
+ 					continue;
+ 				}
+ 			}
+@@ -766,6 +771,24 @@ IOFindBSDRoot( char * rootName, unsigned int rootNameSize,
  		}
  	}
  
@@ -2752,7 +2764,30 @@ index 5219fb0..670887c 100644
  //
  //	Now check if we are trying to root on a memory device
  //
-@@ -1490,6 +1508,10 @@ IOTaskHasStringEntitlement(task_t task, const char *entitlement, const char *val
+@@ -910,6 +933,22 @@ IOFindBSDRoot( char * rootName, unsigned int rootNameSize,
+ 		}
+ 	} while (!service);
+ 
++#if defined(ARM64_BOARD_CONFIG_SAGIT)
++	if (service) {
++		int stop = 0;
++
++		printf("SAGIT FS: root media matched \"%s\" (%s)\n",
++		    service->getName(), mediaProperty ? mediaProperty : "no media property");
++		PE_parse_boot_argn("sagitstop", &stop, sizeof(stop));
++		if (stop == 3) {
++			panic("SAGIT FS[3]: root media \"%s\", property %s, dev %d/%d",
++			    service->getName(),
++			    mediaProperty ? mediaProperty : "none",
++			    (int)major(*root), (int)minor(*root));
++		}
++	}
++#endif
++
+ 	OSSafeReleaseNULL(matching);
+ 
+ 	if (service && mediaProperty) {
+@@ -1490,6 +1529,10 @@ IOTaskHasStringEntitlement(task_t task, const char *entitlement, const char *val
  	if (task == kernel_task || entitlement == NULL || value == NULL) {
  		return false;
  	}
@@ -2763,7 +2798,7 @@ index 5219fb0..670887c 100644
  	proc_t proc = (proc_t)get_bsdtask_info(task);
  
  	kern_return_t ret = amfi->OSEntitlements.queryEntitlementStringWithProc(
-@@ -1521,6 +1543,10 @@ IOTaskHasEntitlement(task_t task, const char *entitlement)
+@@ -1521,6 +1564,10 @@ IOTaskHasEntitlement(task_t task, const char *entitlement)
  	if (task == kernel_task || entitlement == NULL) {
  		return false;
  	}
@@ -2774,7 +2809,7 @@ index 5219fb0..670887c 100644
  	proc_t proc = (proc_t)get_bsdtask_info(task);
  
  	kern_return_t ret = amfi->OSEntitlements.queryEntitlementBooleanWithProc(
-@@ -1554,6 +1580,10 @@ IOTaskGetEntitlement(task_t task, const char *entitlement)
+@@ -1554,6 +1601,10 @@ IOTaskGetEntitlement(task_t task, const char *entitlement)
  	if (task == kernel_task || entitlement == NULL) {
  		return NULL;
  	}
