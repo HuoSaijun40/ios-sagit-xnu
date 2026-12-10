@@ -388,10 +388,10 @@ index 0000000..e1b85ed
 +#endif /* SAGIT */
 diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
 new file mode 100644
-index 0000000..0f9b666
+index 0000000..403c96b
 --- /dev/null
 +++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
-@@ -0,0 +1,765 @@
+@@ -0,0 +1,863 @@
 +/*
 + * Built-in IOMobileFramebuffer for SWEET: the ABL's continuous-splash
 + * framebuffer (1080x2400 a8r8g8b8 in RAM, the panel scans it out by
@@ -497,6 +497,27 @@ index 0000000..0f9b666
 +#define SAGIT_FB_WIDTH                  1080
 +#define SAGIT_FB_HEIGHT                 1920
 +#define SAGIT_FB_ROWBYTES               (SAGIT_FB_WIDTH * 4)
++
++/*
++ * The display stack reads a property set off the service, not just a class
++ * match: Location tells it this is the internal panel, IOFBDependentIndex/ID
++ * identify it, and the size/stride/alignment dictionaries describe the surface
++ * it may hand us.  The XNUProject QcomDisplay driver (Mi 6, iOS 18) publishes
++ * exactly this set, and its SpringBoard finds a main display; ours published
++ * three keys and the framework opened the service without ever asking it
++ * anything.
++ */
++static void
++sweet_set_prop_number(OSDictionary *dict, const char *key, UInt64 value,
++    UInt32 bits)
++{
++	OSNumber *num = OSNumber::withNumber(value, bits);
++
++	if (num != NULL) {
++		dict->setObject(key, num);
++		num->release();
++	}
++}
 +
 +class IOMobileFramebuffer : public IOService {
 +	OSDeclareDefaultStructors(IOMobileFramebuffer);
@@ -678,7 +699,84 @@ index 0000000..0f9b666
 +
 +	setProperty(kIOUserClientClassKey, "IOMobileFramebufferUserClient");
 +	setProperty("external", false);
-+	setProperty("DisplayPipePlaneBaseAlignment", 64ULL, 32);
++
++	/* What the display stack reads to recognise a main, internal panel. */
++	setProperty("Location", "Internal");
++	setProperty("IOFBDependentIndex", 0ULL, 32);
++	setProperty("IOFBDependentID", 0ULL, 32);
++	setProperty("DisplayWidth", fWidth, 32);
++	setProperty("DisplayHeight", fHeight, 32);
++	setProperty("Width", fWidth, 32);
++	setProperty("Height", fHeight, 32);
++	setProperty("RowBytes", fRowBytes, 32);
++	setProperty("BitsPerPixel", 32ULL, 32);
++	setProperty("PixelFormat", "BGRA");
++	setProperty("dot-pitch", SWEET_FB_DOT_PITCH, 32);
++	setProperty("IOMFBSupportsXFlip", false);
++	setProperty("IOMFBSupportsYFlip", false);
++
++	/* Surface geometry: dictionaries, as the reference driver publishes them. */
++	{
++		OSDictionary *alignment = OSDictionary::withCapacity(6);
++		OSDictionary *stride = OSDictionary::withCapacity(2);
++		OSDictionary *limits = OSDictionary::withCapacity(6);
++		OSDictionary *scaling = OSDictionary::withCapacity(4);
++		OSDictionary *refresh = OSDictionary::withCapacity(6);
++
++		if (alignment != NULL) {
++			sweet_set_prop_number(alignment, "DefaultStride", fRowBytes, 32);
++			sweet_set_prop_number(alignment, "TileX_Alignment", 1, 32);
++			sweet_set_prop_number(alignment, "TileY_Alignment", 1, 32);
++			sweet_set_prop_number(alignment, "LinearX_Alignment", 64, 32);
++			sweet_set_prop_number(alignment, "LinearY_Alignment", 1, 32);
++			sweet_set_prop_number(alignment, "PlaneBaseAlignmentLinear", 64, 32);
++			setProperty("DisplayPipePlaneBaseAlignment", alignment);
++			alignment->release();
++		}
++		if (stride != NULL) {
++			sweet_set_prop_number(stride, "StrideLinearHorizontal", 64, 32);
++			sweet_set_prop_number(stride, "StrideLinearVertical", 1, 32);
++			setProperty("DisplayPipeStrideRequirements", stride);
++			stride->release();
++		}
++		if (limits != NULL) {
++			sweet_set_prop_number(limits, "MaxSrcRectWidth", fWidth, 32);
++			sweet_set_prop_number(limits, "MaxSrcRectTotal",
++			    (UInt64)fWidth * fHeight, 32);
++			sweet_set_prop_number(limits, "MaxSrcBufferWidth", fWidth, 32);
++			sweet_set_prop_number(limits, "MaxSrcBufferHeight", fHeight, 32);
++			sweet_set_prop_number(limits, "IOMFBCompressionSupport", 0, 32);
++			sweet_set_prop_number(limits, "IOMFBMaxCompressedSizeInBytes", 0, 32);
++			setProperty("IOMFBMaxSrcPixels", limits);
++			limits->release();
++		}
++		if (scaling != NULL) {
++			sweet_set_prop_number(scaling, "RGBLayer_MinScaleFraction", 1, 32);
++			sweet_set_prop_number(scaling, "RGBLayer_MaxScale", 1, 32);
++			sweet_set_prop_number(scaling, "YUVLayer_MinScaleFraction", 1, 32);
++			sweet_set_prop_number(scaling, "YUVLayer_MaxScale", 1, 32);
++			setProperty("IOMFBScalingLimits", scaling);
++			scaling->release();
++		}
++		if (refresh != NULL) {
++			UInt64 ticks = 0;
++
++			nanoseconds_to_absolutetime(1000000000ULL / 60, &ticks);
++			sweet_set_prop_number(refresh, "displayMinRefreshInterval",
++			    (1ULL << 32) / 60, 32);
++			sweet_set_prop_number(refresh, "displayMinRefreshIntervalMachTime",
++			    ticks, 64);
++			sweet_set_prop_number(refresh, "displayMaxRefreshInterval",
++			    (1ULL << 32) / 60, 32);
++			sweet_set_prop_number(refresh, "displayMaxRefreshIntervalMachTime",
++			    ticks, 64);
++			sweet_set_prop_number(refresh, "displayRefreshStep", 0, 32);
++			sweet_set_prop_number(refresh, "displayRefreshStepMachTime", 0, 64);
++			setProperty("IOMFBDisplayRefresh", refresh);
++			refresh->release();
++		}
++	}
++
 +	registerService();
 +	printf("SWEET FB: AppleCLCD %ux%u stride %u at 0x%llx, default surface %u\n",
 +	    fWidth, fHeight, fRowBytes, fPhys, fSurface->id);
