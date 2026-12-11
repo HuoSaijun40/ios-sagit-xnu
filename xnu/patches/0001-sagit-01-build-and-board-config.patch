@@ -857,7 +857,7 @@ index 78315a2..3562c0a 100644
  #else /* TARGET_OS_IPHONE && !TARGET_OS_SIMULATOR */
  #define APPLE_KEXT_VTABLE_PADDING   1
 diff --git a/makedefs/MakeInc.def b/makedefs/MakeInc.def
-index 79933cc..8a6b6ab 100644
+index 79933cc..9dfe864 100644
 --- a/makedefs/MakeInc.def
 +++ b/makedefs/MakeInc.def
 @@ -29,7 +29,7 @@ SUPPORTED_ARM64_MACHINE_CONFIGS = NONE
@@ -925,6 +925,21 @@ index 79933cc..8a6b6ab 100644
  
  CFLAGS_RELEASEX86_64 = -O2
  CFLAGS_DEVELOPMENTX86_64 = -O2
+@@ -874,6 +894,14 @@ ifneq ($(PLATFORM),MacOSX)
+ DO_CTFMERGE := 0
+ endif
+ endif
++# SAGIT: PLATFORM is MacOSX here (dxb builds with SDKROOT=macosx), so the rule
++# above never fires and we get a __CTF segment with vmsize 0 that shares its
++# vmaddr with __LINKEDIT.  Nothing consumes CTF -- the dSYM is separate -- and
++# kernelcache_patcher's verifier rejects the image because of it
++# ("kernel/__CTF: invalid VM size", then "overlap __CTF and __LINKEDIT").
++ifeq ($(CURRENT_MACHINE_CONFIG),SAGIT)
++DO_CTFMERGE := 0
++endif
+ endif # DO_CTFMERGE
+ 
+ 
 diff --git a/osfmk/arm64/tunables/tunables.s b/osfmk/arm64/tunables/tunables.s
 new file mode 100644
 index 0000000..8137e3e
