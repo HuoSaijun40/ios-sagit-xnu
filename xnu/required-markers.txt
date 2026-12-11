@@ -1,1 +1,70 @@
-
+SAGIT BI 8/8
+SAGIT CPU: boot thread starting cpu %u
+bootb %u
+SAGIT PF:
+sagit_probe_only
+SAGIT PF: END
+SAGIT SKIP CACHE INTEGRITY
+SAGIT MP: enter
+SAGIT PF: open
+SAGIT DIAG:
+SAGIT DIAG: ===== BEGIN =====
+sagit_diag_park
+SAGIT DIAG: %s len=
+SAGIT DIAG: bad=0x%x
+SAGIT DIAG: arr off=0x%x cnt=%u
+SAGIT DIAG: arr miss=%u first=
+SAGIT PLATFORM BINARY
+SAGIT CS IDENTITY
+bindfs
+SAGIT BINDFS MOUNT
+SAGIT AKS:
+SAGIT: userspace panic ignored
+SAGIT CS: %s csflags=0x%x
+SAGIT AMFI:
+SAGIT NO IOMEDIA
+SAGIT EXIT:
+SAGIT FAULT:
+SAGIT HFS:
+blk %u num %u who %s
+SAGIT HFS: bad node blk
+SAGIT FAULT: pc 0x
+SAGIT FAULT: lit 0x
+SAGIT CS: reject
+SAGIT CS: accept page
+SAGIT KERNEL: patch series through
+SAGIT FAULT: regs x0
+lastmap %u ff %lld
+SAGIT HFS: %s is marked inconsistent
+SAGIT IOKit: waitForService(%s) found nothing
+repeat x%d
+SWEET FB: AppleCLCD
+SWEET SURF: IOCoreSurfaceRoot registered
+SWEET FB: summary
+SWEET FB: disabled (boot-arg sagitfb=0)
+SAGIT DT: arm-io child
+SAGIT VFS: RENAME_SWAP via exchangedata
+SWEET FB: AppleCLCD attached to
+SAGIT DT: display nub
+SAGIT FBSTATE: %d
+SWEET FB: dt displays=
+SWEET FB: path 
+SAGIT DT: %s device_type is now a string
+SAGIT FBSTATE: %d dt=%d str=%d nub=%d open=%d sel=%d vsync=%llu
+SWEET FB: work loop %s
+SWEET FB: vsync %llu
+SWEET FB: %s closes the display
+DisplayWidth
+IOFBDependentIndex
+IOMFBMaxSrcPixels
+DisplayPipeStrideRequirements
+|%s| %s
+SAGIT FS: candidates for /
+SAGIT FS: root media matched
+SAGIT FS[1]
+SAGIT FS[2]
+SAGIT FS[3]
+SAGIT FS[4]
+sagitstop
+registered, typenum
+SAGIT FS: no candidate mounted
