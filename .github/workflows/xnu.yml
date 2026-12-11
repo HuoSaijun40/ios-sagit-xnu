@@ -14,8 +14,13 @@ on:
         description: macOS release whose xnu to build (13.5 = xnu-8796, iOS 16 era)
         default: "13.5"
       kernel_config:
-        description: RELEASE / DEVELOPMENT / DEBUG
-        default: DEVELOPMENT
+        description: >-
+          RELEASE / DEVELOPMENT / DEBUG. Default RELEASE: Apple's iOS kernelcache
+          is a RELEASE build, and DEVELOPMENT changes #if branches inside
+          libkern -- the OSMetaClass vtable then no longer matches the one
+          kernelcache_patcher reads out of the iOS image (209 vtable rejects).
+          Build DEVELOPMENT only when you need the extra assertions.
+        default: RELEASE
       machine_config:
         description: xnu MACHINE_CONFIG (SAGIT = Xiaomi Mi 6 / msm8998)
         default: SAGIT
@@ -43,7 +48,7 @@ env:
   DXB_REPO: https://github.com/blacktop/darwin-xnu-build
   DXB_SHA: 663906528d1cd5ea8fde7de6f16de73db9511549
   MACOS_VERSION: ${{ inputs.macos_version || '13.5' }}
-  KERNEL_CONFIG: ${{ inputs.kernel_config || 'DEVELOPMENT' }}
+  KERNEL_CONFIG: ${{ inputs.kernel_config || 'RELEASE' }}
   MACHINE_CONFIG: ${{ inputs.machine_config || 'SAGIT' }}
 
 jobs:
@@ -437,5 +442,3 @@ jobs:
           name: xnu-kernel
           path: out/
           if-no-files-found: warn
-
-
