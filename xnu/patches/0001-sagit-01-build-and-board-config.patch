@@ -348,8 +348,43 @@ index f731d43..40b99b2 100644
 +iokit/Kernel/arm/hid/IOHIDEventServiceUserClient.cpp             optional iokitcpp
 +iokit/Kernel/arm/SweetSurface.cpp                                optional iokitcpp
 +iokit/Kernel/arm/SweetFramebuffer.cpp                            optional iokitcpp
+diff --git a/libkern/libkern/c++/OSMetaClass.h b/libkern/libkern/c++/OSMetaClass.h
+index 78315a2..3562c0a 100644
+--- a/libkern/libkern/c++/OSMetaClass.h
++++ b/libkern/libkern/c++/OSMetaClass.h
+@@ -162,18 +162,26 @@ class OSInterface
+ 
+ #ifdef XNU_KERNEL_PRIVATE
+ 
+-#if !XNU_TARGET_OS_OSX
++#if defined(SAGIT_IOS_KEXT_LAYOUT) || !XNU_TARGET_OS_OSX
++/*
++ * SAGIT: the boot chain is a macOS-flavoured build (build.sh hardcodes
++ * SDKROOT=macosx, so XNU_TARGET_OS_OSX is set) but every kext we relink comes
++ * from an iOS kernelcache, which was compiled with padding 0.  The eight
++ * reserved slots macOS adds here shift every derived vtable, so the relinker
++ * rejects 200+ classes (OSObject: iOS 26 slots vs ours 40).  Ask for the iOS
++ * layout explicitly instead of pretending to be iOS everywhere.
++ */
+ #define APPLE_KEXT_VTABLE_PADDING   0
+-#else /* !XNU_TARGET_OS_OSX */
++#else /* defined(SAGIT_IOS_KEXT_LAYOUT) || !XNU_TARGET_OS_OSX */
+ #define APPLE_KEXT_VTABLE_PADDING   1
+-#endif /* !XNU_TARGET_OS_OSX */
++#endif /* defined(SAGIT_IOS_KEXT_LAYOUT) || !XNU_TARGET_OS_OSX */
+ 
+ #else /* XNU_KERNEL_PRIVATE */
+ 
+ /* No xnu-private defines outside of xnu */
+ 
+ #include <TargetConditionals.h>
+-#if TARGET_OS_IPHONE && !TARGET_OS_SIMULATOR
++#if defined(SAGIT_IOS_KEXT_LAYOUT) || (TARGET_OS_IPHONE && !TARGET_OS_SIMULATOR)
+ #define APPLE_KEXT_VTABLE_PADDING   0
+ #else /* TARGET_OS_IPHONE && !TARGET_OS_SIMULATOR */
+ #define APPLE_KEXT_VTABLE_PADDING   1
 diff --git a/makedefs/MakeInc.def b/makedefs/MakeInc.def
-index 79933cc..310474a 100644
+index 79933cc..8a6b6ab 100644
 --- a/makedefs/MakeInc.def
 +++ b/makedefs/MakeInc.def
 @@ -29,7 +29,7 @@ SUPPORTED_ARM64_MACHINE_CONFIGS = NONE
@@ -395,7 +430,7 @@ index 79933cc..310474a 100644
  	-fsigned-bitfields \
  	-fmerge-all-constants \
  	-fno-c++-static-destructors \
-@@ -334,6 +343,16 @@ ARM64_PLKSEG_ADDR  =0xfffffe0004004000
+@@ -334,9 +343,20 @@ ARM64_PLKSEG_ADDR  =0xfffffe0004004000
  ARM64_LINK_ADDR    =0xfffffe0007004000
  endif
  
@@ -411,7 +446,12 @@ index 79933cc..310474a 100644
 +
  
  CFLAGS_ARM64	= -Darm64 -DARM64 -D__ARM64__ -DLP64 -DPAGE_SIZE_FIXED -DVM_KERNEL_LINK_ADDRESS=$(ARM64_LINK_ADDR) \
- 			$(LARGE_MEMORY_DEFINE) -momit-leaf-frame-pointer -fno-strict-aliasing -D__API__=v4 -mkernel
+-			$(LARGE_MEMORY_DEFINE) -momit-leaf-frame-pointer -fno-strict-aliasing -D__API__=v4 -mkernel
++			$(LARGE_MEMORY_DEFINE) -momit-leaf-frame-pointer -fno-strict-aliasing -D__API__=v4 -mkernel \
++			-DSAGIT_IOS_KEXT_LAYOUT=1
+ 
+ CFLAGS_RELEASEX86_64 = -O2
+ CFLAGS_DEVELOPMENTX86_64 = -O2
 diff --git a/osfmk/arm64/tunables/tunables.s b/osfmk/arm64/tunables/tunables.s
 new file mode 100644
 index 0000000..8137e3e
