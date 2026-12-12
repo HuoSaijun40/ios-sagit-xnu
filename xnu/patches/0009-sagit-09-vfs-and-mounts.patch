@@ -451,7 +451,7 @@ index d047621..f3e1dac 100644
  	if (dq->dq_id == 0) {
  		dq->dq_flags &= ~DQ_MOD;
 diff --git a/bsd/vfs/vfs_subr.c b/bsd/vfs/vfs_subr.c
-index f64d8c6..3975351 100644
+index f64d8c6..faebb7e 100644
 --- a/bsd/vfs/vfs_subr.c
 +++ b/bsd/vfs/vfs_subr.c
 @@ -149,6 +149,9 @@
@@ -464,10 +464,29 @@ index f64d8c6..3975351 100644
  
  static LCK_GRP_DECLARE(vnode_lck_grp, "vnode");
  static LCK_ATTR_DECLARE(vnode_lck_attr, 0, 0);
-@@ -1219,6 +1222,18 @@ vfs_mountroot(void)
+@@ -1218,6 +1221,36 @@ vfs_mountroot(void)
+ 	int     error;
  	mount_t mp;
  	vnode_t bdevvp_rootvp;
- 
++#if defined(SAGIT)
++	/*
++	 * sagitstop=6 needs one line that survives the panic dump: which
++	 * filesystem was asked to own / and what each one answered.  The MK lines
++	 * are already printed, but the panic header plus backtrace pushes them off
++	 * the screen by the time the framebuffer settles.
++	 */
++	char tried[400];
++	size_t tried_len = 0;
++
++	tried[0] = 0;
++#define SAGIT_TRIED(_name, _err) do {					\
++	if (tried_len + 24 < sizeof(tried)) {				\
++		tried_len += (size_t)snprintf(tried + tried_len,	\
++		    sizeof(tried) - tried_len, " %s=%d", (_name), (_err)); \
++	}								\
++} while (0)
++#endif
++
 +	printf("SAGIT MK 1/10: vfs_mountroot enter, mountroot=%d rootdev=%d\n",
 +	    mountroot != NULL, (int)rootdev);
 +#if defined(SAGIT) && defined(SAGIT_IOS_KEXT_LAYOUT)
@@ -479,11 +498,10 @@ index f64d8c6..3975351 100644
 +	 */
 +	printf("SAGIT VTABLE: ios kext layout (padding 0)\n");
 +#endif
-+
+ 
  	/*
  	 * Reset any prior "unmounting everything" state.  This handles the
- 	 * situation where mount root and then unmountall and re-mountroot
-@@ -1239,21 +1254,89 @@ vfs_mountroot(void)
+@@ -1239,21 +1272,118 @@ vfs_mountroot(void)
  	}
  	if ((error = bdevvp(rootdev, &rootvp))) {
  		printf("vfs_mountroot: can't setup bdevvp\n");
@@ -493,6 +511,31 @@ index f64d8c6..3975351 100644
  		return error;
  	}
 +	printf("SAGIT MK 2/10: bdevvp ok, rootvp %p\n", (void *)rootvp);
++#if defined(SAGIT)
++	/*
++	 * What the filesystems will actually see at block 0 of the root device.
++	 * With sagitrootfs=apfs the only question left after "no candidate
++	 * mounted" is whether the APFS container sits where we think it does: an
++	 * NXSB here rules the layout out and points at the kext instead.
++	 */
++	{
++		buf_t bp = NULL;
++		int br;
++
++		br = (int)buf_meta_bread(rootvp, 0, 512, NOCRED, &bp);
++		if (br == 0 && bp != NULL) {
++			const unsigned char *p =
++			    (const unsigned char *)buf_dataptr(bp);
++
++			printf("SAGIT BLK0: %02x%02x%02x%02x %02x%02x%02x%02x "
++			    "\"%.4s\"\n", p[0], p[1], p[2], p[3], p[4], p[5],
++			    p[6], p[7], (const char *)p);
++			brelse(bp);
++		} else {
++			printf("SAGIT BLK0: read failed %d\n", br);
++		}
++	}
++#endif
  	/*
  	 * 4951998 - code we call in vfc_mountroot may replace rootvp
  	 * so keep a local copy for some house keeping.
@@ -548,6 +591,9 @@ index f64d8c6..3975351 100644
  	for (vfsp = vfsconf; vfsp; vfsp = vfsp->vfc_next) {
  		if (vfsp->vfc_mountroot == NULL
  		    && !ISSET(vfsp->vfc_vfsflags, VFC_VFSCANMOUNTROOT)) {
++#if defined(SAGIT)
++			SAGIT_TRIED(vfsp->vfc_name, -1000);	/* no way to own / */
++#endif
  			continue;
  		}
 +#if defined(SAGIT)
@@ -563,6 +609,7 @@ index f64d8c6..3975351 100644
 +			    strncmp(only, vfsp->vfc_name, sizeof(only)) != 0) {
 +				printf("SAGIT FS: sagitrootfs=%s, skipping \"%s\"\n",
 +				    only, vfsp->vfc_name);
++				SAGIT_TRIED(vfsp->vfc_name, -2000); /* filtered */
 +				continue;
 +			}
 +		}
@@ -573,12 +620,15 @@ index f64d8c6..3975351 100644
  
  		mp = vfs_rootmountalloc_internal(vfsp, "root_device");
  		mp->mnt_devvp = rootvp;
-@@ -1263,8 +1346,32 @@ vfs_mountroot(void)
+@@ -1263,8 +1393,35 @@ vfs_mountroot(void)
  		} else {
  			error = VFS_MOUNT(mp, rootvp, 0, ctx);
  		}
 +		printf("SAGIT MK 4/10: \"%s\" mount returned %d\n",
 +		    vfsp->vfc_name, error);
++#if defined(SAGIT)
++		SAGIT_TRIED(vfsp->vfc_name, error);
++#endif
  
  		if (!error) {
 +#if defined(SAGIT)
@@ -606,7 +656,7 @@ index f64d8c6..3975351 100644
  			if (bdevvp_rootvp != rootvp) {
  				/*
  				 * rootvp changed...
-@@ -1291,6 +1398,9 @@ vfs_mountroot(void)
+@@ -1291,6 +1448,9 @@ vfs_mountroot(void)
  			 *   support all the queries necessary... however, reasonable
  			 *   defaults will have been set, so no reason to bail or care
  			 */
@@ -616,7 +666,7 @@ index f64d8c6..3975351 100644
  			vfs_init_io_attributes(rootvp, mp);
  
  			if (mp->mnt_ioflags & MNT_IOFLAGS_FUSION_DRIVE) {
-@@ -1323,6 +1433,7 @@ vfs_mountroot(void)
+@@ -1323,6 +1483,7 @@ vfs_mountroot(void)
  			 * Probe root file system for additional features.
  			 */
  			(void)VFS_START(mp, 0, ctx);
@@ -624,7 +674,7 @@ index f64d8c6..3975351 100644
  
  			VFSATTR_INIT(&vfsattr);
  			VFSATTR_WANTED(&vfsattr, f_capabilities);
-@@ -1355,6 +1466,9 @@ vfs_mountroot(void)
+@@ -1355,6 +1516,9 @@ vfs_mountroot(void)
  			 * rootvp)... it (or we) will have also taken
  			 * a usecount reference which we want to keep
  			 */
@@ -634,7 +684,7 @@ index f64d8c6..3975351 100644
  			vnode_put(rootvp);
  
  #if CONFIG_MACF
-@@ -1383,6 +1497,8 @@ vfs_mountroot(void)
+@@ -1383,6 +1547,8 @@ vfs_mountroot(void)
  				goto fail;
  			}
  #endif
@@ -643,17 +693,27 @@ index f64d8c6..3975351 100644
  			KDBG_RELEASE(DBG_MOUNTROOT | DBG_FUNC_END, 0, 3);
  			return 0;
  		}
-@@ -1394,6 +1510,9 @@ fail:
+@@ -1394,6 +1560,19 @@ fail:
  			printf("%s_mountroot failed: %d\n", vfsp->vfc_name, error);
  		}
  	}
 +	printf("SAGIT FS: no candidate mounted / -- every error is listed above\n");
++#if defined(SAGIT)
++	{
++		int stop = 0;
++
++		PE_parse_boot_argn("sagitstop", &stop, sizeof(stop));
++		if (stop == 6) {
++			panic("SAGIT FS[6]: none mounted /:%s", tried);
++		}
++	}
++#endif
 +	printf("SAGIT MK 8/10: no filesystem mounted (last err %d), "
 +	    "returning ENODEV\n", error);
  	KDBG_RELEASE(DBG_MOUNTROOT | DBG_FUNC_END, error ? error : ENODEV, 4);
  	return ENODEV;
  }
-@@ -1944,6 +2063,25 @@ vfs_getvfs(fsid_t *fsid)
+@@ -1944,6 +2123,25 @@ vfs_getvfs(fsid_t *fsid)
  	return mount_list_lookupby_fsid(fsid, 0, 0);
  }
  
@@ -679,7 +739,7 @@ index f64d8c6..3975351 100644
  static struct mount *
  vfs_getvfs_locked(fsid_t *fsid)
  {
-@@ -10995,7 +11133,7 @@ rmdir_remove_orphaned_appleDouble(vnode_t vp, vfs_context_t ctx, int * restart_f
+@@ -10995,7 +11193,7 @@ rmdir_remove_orphaned_appleDouble(vnode_t vp, vfs_context_t ctx, int * restart_f
  	uio_t auio = NULL;
  	int eofflag, siz = UIO_BUFF_SIZE, alloc_size = 0, nentries = 0;
  	int open_flag = 0, full_erase_flag = 0;
