@@ -451,7 +451,7 @@ index d047621..f3e1dac 100644
  	if (dq->dq_id == 0) {
  		dq->dq_flags &= ~DQ_MOD;
 diff --git a/bsd/vfs/vfs_subr.c b/bsd/vfs/vfs_subr.c
-index f64d8c6..faebb7e 100644
+index f64d8c6..bd7b4cb 100644
 --- a/bsd/vfs/vfs_subr.c
 +++ b/bsd/vfs/vfs_subr.c
 @@ -149,6 +149,9 @@
@@ -530,7 +530,7 @@ index f64d8c6..faebb7e 100644
 +			printf("SAGIT BLK0: %02x%02x%02x%02x %02x%02x%02x%02x "
 +			    "\"%.4s\"\n", p[0], p[1], p[2], p[3], p[4], p[5],
 +			    p[6], p[7], (const char *)p);
-+			brelse(bp);
++			buf_brelse(bp);
 +		} else {
 +			printf("SAGIT BLK0: read failed %d\n", br);
 +		}
