@@ -30,6 +30,4951 @@ index 3ded78c..833d08a 100644
  };
  typedef struct IORPC IORPC;
  
+diff --git a/iokit/IOKit/storage/IOBlockStorageDevice.h b/iokit/IOKit/storage/IOBlockStorageDevice.h
+new file mode 100644
+index 0000000..e39c7fd
+--- /dev/null
++++ b/iokit/IOKit/storage/IOBlockStorageDevice.h
+@@ -0,0 +1,527 @@
++/*
++ * Copyright (c) 1998-2015 Apple Inc. All rights reserved.
++ *
++ * @APPLE_LICENSE_HEADER_START@
++ * 
++ * This file contains Original Code and/or Modifications of Original Code
++ * as defined in and that are subject to the Apple Public Source License
++ * Version 2.0 (the 'License'). You may not use this file except in
++ * compliance with the License. Please obtain a copy of the License at
++ * http://www.opensource.apple.com/apsl/ and read it before using this
++ * file.
++ * 
++ * The Original Code and all software distributed under the License are
++ * distributed on an 'AS IS' basis, WITHOUT WARRANTY OF ANY KIND, EITHER
++ * EXPRESS OR IMPLIED, AND APPLE HEREBY DISCLAIMS ALL SUCH WARRANTIES,
++ * INCLUDING WITHOUT LIMITATION, ANY WARRANTIES OF MERCHANTABILITY,
++ * FITNESS FOR A PARTICULAR PURPOSE, QUIET ENJOYMENT OR NON-INFRINGEMENT.
++ * Please see the License for the specific language governing rights and
++ * limitations under the License.
++ * 
++ * @APPLE_LICENSE_HEADER_END@
++ */
++
++/*!
++ * @header IOBlockStorageDevice
++ * @abstract
++ * This header contains the IOBlockStorageDevice class definition.
++ */
++
++#ifndef _IOBLOCKSTORAGEDEVICE_H
++#define _IOBLOCKSTORAGEDEVICE_H
++
++#include <IOKit/IOTypes.h>
++#include <IOKit/storage/IOStorageDeviceCharacteristics.h>
++
++/*!
++ * @defined kIOBlockStorageDeviceClass
++ * @abstract
++ * The name of the IOBlockStorageDevice class.
++ */
++
++#define kIOBlockStorageDeviceClass "IOBlockStorageDevice"
++
++/*!
++ * @defined kIOBlockStorageDeviceWriteCacheStateKey
++ * @abstract
++ * The name of the property used to get or set the write cache state of the
++ * block storage device.
++ */
++#define kIOBlockStorageDeviceWriteCacheStateKey	"WriteCacheState"
++
++#ifdef KERNEL
++#ifdef __cplusplus
++
++/*
++ * Kernel
++ */
++
++#include <IOKit/IOMemoryDescriptor.h>
++#include <IOKit/IOMessage.h>
++#include <IOKit/IOService.h>
++#include <IOKit/storage/IOMedia.h>
++
++/*!
++ * @defined kIOMessageMediaParametersHaveChanged
++ * @abstract
++ * The message ID which indicates that the media parameters, such as the highest valid block
++ * for the device, have changed.
++ * @discussion
++ * The message is passed to all clients of the IOBlockStorageDevice via the message() method.
++ */
++#define kIOMessageMediaParametersHaveChanged iokit_family_msg(sub_iokit_block_storage, 2)
++
++/*!
++ * @defined kIOMessageMediaStateHasChanged
++ * @abstract
++ * The message ID which indicates that the media state has changed.
++ * @discussion
++ * The message is passed to all clients of the IOBlockStorageDevice via the message() method.
++ * The argument that is passed along with this message is an IOMediaState value.
++ */
++#define kIOMessageMediaStateHasChanged iokit_family_msg(sub_iokit_block_storage, 1)
++
++/* Property used for matching, so the generic driver gets the nub it wants. */
++/*!
++ * @defined kIOBlockStorageDeviceTypeKey
++ * @abstract The name of the property tested for nub type matching by the generic block
++ * storage driver.
++ */
++#define	kIOBlockStorageDeviceTypeKey	"device-type"
++/*!
++ * @defined kIOBlockStorageDeviceTypeGeneric
++ * @abstract A character string used for nub matching.
++ */
++#define	kIOBlockStorageDeviceTypeGeneric	"Generic"
++/*!
++ * @defined kIOBlockStorageDeviceTDMLocked
++ * @abstract A boolean property to tell if device is connected through TDM, and not
++ * authenticated yet
++ */
++#define	kIOBlockStorageDeviceTDMLocked		"AppleTDMLocked"
++/*!
++ * @struct IOBlockStorageDeviceExtent
++ * @abstract
++ * Extent for unmap storage requests.
++ * @field blockStart
++ * The starting block number of the operation.
++ * @field blockCount
++ * The integral number of blocks to be deleted.
++ */
++
++struct IOBlockStorageDeviceExtent
++{
++    UInt64 blockStart;
++    UInt64 blockCount;
++};
++
++/*!
++ * @struct IOBlockStorageProvisionDeviceExtent
++ * @discussion
++ * Extent for provision status.
++ * @field blockStart
++ * Starting block offset for the operation.
++ * @field blockCount
++ * Size of the operation.
++ * @field provisionType
++ * Block provision type, such as mapped, deallocated, or anchared. See
++ * IOStorageProvisionTypes
++ */
++
++struct IOBlockStorageProvisionDeviceExtent
++{
++    UInt64 blockStart;
++    UInt64 blockCount;
++    UInt8  provisionType;
++    UInt8  reserved[7];
++};
++
++/*!
++ * @class
++ * IOBlockStorageDevice
++ * @abstract
++ * A generic block storage device abstraction.
++ * @discussion
++ * The IOBlockStorageDevice class exports the generic block storage protocol,
++ * independent of the physical connection protocol (e.g. SCSI, ATA, USB),
++ * forwarding all requests to its provider (the Transport Driver).
++ * Though the nub does no actual processing of requests, it is necessary
++ * in a C++ environment. The Transport Driver can be of any type, as
++ * long as it inherits from IOService. Because Transport Drivers needn't
++ * derive from a type known to IOBlockStorageDriver, it isn't possible for
++ * IOBlockStorageDriver to include the appropriate header file to allow direct
++ * communication with the Transport Driver. Thus we achieve polymorphism by 
++ * having the Transport Driver instantiate a subclass of IOBlockStorageDevice.
++ * A typical implementation for a concrete subclass of IOBlockStorageDevice
++ * simply relays all methods to its provider (the Transport Driver), which
++ * implements the protocol- and device-specific behavior.
++ * 
++ * All pure-virtual functions must be implemented by the Transport Driver, which
++ * is responsible for instantiating the Nub.
++ */
++
++class __exported IOBlockStorageDevice : public IOService {
++
++    OSDeclareAbstractStructors(IOBlockStorageDevice)
++    
++protected:
++
++    struct ExpansionData { /* */ };
++    ExpansionData * _expansionData;
++
++public:
++
++    /* Overrides from IORegistryEntry */
++
++    using IORegistryEntry::getProperty;
++
++    /*!
++     * @function init
++     * @discussion
++     * This function is overridden so that IOBlockStorageDevice can set a
++     * property, used by IOBlockStorageDriver for matching. Since the concrete
++     * subclass of IOBlockStorageDevice can be of any class type, the property
++     * is used for matching.
++     * 
++     * This function is usually not overridden by developers.
++     */    
++    virtual bool	init(OSDictionary * properties) APPLE_KEXT_OVERRIDE;
++
++    virtual OSObject *	getProperty(const OSSymbol * key) const APPLE_KEXT_OVERRIDE;
++
++    virtual IOReturn	setProperties(OSObject * properties) APPLE_KEXT_OVERRIDE;
++
++    /* --- A subclass must implement the the following methods: --- */
++
++    /*!
++     * @function doEjectMedia
++     * @abstract
++     * Eject the media.
++     */
++    virtual IOReturn	doEjectMedia(void)	= 0;
++
++    /*!
++     * @function doFormatMedia
++     * @abstract
++     * Format the media to the specified byte capacity.
++     * @discussion
++     * The specified byte capacity must be one supported by the device.
++     * Supported capacities can be obtained by calling doGetFormatCapacities.
++     * @param byteCapacity
++     * The byte capacity to which the device is to be formatted, if possible.
++     */
++    virtual IOReturn	doFormatMedia(UInt64 byteCapacity)	= 0;
++
++    /*!
++     * @function doGetFormatCapacities
++     * @abstract
++     * Return the allowable formatting byte capacities.
++     * @discussion
++     * This function returns the supported byte capacities for the device.
++     * @param capacities
++     * Pointer for returning the list of capacities.
++     * @param capacitiesMaxCount
++     * The number of capacity values returned in "capacities," or if no buffer
++     * is given, the total number of capacity values available.
++     */
++    virtual UInt32	doGetFormatCapacities(UInt64 * capacities,
++                                            UInt32   capacitiesMaxCount) const	= 0;
++
++#if TARGET_OS_OSX
++    virtual IOReturn	doLockUnlockMedia(bool doLock) __attribute__ ((deprecated));
++#endif /* TARGET_OS_OSX */
++
++    virtual IOReturn	doSynchronizeCache(void) __attribute__ ((deprecated));
++
++    /*!
++     * @function getVendorString
++     * @abstract
++     * Return Vendor Name string for the device.
++     * @result
++     * A pointer to a static character string.
++     */
++    virtual char *	getVendorString(void)	= 0;
++    
++    /*!
++     * @function getProductString
++     * @abstract
++     * Return Product Name string for the device.
++     * @result
++     * A pointer to a static character string.
++     */
++    virtual char *	getProductString(void)	= 0;
++    
++    /*!
++     * @function getRevisionString
++     * @abstract
++     * Return Product Revision string for the device.
++     * @result
++     * A pointer to a static character string.
++     */
++    virtual char *	getRevisionString(void)	= 0;
++    
++    /*!
++     * @function getAdditionalDeviceInfoString
++     * @abstract
++     * Return additional informational string for the device.
++     * @result
++     * A pointer to a static character string.
++     */
++    virtual char *	getAdditionalDeviceInfoString(void)	= 0;
++
++    /*!
++     * @function reportBlockSize
++     * @abstract
++     * Report the block size for the device, in bytes.
++     * @param blockSize
++     * Pointer to returned block size value.
++     */    
++    virtual IOReturn	reportBlockSize(UInt64 *blockSize)	= 0;
++
++    /*!
++     * @function reportEjectability
++     * @abstract
++     * Report if the media is ejectable under software control.
++     * @discussion
++     * This method should only be called if the media is known to be removable.
++     * @param isEjectable
++     * Pointer to returned result. True indicates the media is ejectable, False indicates
++     * the media cannot be ejected under software control.
++     */
++    virtual IOReturn	reportEjectability(bool *isEjectable)	= 0;
++
++#if TARGET_OS_OSX
++    virtual IOReturn	reportLockability(bool *isLockable) __attribute__ ((deprecated));
++#endif /* TARGET_OS_OSX */
++
++    /*!
++     * @function reportMaxValidBlock
++     * @abstract
++     * Report the highest valid block for the device.
++     * @param maxBlock
++     * Pointer to returned result
++     */    
++    virtual IOReturn	reportMaxValidBlock(UInt64 *maxBlock)	= 0;
++
++    /*!
++     * @function reportMediaState
++     * @abstract
++     * Report the device's media state.
++     * @discussion
++     * This method reports whether we have media in the drive or not, and
++     * whether the state has changed from the previously reported state.
++     * 
++     * A result of kIOReturnSuccess is always returned if the test for media is successful,
++     * regardless of media presence. The mediaPresent result should be used to determine
++     * whether media is present or not. A return other than kIOReturnSuccess indicates that
++     * the Transport Driver was unable to interrogate the device. In this error case, the
++     * outputs mediaState and changedState will *not* be stored.
++     * @param mediaPresent Pointer to returned media state. True indicates media is present
++     * in the device; False indicates no media is present.
++     */
++    virtual IOReturn	reportMediaState(bool *mediaPresent,bool *changedState = 0)	= 0;
++    
++#if TARGET_OS_OSX
++    virtual IOReturn	reportPollRequirements(bool *pollRequired,
++                                            bool *pollIsExpensive) __attribute__ ((deprecated));
++#endif /* TARGET_OS_OSX */
++    
++    /*!
++     * @function reportRemovability
++     * @abstract
++     * Report whether the media is removable or not.
++     * @discussion
++     * This method reports whether the media is removable, but it does not
++     * provide detailed information regarding software eject or lock/unlock capability.
++     * @param isRemovable
++     * Pointer to returned result. True indicates that the media is removable; False
++     * indicates the media is not removable.
++     */
++    virtual IOReturn	reportRemovability(bool *isRemovable)  	= 0;
++    
++    /*!
++     * @function reportWriteProtection
++     * @abstract
++     * Report whether the media is write-protected or not.
++     * @param isWriteProtected
++     * Pointer to returned result. True indicates that the media is write-protected (it
++     * cannot be written); False indicates that the media is not write-protected (it
++     * is permissible to write).
++     */
++    virtual IOReturn	reportWriteProtection(bool *isWriteProtected)	= 0;
++
++    /*!
++     * @function getWriteCacheState
++     * @abstract
++     * Reports the current write cache state of the device.
++     * @discussion
++     * Reports the current write cache state of the device.  The write cache
++     * state is not guaranteed to persist across reboots and detaches.
++     * @param enabled
++     * Pointer to returned result. True indicates the write cache is enabled;
++     * False indicates the write cache is disabled.
++     */
++    virtual IOReturn	getWriteCacheState(bool *enabled);
++
++    /*!
++     * @function setWriteCacheState
++     * @abstract
++     * Sets the write cache state of the device.
++     * @discussion
++     * Sets the write cache state of the device.  The write cache state
++     * is not guaranteed to persist across reboots and detaches.
++     * @param enabled
++     * True to enable the write cache; False to disable the write cache.
++     */
++    virtual IOReturn	setWriteCacheState(bool enabled);
++
++    /*!
++     * @function doAsyncReadWrite
++     * @abstract
++     * Start an asynchronous read or write operation.
++     * @param buffer
++     * An IOMemoryDescriptor describing the data-transfer buffer. The data direction
++     * is contained in the IOMemoryDescriptor. Responsibility for releasing the descriptor
++     * rests with the caller.
++     * @param block
++     * The starting block number of the data transfer.
++     * @param nblks
++     * The integral number of blocks to be transferred.
++     * @param attributes
++     * Attributes of the data transfer.  See IOStorageAttributes.
++     * @param completion
++     * The completion routine to call once the data transfer is complete.
++     */
++    virtual IOReturn	doAsyncReadWrite(IOMemoryDescriptor *buffer,
++                                            UInt64 block, UInt64 nblks,
++                                            IOStorageAttributes *attributes,
++                                            IOStorageCompletion *completion)	= 0;
++
++    /*!
++     * @function requestIdle
++     * @abstract
++     * Request that the device enter an idle state.
++     * @discussion
++     * Request that the device enter an idle state.  The device will exit this state on the
++     * next read or write request, or as it sees necessary.  One example is for a DVD drive
++     * to spin down when it enters such an idle state, and spin up on the next read request
++     * from the system.
++     */
++    virtual IOReturn	requestIdle(void);
++
++#if TARGET_OS_OSX
++    virtual IOReturn doDiscard(UInt64 block, UInt64 nblks) __attribute__ ((deprecated));
++#endif /* TARGET_OS_OSX */
++
++    /*!
++     * @function doUnmap
++     * @abstract
++     * Delete unused data blocks from the media.
++     * @param extents
++     * List of extents.  See IOBlockStorageDeviceExtent.  It is legal for the callee to
++     * overwrite the contents of this buffer in order to satisfy the request.
++     * @param extentsCount
++     * Number of extents.
++     * @param options
++     * Options for the unmap.  See IOStorageUnmapOptions.
++     */
++    virtual IOReturn doUnmap(IOBlockStorageDeviceExtent * extents,
++                             UInt32                       extentsCount,
++                             IOStorageUnmapOptions        options = 0); /* 10.6.6 */
++
++    /*!
++     * @function doSetPriority
++     * @abstract
++     * Reprioritize read or write operations.
++     * @param extents
++     * List of extents.  See IOBlockStorageDeviceExtent.  It is legal for the callee to
++     * overwrite the contents of this buffer in order to satisfy the request.
++     * @param extentsCount
++     * Number of extents.
++     * @param priority
++     * New priority.  See IOStoragePriority.
++     */
++    virtual IOReturn doSetPriority(IOBlockStorageDeviceExtent * extents,
++                                   UInt32                       extentsCount,
++                                   IOStoragePriority            priority); /* 10.10.0 */
++
++    /*!
++     * @function doSynchronize
++     * @abstract
++     * Force data blocks in the hardware's buffer to be flushed to the media.
++     * @discussion
++     * This method should only be called if the media is writable.
++     * @param block
++     * The starting block number of the synchronization.
++     * @param nblks
++     * The integral number of blocks to be synchronized.  Set to zero to specify the
++     * end-of-media.
++     * @param options
++     * Options for the synchronization.  See IOStorageSynchronizeOptions.
++     */
++    virtual IOReturn	doSynchronize(UInt64                      block,
++                                      UInt64                      nblks,
++                                      IOStorageSynchronizeOptions options = 0); /* 10.11.0 */
++
++    /*!
++     * @function doGetProvisionStatus
++     * @discussion
++     * Get device block provision status
++     * @param block
++     * Block offset of logical extent on the device.
++     * @param nblks
++     * Blocks count of logical extent on the device.
++     * @param extentsCount
++     * Number of extents allocated in extents. On return, this parameter indicate number
++     * of provision extents returned.
++     * @param extents
++     * List of provision extents, block based. See IOStorageProvisionDeviceExtents.
++     * @param options
++     * Options for get provision status. See IOStorageGetProvisionStatusOptions.
++     * @result
++     * Returns the status of the getProvisionStatus.
++     */
++
++    virtual IOReturn doGetProvisionStatus(UInt64                                block,
++                                          UInt64                                nblks,
++                                          UInt32 *                              extentsCount,
++                                          IOBlockStorageProvisionDeviceExtent * extents,
++                                          IOStorageGetProvisionStatusOptions    options = 0); /* 10.12.0 */
++
++    OSMetaClassDeclareReservedUsed(IOBlockStorageDevice,  0);
++    OSMetaClassDeclareReservedUsed(IOBlockStorageDevice,  1);
++    OSMetaClassDeclareReservedUsed(IOBlockStorageDevice,  2);
++    OSMetaClassDeclareReservedUsed(IOBlockStorageDevice,  3);
++    OSMetaClassDeclareReservedUnused(IOBlockStorageDevice,  4);
++    OSMetaClassDeclareReservedUnused(IOBlockStorageDevice,  5);
++    OSMetaClassDeclareReservedUnused(IOBlockStorageDevice,  6);
++    OSMetaClassDeclareReservedUnused(IOBlockStorageDevice,  7);
++    OSMetaClassDeclareReservedUnused(IOBlockStorageDevice,  8);
++    OSMetaClassDeclareReservedUnused(IOBlockStorageDevice,  9);
++    OSMetaClassDeclareReservedUnused(IOBlockStorageDevice, 10);
++    OSMetaClassDeclareReservedUnused(IOBlockStorageDevice, 11);
++    OSMetaClassDeclareReservedUnused(IOBlockStorageDevice, 12);
++    OSMetaClassDeclareReservedUnused(IOBlockStorageDevice, 13);
++    OSMetaClassDeclareReservedUnused(IOBlockStorageDevice, 14);
++    OSMetaClassDeclareReservedUnused(IOBlockStorageDevice, 15);
++    OSMetaClassDeclareReservedUnused(IOBlockStorageDevice, 16);
++    OSMetaClassDeclareReservedUnused(IOBlockStorageDevice, 17);
++    OSMetaClassDeclareReservedUnused(IOBlockStorageDevice, 18);
++    OSMetaClassDeclareReservedUnused(IOBlockStorageDevice, 19);
++    OSMetaClassDeclareReservedUnused(IOBlockStorageDevice, 20);
++    OSMetaClassDeclareReservedUnused(IOBlockStorageDevice, 21);
++    OSMetaClassDeclareReservedUnused(IOBlockStorageDevice, 22);
++    OSMetaClassDeclareReservedUnused(IOBlockStorageDevice, 23);
++    OSMetaClassDeclareReservedUnused(IOBlockStorageDevice, 24);
++    OSMetaClassDeclareReservedUnused(IOBlockStorageDevice, 25);
++    OSMetaClassDeclareReservedUnused(IOBlockStorageDevice, 26);
++    OSMetaClassDeclareReservedUnused(IOBlockStorageDevice, 27);
++    OSMetaClassDeclareReservedUnused(IOBlockStorageDevice, 28);
++    OSMetaClassDeclareReservedUnused(IOBlockStorageDevice, 29);
++    OSMetaClassDeclareReservedUnused(IOBlockStorageDevice, 30);
++    OSMetaClassDeclareReservedUnused(IOBlockStorageDevice, 31);
++};
++
++#endif /* __cplusplus */
++#endif /* KERNEL */
++#endif /* !_IOBLOCKSTORAGEDEVICE_H */
+diff --git a/iokit/IOKit/storage/IOMedia.h b/iokit/IOKit/storage/IOMedia.h
+new file mode 100644
+index 0000000..698555d
+--- /dev/null
++++ b/iokit/IOKit/storage/IOMedia.h
+@@ -0,0 +1,808 @@
++/*
++ * Copyright (c) 1998-2014 Apple Inc. All rights reserved.
++ *
++ * @APPLE_LICENSE_HEADER_START@
++ * 
++ * This file contains Original Code and/or Modifications of Original Code
++ * as defined in and that are subject to the Apple Public Source License
++ * Version 2.0 (the 'License'). You may not use this file except in
++ * compliance with the License. Please obtain a copy of the License at
++ * http://www.opensource.apple.com/apsl/ and read it before using this
++ * file.
++ * 
++ * The Original Code and all software distributed under the License are
++ * distributed on an 'AS IS' basis, WITHOUT WARRANTY OF ANY KIND, EITHER
++ * EXPRESS OR IMPLIED, AND APPLE HEREBY DISCLAIMS ALL SUCH WARRANTIES,
++ * INCLUDING WITHOUT LIMITATION, ANY WARRANTIES OF MERCHANTABILITY,
++ * FITNESS FOR A PARTICULAR PURPOSE, QUIET ENJOYMENT OR NON-INFRINGEMENT.
++ * Please see the License for the specific language governing rights and
++ * limitations under the License.
++ * 
++ * @APPLE_LICENSE_HEADER_END@
++ */
++
++/*!
++ * @header IOMedia
++ * @abstract
++ * This header contains the IOMedia class definition.
++ */
++
++#ifndef _IOMEDIA_H
++#define _IOMEDIA_H
++
++#include <IOKit/IOTypes.h>
++
++/*!
++ * @defined kIOMediaClass
++ * @abstract
++ * The name of the IOMedia class.
++ */
++
++#define kIOMediaClass "IOMedia"
++
++/*!
++ * @defined kIOMediaContentKey
++ * @abstract
++ * A property of IOMedia objects.
++ * @discussion
++ * The kIOMediaContentKey property has an OSString
++ * value and contains a description of the media's
++ * contents.  The description is the same as the hint at the time of the
++ * object's creation, but it is possible that the description has been overridden
++ * by a client (which has probed the media and identified the content correctly)
++ * of the media object.  It is more accurate than the hint for this reason.  The
++ * string is formed in the likeness of Apple's "Apple_HFS" strings or in the
++ * likeness of a UUID.
++ */
++
++#define kIOMediaContentKey "Content"
++
++/*!
++ * @defined kIOMediaContentHintKey
++ * @abstract
++ * A property of IOMedia objects.
++ * @discussion
++ * The kIOMediaContentHintKey property has an OSString
++ * value and contains a hint of the media's contents.
++ * The hint is set at the time of the object's creation, should the creator have
++ * a clue as to what it may contain.  The hint string does not change for the
++ * lifetime of the object and is formed in the likeness of Apple's "Apple_HFS"
++ * strings or in the likeness of a UUID.
++ */
++
++#define kIOMediaContentHintKey "Content Hint"
++
++/*!
++ * @defined kIOMediaEjectableKey
++ * @abstract
++ * A property of IOMedia objects.
++ * @discussion
++ * The kIOMediaEjectableKey property has an OSBoolean
++ * value and describes whether the media is ejectable
++ * from the drive mechanism under software control.  Implies IOMediaRemovable
++ * is also true.
++ */
++
++#define kIOMediaEjectableKey "Ejectable"
++
++/*!
++ * @defined kIOMediaLeafKey
++ * @abstract
++ * A property of IOMedia objects.
++ * @discussion
++ * The kIOMediaLeafKey property has an OSBoolean value and describes whether the media is a leaf, that is,
++ * it is the deepest media object in this branch of the I/O Registry.
++ */
++
++#define kIOMediaLeafKey "Leaf"
++
++/*!
++ * @defined kIOMediaOpenKey
++ * @abstract
++ * A property of IOMedia objects.
++ * @discussion
++ * The kIOMediaOpenKey property has an OSBoolean value and describes whether
++ * a client presently has an open on this media.
++ */
++
++#define kIOMediaOpenKey "Open"
++
++/*!
++ * @defined kIOMediaPreferredBlockSizeKey
++ * @abstract
++ * A property of IOMedia objects.
++ * @discussion
++ * The kIOMediaPreferredBlockSizeKey property has an
++ * OSNumber value and describes the media's natural
++ * block size in bytes.  This information is useful to clients that want to
++ * optimize access to the media.
++ */
++
++#define kIOMediaPreferredBlockSizeKey "Preferred Block Size"
++
++/*!
++ * @defined kIOMediaRemovableKey
++ * @abstract
++ * A property of IOMedia objects.
++ * @discussion
++ * The kIOMediaRemovableKey property has an OSBoolean
++ * value and describes whether the media is removable
++ * from the drive mechanism.
++ */
++
++#define kIOMediaRemovableKey "Removable"
++
++/*!
++ * @defined kIOMediaSizeKey
++ * @abstract
++ * A property of IOMedia objects.
++ * @discussion
++ * The kIOMediaSizeKey property has an OSNumber value and describes the total length of the media in
++ * bytes.
++ */
++
++#define kIOMediaSizeKey "Size"
++
++/*!
++ * @defined kIOMediaUUIDKey
++ * @abstract
++ * A property of IOMedia objects.
++ * @discussion
++ * The kIOMediaUUIDKey property has an OSString value and contains a persistent
++ * Universal Unique Identifier for the media if such an identifier is available.
++ */
++
++#define kIOMediaUUIDKey "UUID"
++
++/*!
++ * @defined kIOMediaWholeKey
++ * @abstract
++ * A property of IOMedia objects.
++ * @discussion
++ * The kIOMediaWholeKey property has an OSBoolean
++ * value and describes whether the media is whole, that is,
++ * it represents the whole disk (the physical disk, or a virtual replica
++ * thereof).
++ */
++
++#define kIOMediaWholeKey "Whole"
++
++/*!
++ * @defined kIOMediaWritableKey
++ * @abstract
++ * A property of IOMedia objects.
++ * @discussion
++ * The kIOMediaWritableKey property has an OSBoolean
++ * value and describes whether the media is writable.
++ */
++
++#define kIOMediaWritableKey "Writable"
++
++/*!
++ * @defined kIOMediaContentMaskKey
++ * @abstract
++ * A property of IOMedia clients.
++ * @discussion
++ * The kIOMediaContentMaskKey property has an OSString
++ * value and must exist in all IOMedia clients that
++ * drive new content (that is, produce new media objects).  When the client
++ * matches against the provider media, the value of the client's
++ * kIOMediaContentMaskKey property is used to replace the provider's
++ * kIOMediaContentKey property.
++ */
++
++#define kIOMediaContentMaskKey "Content Mask"
++
++/*!
++ * @defined kIOMediaIconKey
++ * @abstract
++ * A property of any object in the media stack.
++ * @discussion
++ * kIOMediaIconKey is a property of any object in the media stack that wishes
++ * to override the default icon shown for the media objects in the stack.  It
++ * is usually defined in a provider object below the media object.  It has an
++ * OSDictionary value, with properties identical to the kIOIconKey definition,
++ * that is, kCFBundleIdentifierKey and kIOBundleResourceFileKey.
++ */
++
++#define kIOMediaIconKey "IOMediaIcon"
++
++/*!
++ * @defined kIOMediaInvalidStartupDiskKey
++ * @abstract
++ * A property of IOMedia objects.
++ * @discussion
++ * The kIOMediaInvalidStartupDiskKey property has an OSBoolean
++ * value and describes whether the media cannot be used as a startup disk
++ */
++
++#define kIOMediaInvalidStartupDiskKey "Invalid Startup Disk"
++
++/*!
++ * @enum IOMediaAttributeMask
++ * @discussion
++ * The IOMediaAttributeMask bit mask describes various attributes of
++ * the media object, such as its ejectability and its removability.
++ * @constant kIOMediaAttributeEjectableMask
++ * Indicates whether the media is ejectable from the drive mechanism
++ * under software control.  Implies kIOMediaAttributeRemovableMask.
++ * @constant kIOMediaAttributeRemovableMask
++ * Indicates whether the media is removable from the drive mechanism.
++ */
++
++enum
++{
++    kIOMediaAttributeEjectableMask = 0x00000001,
++    kIOMediaAttributeRemovableMask = 0x00000002,
++    kIOMediaAttributeReservedMask  = 0xFFFFFFFC
++};
++
++typedef UInt32 IOMediaAttributeMask;
++
++#ifdef KERNEL
++#ifdef __cplusplus
++
++/*
++ * Kernel
++ */
++
++#include <IOKit/storage/IOStorage.h>
++
++/*!
++ * @class IOMedia
++ * @abstract
++ * A random-access disk device abstraction.
++ * @discussion
++ * The IOMedia class is a random-access disk device abstraction.   It provides a
++ * consistent interface for both real and virtual disk devices, for subdivisions
++ * of disks such as partitions, for supersets of disks such as RAID volumes, and
++ * so on.   It extends the IOStorage class by implementing the appropriate open,
++ * close, read, write, and matching semantics for media objects.  The properties
++ * it has reflect the properties of real disk devices,  such as ejectability and
++ * writability.
++ *
++ * The read and write interfaces support byte-level access to the storage space,
++ * with the appropriate deblocking handled by the block storage driver, however,
++ * a typical client will want to get the natural block size in order to optimize
++ * access to the real disk device.  A read or write is accepted so long as the
++ * client's access is valid, the media is formatted and the transfer is within
++ * the bounds of the media.  An optional non-zero base (offset) is then applied
++ * before the read or write is passed to the provider object.
++ */
++
++class __exported IOMedia : public IOStorage
++{
++    OSDeclareDefaultStructors(IOMedia)
++
++protected:
++
++#ifdef KERNEL_PRIVATE
++    struct ExpansionData {
++        IOLock *    _lock;
++        OSArray *   _probeList;
++        bool        _needRegisterService;
++    };
++    #define mediaManagementLock         ( IOMedia::_expansionData->_lock )
++    #define mediaProbeList              ( IOMedia::_expansionData->_probeList )
++    #define mediaNeedRegisterService    ( IOMedia::_expansionData->_needRegisterService )
++#else /* KERNEL_PRIVATE */
++    struct ExpansionData { /* */ };
++#endif /* KERNEL_PRIVATE */
++
++    ExpansionData * _expansionData;
++
++    UInt32          _attributes;
++
++    bool            _isWhole;
++    bool            _isWritable;
++
++    UInt64          _mediaBase;  /* (relative to the storage object below us) */
++    UInt64          _mediaSize;
++
++    IOStorageAccess _openLevel;
++    OSDictionary *  _openClients;
++
++    UInt32          _reserved0320;
++
++    UInt64          _preferredBlockSize;
++
++    /*
++     * Free all of this object's outstanding resources.
++     */
++
++    virtual void free() APPLE_KEXT_OVERRIDE;
++
++    /*!
++     * @function handleOpen
++     * @discussion
++     * The handleOpen method grants or denies permission to access this object
++     * to an interested client.  The argument is an IOStorageAccess value that
++     * specifies the level of access desired -- reader or reader-writer.
++     *
++     * This method can be invoked to upgrade or downgrade the access level for
++     * an existing client as well.  The previous access level will prevail for
++     * upgrades that fail, of course.   A downgrade should never fail.  If the
++     * new access level should be the same as the old for a given client, this
++     * method will do nothing and return success.  In all cases, one, singular
++     * close-per-client is expected for all opens-per-client received.
++     *
++     * This implementation replaces the IOService definition of handleOpen().
++     * @param client
++     * Client requesting the open.
++     * @param options
++     * Options for the open.  Set to zero.
++     * @param access
++     * Access level for the open.  Set to kIOStorageAccessReader or
++     * kIOStorageAccessReaderWriter.
++     * @result
++     * Returns true if the open was successful, false otherwise.
++     */
++
++    virtual bool handleOpen(IOService *  client,
++                            IOOptionBits options,
++                            void *       access) APPLE_KEXT_OVERRIDE;
++
++    /*!
++     * @function handleIsOpen
++     * @discussion
++     * The handleIsOpen method determines whether the specified client, or any
++     * client if none is specified, presently has an open on this object.
++     *
++     * This implementation replaces the IOService definition of handleIsOpen().
++     * @param client
++     * Client to check the open state of.  Set to zero to check the open state
++     * of all clients.
++     * @result
++     * Returns true if the client was (or clients were) open, false otherwise.
++     */
++
++    virtual bool handleIsOpen(const IOService * client) const APPLE_KEXT_OVERRIDE;
++
++    /*!
++     * @function handleClose
++     * @discussion
++     * The handleClose method closes the client's access to this object.
++     *
++     * This implementation replaces the IOService definition of handleClose().
++     * @param client
++     * Client requesting the close.
++     * @param options
++     * Options for the close.  Set to zero.
++     */
++
++    virtual void handleClose(IOService * client, IOOptionBits options) APPLE_KEXT_OVERRIDE;
++
++#ifdef KERNEL_PRIVATE
++private:
++
++    void scheduleProbe ( IOService * driver );
++    void scheduleRegisterService( void );
++
++public:
++
++    /*!
++     * @function close
++     * @abstract Releases active access to a provider.
++     * @discussion IOService provides generic open and close semantics to track
++     * clients of a provider that have established an active datapath.  The use
++     * of open and close, and rules regarding * ownership are  family  defined,
++     * and defined by the handleOpen and handleClose methods in the provider.
++     * @param client Designates the client of the provider requesting the
++     * close.
++     * @param options Options available for the close. The provider family  may
++     * implement options for close; IOService defines none.
++     */
++
++    virtual void close(  IOService *       client,
++                         IOOptionBits      options = 0 ) APPLE_KEXT_OVERRIDE;
++
++#endif /* KERNEL_PRIVATE */
++
++public:
++
++    using IOStorage::read;
++    using IOStorage::write;
++
++    /*
++     * This method is called for each client interested in the services we
++     * provide.  The superclass links us as a parent to this client in the
++     * I/O Kit registry on success.
++     */
++
++    virtual bool attachToChild(IORegistryEntry *       client,
++                               const IORegistryPlane * plane) APPLE_KEXT_OVERRIDE;
++
++    /*
++     * This method is called for each client that loses interest in the
++     * services we provide.  The superclass unlinks us from this client
++     * in the I/O Kit registry on success.
++     */
++
++    virtual void detachFromChild(IORegistryEntry *       client,
++                                 const IORegistryPlane * plane) APPLE_KEXT_OVERRIDE;
++
++    /*
++     * Obtain this object's provider.  We override the superclass's method to
++     * return a more specific subclass of OSObject -- IOStorage.  This method
++     * serves simply as a convenience to subclass developers.
++     */
++
++    virtual IOStorage * getProvider() const APPLE_KEXT_OVERRIDE;
++
++    /*
++     * Compare the properties in the supplied table to this object's properties.
++     */
++
++    virtual bool matchPropertyTable(OSDictionary * table, SInt32 * score) APPLE_KEXT_OVERRIDE;
++
++    /*!
++     * @function read
++     * @discussion
++     * Read data from the storage object at the specified byte offset into the
++     * specified buffer, asynchronously.   When the read completes, the caller
++     * will be notified via the specified completion action.
++     *
++     * The buffer will be retained for the duration of the read.
++     * @param client
++     * Client requesting the read.
++     * @param byteStart
++     * Starting byte offset for the data transfer.
++     * @param buffer
++     * Buffer for the data transfer.  The size of the buffer implies the size of
++     * the data transfer.
++     * @param attributes
++     * Attributes of the data transfer.  See IOStorageAttributes.  It is the
++     * responsibility of the callee to maintain the information for the duration
++     * of the data transfer, as necessary.
++     * @param completion
++     * Completion routine to call once the data transfer is complete.  It is the
++     * responsibility of the callee to maintain the information for the duration
++     * of the data transfer, as necessary.
++     */
++
++    virtual void read(IOService *           client,
++                      UInt64                byteStart,
++                      IOMemoryDescriptor *  buffer,
++                      IOStorageAttributes * attributes,
++                      IOStorageCompletion * completion) APPLE_KEXT_OVERRIDE;
++
++    /*!
++     * @function write
++     * @discussion
++     * Write data into the storage object at the specified byte offset from the
++     * specified buffer, asynchronously.   When the write completes, the caller
++     * will be notified via the specified completion action.
++     *
++     * The buffer will be retained for the duration of the write.
++     * @param client
++     * Client requesting the write.
++     * @param byteStart
++     * Starting byte offset for the data transfer.
++     * @param buffer
++     * Buffer for the data transfer.  The size of the buffer implies the size of
++     * the data transfer.
++     * @param attributes
++     * Attributes of the data transfer.  See IOStorageAttributes.  It is the
++     * responsibility of the callee to maintain the information for the duration
++     * of the data transfer, as necessary.
++     * @param completion
++     * Completion routine to call once the data transfer is complete.  It is the
++     * responsibility of the callee to maintain the information for the duration
++     * of the data transfer, as necessary.
++     */
++
++    virtual void write(IOService *           client,
++                       UInt64                byteStart,
++                       IOMemoryDescriptor *  buffer,
++                       IOStorageAttributes * attributes,
++                       IOStorageCompletion * completion) APPLE_KEXT_OVERRIDE;
++
++    /*!
++     * @function synchronize
++     * @discussion
++     * Flush the cached data in the storage object, if any.
++     * @param client
++     * Client requesting the synchronization.
++     * @param byteStart
++     * Starting byte offset for the synchronization.
++     * @param byteCount
++     * Size of the synchronization.  Set to zero to specify the end-of-media.
++     * @param options
++     * Options for the synchronization.  See IOStorageSynchronizeOptions.
++     * @result
++     * Returns the status of the synchronization.
++     */
++
++    virtual IOReturn synchronize(IOService *                 client,
++                                 UInt64                      byteStart,
++                                 UInt64                      byteCount,
++                                 IOStorageSynchronizeOptions options = 0) APPLE_KEXT_OVERRIDE;
++
++    /*!
++     * @function unmap
++     * @discussion
++     * Delete unused data from the storage object at the specified byte offsets.
++     * @param client
++     * Client requesting the operation.
++     * @param extents
++     * List of extents.  See IOStorageExtent.  It is legal for the callee to
++     * overwrite the contents of this buffer in order to satisfy the request.
++     * @param extentsCount
++     * Number of extents.
++     * @param options
++     * Options for the unmap.  See IOStorageUnmapOptions.
++     * @result
++     * Returns the status of the operation.
++     */
++
++    virtual IOReturn unmap(IOService *           client,
++                           IOStorageExtent *     extents,
++                           UInt32                extentsCount,
++                           IOStorageUnmapOptions options = 0) APPLE_KEXT_OVERRIDE;
++
++    /*!
++     * @function getProvisionStatus
++     * @discussion
++     * Get device block provision status
++     * @param client
++     * Client requesting the synchronization.
++     * @param byteStart
++     * Byte offset of logical extent on the device.
++     * @param byteCount
++     * Byte length of logical extent on the device, 0 mean the entire remaining space.
++     * @param extentsCount
++     * Number of extents allocated in extents. On return, this parameter indicate number
++     * of provision extents returned.
++     * @param extents
++     * List of provision extents. See IOStorageProvisionExtents.
++     * @result
++     * Returns the status of the getProvisionStatus.
++     */
++
++    virtual IOReturn getProvisionStatus(IOService *                         client,
++                                        UInt64                              byteStart,
++                                        UInt64                              byteCount,
++                                        UInt32 *                            extentsCount,
++                                        IOStorageProvisionExtent *          extents,
++                                        IOStorageGetProvisionStatusOptions  options = 0) APPLE_KEXT_OVERRIDE;
++
++    /*!
++     * @function lockPhysicalExtents
++     * @discussion
++     * Lock the contents of the storage object against relocation temporarily,
++     * for the purpose of getting physical extents.
++     * @param client
++     * Client requesting the operation.
++     * @result
++     * Returns true if the lock was successful, false otherwise.
++     */
++
++    virtual bool lockPhysicalExtents(IOService * client) APPLE_KEXT_OVERRIDE;
++
++    /*!
++     * @function copyPhysicalExtent
++     * @discussion
++     * Convert the specified byte offset into a physical byte offset, relative
++     * to a physical storage object.  This call should only be made within the
++     * context of lockPhysicalExtents().
++     * @param client
++     * Client requesting the operation.
++     * @param byteStart
++     * Starting byte offset for the operation.  Returns a physical byte offset,
++     * relative to the physical storage object, on success.
++     * @param byteCount
++     * Size of the operation.  Returns the actual number of bytes which can be
++     * transferred, relative to the physical storage object, on success. 
++     * @result
++     * A reference to the physical storage object, which should be released by
++     * the caller, or a null on error.
++     */
++
++    virtual IOStorage * copyPhysicalExtent(IOService * client,
++                                           UInt64 *    byteStart,
++                                           UInt64 *    byteCount) APPLE_KEXT_OVERRIDE;
++
++    /*!
++     * @function unlockPhysicalExtents
++     * @discussion
++     * Unlock the contents of the storage object for relocation again.  This
++     * call must balance a successful call to lockPhysicalExtents().
++     * @param client
++     * Client requesting the operation.
++     */
++
++    virtual void unlockPhysicalExtents(IOService * client) APPLE_KEXT_OVERRIDE;
++
++    /*!
++     * @function setPriority
++     * @discussion
++     * Reprioritize read or write requests at the specified byte offsets.
++     * @param client
++     * Client requesting the operation.
++     * @param extents
++     * List of extents.  See IOStorageExtent.  It is legal for the callee to
++     * overwrite the contents of this buffer in order to satisfy the request.
++     * @param extentsCount
++     * Number of extents.
++     * @param priority
++     * New priority.  See IOStoragePriority.
++     * @result
++     * Returns the status of the operation.
++     */
++
++    virtual IOReturn setPriority(IOService *       client,
++                                 IOStorageExtent * extents,
++                                 UInt32            extentsCount,
++                                 IOStoragePriority priority) APPLE_KEXT_OVERRIDE;
++
++    /*!
++     * @function getPreferredBlockSize
++     * @discussion
++     * Ask the media object for its natural block size.  This information
++     * is useful to clients that want to optimize access to the media.
++     * @result
++     * Natural block size, in bytes.
++     */
++
++    virtual UInt64 getPreferredBlockSize() const;
++
++    /*!
++     * @function getSize
++     * @discussion
++     * Ask the media object for its total length in bytes.
++     * @result
++     * Media size, in bytes.
++     */
++
++    virtual UInt64 getSize() const;
++
++    /*!
++     * @function getBase
++     * @discussion
++     * Ask the media object for its byte offset relative to the provider media.
++     * @result
++     * Media offset, in bytes.
++     */
++
++    virtual UInt64 getBase() const;
++
++    /*!
++     * @function isEjectable
++     * @discussion
++     * Ask the media object whether it is ejectable.
++     * @result
++     * Returns true if the media is ejectable, false otherwise.
++     */
++
++    virtual bool isEjectable() const;
++
++    /*!
++     * @function isFormatted
++     * @discussion
++     * Ask the media object whether it is formatted.
++     * @result
++     * Returns true if the media is formatted, false otherwise.
++     */
++
++    virtual bool isFormatted() const;
++
++    /*!
++     * @function isWhole
++     * @discussion
++     * Ask the media object whether it represents the whole disk.
++     * @result
++     * Returns true if the media represents the whole disk, false otherwise.
++     */
++
++    virtual bool isWhole() const;
++
++    /*!
++     * @function isWritable
++     * @discussion
++     * Ask the media object whether it is writable.
++     * @result
++     * Returns true if the media is writable, false otherwise.
++     */
++
++    virtual bool isWritable() const;
++
++    /*!
++     * @function getContent
++     * @discussion
++     * Ask the media object for a description of its contents.  The description
++     * is the same as the hint at the time of the object's creation,  but it is
++     * possible that the description has been overridden by a client (which has probed
++     * the media and identified the content correctly) of the media object.  It
++     * is more accurate than the hint for this reason.  The string is formed in
++     * the likeness of Apple's "Apple_HFS" strings or in the likeness of a UUID.
++     *
++     * The content description can be overridden by any client that matches onto
++     * this media object with a match category of kIOStorageCategory.  The media
++     * object checks for a kIOMediaContentMaskKey property in the client, and if
++     * it finds one, it copies it into kIOMediaContentKey property.
++     * @result
++     * Description of media's contents.
++     */
++
++    virtual const char * getContent() const;
++
++    /*!
++     * @function getContentHint
++     * @discussion
++     * Ask the media object for a hint of its contents.  The hint is set at the
++     * time of the object's creation, should the creator have a clue as to what
++     * it may contain.  The hint string does not change for the lifetime of the
++     * object and is also formed in the likeness of Apple's "Apple_HFS" strings
++     * or in the likeness of a UUID.
++     * @result
++     * Hint of media's contents.
++     */
++
++    virtual const char * getContentHint() const;
++
++    /*!
++     * @function init
++     * @discussion
++     * Initialize this object's minimal state.
++     * @param base
++     * Media offset, in bytes.
++     * @param size
++     * Media size, in bytes.
++     * @param preferredBlockSize
++     * Natural block size, in bytes.
++     * @param attributes
++     * Media attributes, such as ejectability and removability.  See
++     * IOMediaAttributeMask.
++     * @param isWhole
++     * Indicates whether the media represents the whole disk.
++     * @param isWritable
++     * Indicates whether the media is writable.
++     * @param contentHint
++     * Hint of media's contents (optional).  See getContentHint().
++     * @param properties
++     * Substitute property table for this object (optional).
++     * @result
++     * Returns true on success, false otherwise.
++     */
++
++    virtual bool init(UInt64               base,
++                      UInt64               size,
++                      UInt64               preferredBlockSize,
++                      IOMediaAttributeMask attributes,
++                      bool                 isWhole,
++                      bool                 isWritable,
++                      const char *         contentHint = 0,
++                      OSDictionary *       properties  = 0);
++
++    /*!
++     * @function getAttributes
++     * @discussion
++     * Ask the media object for its attributes.
++     * @result
++     * Media attributes, such as ejectability and removability.  See
++     * IOMediaAttributeMask.
++     */
++
++    virtual IOMediaAttributeMask getAttributes() const;
++
++    OSMetaClassDeclareReservedUnused(IOMedia,  0);
++    OSMetaClassDeclareReservedUnused(IOMedia,  1);
++    OSMetaClassDeclareReservedUnused(IOMedia,  2);
++    OSMetaClassDeclareReservedUnused(IOMedia,  3);
++    OSMetaClassDeclareReservedUnused(IOMedia,  4);
++    OSMetaClassDeclareReservedUnused(IOMedia,  5);
++    OSMetaClassDeclareReservedUnused(IOMedia,  6);
++    OSMetaClassDeclareReservedUnused(IOMedia,  7);
++    OSMetaClassDeclareReservedUnused(IOMedia,  8);
++    OSMetaClassDeclareReservedUnused(IOMedia,  9);
++    OSMetaClassDeclareReservedUnused(IOMedia, 10);
++    OSMetaClassDeclareReservedUnused(IOMedia, 11);
++    OSMetaClassDeclareReservedUnused(IOMedia, 12);
++    OSMetaClassDeclareReservedUnused(IOMedia, 13);
++    OSMetaClassDeclareReservedUnused(IOMedia, 14);
++    OSMetaClassDeclareReservedUnused(IOMedia, 15);
++};
++
++#endif /* __cplusplus */
++#endif /* KERNEL */
++#endif /* !_IOMEDIA_H */
+diff --git a/iokit/IOKit/storage/IOStorage.h b/iokit/IOKit/storage/IOStorage.h
+new file mode 100644
+index 0000000..5d65b14
+--- /dev/null
++++ b/iokit/IOKit/storage/IOStorage.h
+@@ -0,0 +1,802 @@
++/*
++ * Copyright (c) 1998-2015 Apple Inc. All rights reserved.
++ *
++ * @APPLE_LICENSE_HEADER_START@
++ * 
++ * This file contains Original Code and/or Modifications of Original Code
++ * as defined in and that are subject to the Apple Public Source License
++ * Version 2.0 (the 'License'). You may not use this file except in
++ * compliance with the License. Please obtain a copy of the License at
++ * http://www.opensource.apple.com/apsl/ and read it before using this
++ * file.
++ * 
++ * The Original Code and all software distributed under the License are
++ * distributed on an 'AS IS' basis, WITHOUT WARRANTY OF ANY KIND, EITHER
++ * EXPRESS OR IMPLIED, AND APPLE HEREBY DISCLAIMS ALL SUCH WARRANTIES,
++ * INCLUDING WITHOUT LIMITATION, ANY WARRANTIES OF MERCHANTABILITY,
++ * FITNESS FOR A PARTICULAR PURPOSE, QUIET ENJOYMENT OR NON-INFRINGEMENT.
++ * Please see the License for the specific language governing rights and
++ * limitations under the License.
++ * 
++ * @APPLE_LICENSE_HEADER_END@
++ */
++
++/*!
++ * @header IOStorage
++ * @abstract
++ * This header contains the IOStorage class definition.
++ */
++
++#ifndef _IOSTORAGE_H
++#define _IOSTORAGE_H
++
++#include <sys/kernel_types.h>
++#include <IOKit/IOTypes.h>
++
++/*!
++ * @defined kIOStorageClass
++ * @abstract
++ * The name of the IOStorage class.
++ */
++
++#define kIOStorageClass "IOStorage"
++
++/*!
++ * @defined kIOStorageCategory
++ * @abstract
++ * kIOStorageCategory is a value for IOService's kIOMatchCategoryKey property.
++ * @discussion
++ * The kIOStorageCategory value is the standard value for the IOService property
++ * kIOMatchCategoryKey ("IOMatchCategory") for all storage drivers.  All storage
++ * objects that expect to drive new content (that is, produce new media objects)
++ * are expected to compete within the kIOStorageCategory namespace.
++ *
++ * See the IOService documentation for more information on match categories.
++ */
++
++#define kIOStorageCategory "IOStorage"                /* (as IOMatchCategory) */
++
++/*!
++ * @defined kIOStorageFeaturesKey
++ * @abstract
++ * A property of any object in the storage stack.
++ * @discussion
++ * kIOStorageFeaturesKey is a property of any object in the storage stack that
++ * wishes to express support of additional features, such as Force Unit Access.
++ * It is typically defined in the device object below the block storage driver
++ * object.  It has an OSDictionary value, where each entry describes one given
++ * feature.
++ */
++
++#define kIOStorageFeaturesKey "IOStorageFeatures"
++
++/*!
++ * @defined kIOStorageFeatureBarrier
++ * @abstract
++ * Describes the presence of the Barrier feature.
++ * @discussion
++ * This property describes the ability of the storage stack to honor a write
++ * barrier, guaranteeing that on power loss, writes after the barrier will not
++ * be visible until all writes before the barrier are visible.  It is one of the
++ * feature entries listed under the top-level kIOStorageFeaturesKey property
++ * table.  It has an OSBoolean value.
++ */
++
++#define kIOStorageFeatureBarrier "Barrier"
++
++/*!
++ * @defined kIOStorageFeatureForceUnitAccess
++ * @abstract
++ * Describes the presence of the Force Unit Access feature.
++ * @discussion
++ * This property describes the ability of the storage stack to force a request
++ * to access the media.  It is one of the feature entries listed under the top-
++ * level kIOStorageFeaturesKey property table.  It has an OSBoolean value.
++ */
++
++#define kIOStorageFeatureForceUnitAccess "Force Unit Access"
++
++/*!
++ * @defined kIOStorageFeaturePriority
++ * @abstract
++ * Describes the presence of the Priority feature.
++ * @discussion
++ * This property describes the ability of the storage stack to enforce the
++ * priority of a request.  It is one of the feature entries listed under the
++ * top-level kIOStorageFeaturesKey property table.  It has an OSBoolean value.
++ */
++
++#define kIOStorageFeaturePriority "Priority"
++
++/*!
++ * @defined kIOStorageFeatureUnmap
++ * @abstract
++ * Describes the presence of the Unmap feature.
++ * @discussion
++ * This property describes the ability of the storage stack to delete unused
++ * data from the media.  It is one of the feature entries listed under the top-
++ * level kIOStorageFeaturesKey property table.  It has an OSBoolean value.
++ */
++
++#define kIOStorageFeatureUnmap "Unmap"
++
++/*!
++ * @enum IOStorageUnmapOptions
++ * @discussion
++ * Options for unmap storage requests.
++ * @constant kIOStorageUnmapOptionWhole
++ * Issue a single extent only.
++ */
++
++enum
++{
++    kIOStorageUnmapOptionNone       = 0x00000000,
++    kIOStorageUnmapOptionWhole      = 0x00000001,
++    kIOStorageUnmapOptionReserved   = 0xFFFFFFFE
++};
++
++typedef UInt32 IOStorageUnmapOptions;
++
++#ifdef KERNEL
++#ifdef __cplusplus
++
++/*
++ * Kernel
++ */
++
++#include <IOKit/assert.h>
++#include <IOKit/IOMemoryDescriptor.h>
++#include <IOKit/IOService.h>
++
++/*!
++ * @enum IOStorageAccess
++ * @discussion
++ * The IOStorageAccess enumeration describes the possible access levels for open
++ * requests.
++ * @constant kIOStorageAccessNone
++ * No access is requested; should not be passed to open().
++ * @constant kIOStorageAccessReader
++ * Read-only access is requested.
++ * @constant kIOStorageAccessWriter
++ * write-only access is requested.
++ * @constant kIOStorageAccessReaderWriter
++ * Read and write access is requested.
++ * @constant kIOStorageAccessSharedLock
++ * Shared access is requested.
++ * @constant kIOStorageAccessExclusiveLock
++ * Exclusive access is requested.
++ * @constant kIOStorageAccessInvalid
++ * Invalid access is requested.
++ * @constant kIOStorageAccessReserved
++ * Reserved Access.
++ */
++
++enum
++{
++    kIOStorageAccessNone          = 0x00,
++    kIOStorageAccessReader        = 0x01,
++    kIOStorageAccessWriter        = 0x02,
++    kIOStorageAccessReaderWriter  = 0x03,
++    kIOStorageAccessSharedLock    = 0x04,
++    kIOStorageAccessExclusiveLock = 0x08,
++    kIOStorageAccessInvalid       = 0x0D,
++    kIOStorageAccessReserved      = 0xFFFFFFF0
++};
++
++typedef UInt32 IOStorageAccess;
++
++/*!
++ * @enum IOStorageOptions
++ * @discussion
++ * Options for read and write storage requests.
++ * @constant kIOStorageOptionForceUnitAccess
++ * Force the request to access the media.
++ * @constant kIOStorageOptionIsEncrypted
++ * The data is already encrypted.
++ * @constant kIOStorageOptionIsStatic
++ * The data is likely to remain unaltered.
++ */
++
++enum
++{
++    kIOStorageOptionNone            = 0x0000,
++    kIOStorageOptionForceUnitAccess = 0x0001,
++    kIOStorageOptionIsEncrypted     = 0x0010,
++    kIOStorageOptionIsStatic        = 0x0020,
++    kIOStorageOptionReserved        = 0xFFCE
++};
++
++typedef UInt16 IOStorageOptions;
++
++/*!
++ * @enum IOStoragePriority
++ * @discussion
++ * Priority of read and write storage requests.  The lower the value, the
++ * higher the priority.
++ * @constant kIOStoragePriorityHigh
++ * This priority should only be used for I/O that is critical to system
++ * responsiveness.
++ * @constant kIOStoragePriorityDefault
++ * This priority is for work requested by the user, but that is not the user's
++ * current focus.
++ * @constant kIOStoragePriorityLow
++ * This priority is for short-running background work.
++ * @constant kIOStoragePriorityBackground
++ * This priority is for long-running, I/O intensive background work, such as
++ * backups, search indexing, or file synchronization.
++ */
++
++enum
++{
++    kIOStoragePriorityHigh       =  63,                         /*   0 to  63 */
++    kIOStoragePriorityDefault    = 127,                         /*  64 to 127 */
++    kIOStoragePriorityLow        = 191,                         /* 128 to 191 */
++    kIOStoragePriorityBackground = 255                          /* 192 to 255 */
++};
++
++typedef UInt8 IOStoragePriority;
++
++/*!
++ * @enum IOStorageSynchronizeOptions
++ * @discussion
++ * Options for synchronize storage requests.
++ * @constant kIOStorageSynchronizeOptionBarrier
++ * Issue a write barrier only.
++ */
++
++enum
++{
++    kIOStorageSynchronizeOptionNone     = 0x00000000,
++    kIOStorageSynchronizeOptionBarrier  = 0x00000002,
++    kIOStorageSynchronizeOptionReserved = 0xFFFFFFFD
++};
++
++typedef UInt32 IOStorageSynchronizeOptions;
++
++/*!
++ * @struct IOStorageAttributes
++ * @discussion
++ * Attributes of read and write storage requests.
++ * @field options
++ * Options for the request.  See IOStorageOptions.
++ * @field priority
++ * Priority of the request.  See IOStoragePriority.
++ * @field bufattr
++ * Reserved for future use.  Set to zero.
++ */
++
++struct IOStorageAttributes
++{
++    IOStorageOptions  options;
++    IOStoragePriority priority;
++    UInt8             reserved0024;
++    UInt32            reserved0032;
++    UInt64            reserved0064;
++    UInt64            adjustedOffset;
++    bufattr_t         bufattr;
++};
++
++/*!
++ * @struct IOStorageExtent
++ * @discussion
++ * Extent for unmap storage requests.
++ * @field byteStart
++ * Starting byte offset for the operation.
++ * @field byteCount
++ * Size of the operation.
++ */
++
++struct IOStorageExtent
++{
++    UInt64 byteStart;
++    UInt64 byteCount;
++};
++
++/*!
++ * @enum IOStorageProvisionTypes
++ * @discussion
++ * Device block provision types, such as mapped, deallocated, or anchored. See SCSI
++ * SBC4 specifiction, LBA status descriptor for definitions.
++ */
++
++enum
++{
++    kIOStorageProvisionTypeMapped      = 0x00,
++    kIOStorageProvisionTypeDeallocated = 0x01,
++    kIOStorageProvisionTypeAnchored    = 0x02
++};
++
++typedef UInt64 IOStorageGetProvisionStatusOptions;
++/*!
++ * @struct IOStorageProvisionExtent
++ * @discussion
++ * Extent for provision status.
++ * @field byteStart
++ * Starting byte offset for the operation.
++ * @field byteCount
++ * Size of the operation.
++ * @field provisionType
++ * Block provision type. See IOStorageProvisionTypes.
++ */
++
++struct IOStorageProvisionExtent
++{
++    UInt64 byteStart;
++    UInt64 byteCount;
++    UInt8  provisionType;
++    UInt8  reserved[7];
++};
++
++/*!
++ * @typedef IOStorageCompletionAction
++ * @discussion
++ * The IOStorageCompletionAction declaration describes the C (or C++) completion
++ * routine that is called once an asynchronous storage operation completes.
++ * @param target
++ * Opaque client-supplied pointer (or an instance pointer for a C++ callback).
++ * @param parameter
++ * Opaque client-supplied pointer.
++ * @param status
++ * Status of the data transfer.
++ * @param actualByteCount
++ * Actual number of bytes transferred in the data transfer.
++ */
++
++typedef void (*IOStorageCompletionAction)(void *   target,
++                                          void *   parameter,
++                                          IOReturn status,
++                                          UInt64   actualByteCount);
++
++/*!
++ * @struct IOStorageCompletion
++ * @discussion
++ * The IOStorageCompletion structure describes the C (or C++) completion routine
++ * that is called once an asynchronous storage operation completes.   The values
++ * passed for the target and parameter fields will be passed to the routine when
++ * it is called.
++ * @field target
++ * Opaque client-supplied pointer (or an instance pointer for a C++ callback).
++ * @field action
++ * Completion routine to call on completion of the data transfer.
++ * @field parameter
++ * Opaque client-supplied pointer.
++ */
++
++struct IOStorageCompletion
++{
++    void *                    target;
++    IOStorageCompletionAction action;
++    void *                    parameter;
++};
++
++/*!
++ * @class IOStorage
++ * @abstract
++ * The common base class for mass storage objects.
++ * @discussion
++ * The IOStorage class is the common base class for mass storage objects.  It is
++ * an abstract class that defines the open/close/read/write APIs that need to be
++ * implemented in a given subclass.  Synchronous versions of the read/write APIs
++ * are provided here -- they are coded in such a way as to wrap the asynchronous
++ * versions implemented in the subclass.
++ */
++
++class __exported IOStorage : public IOService
++{
++    OSDeclareAbstractStructors(IOStorage);
++
++protected:
++
++    struct ExpansionData { /* */ };
++    ExpansionData * _expansionData;
++
++    /*!
++     * @function handleOpen
++     * @discussion
++     * The handleOpen method grants or denies permission to access this object
++     * to an interested client.  The argument is an IOStorageAccess value that
++     * specifies the level of access desired -- reader or reader-writer.
++     *
++     * This method can be invoked to upgrade or downgrade the access level for
++     * an existing client as well.  The previous access level will prevail for
++     * upgrades that fail, of course.   A downgrade should never fail.  If the
++     * new access level should be the same as the old for a given client, this
++     * method will do nothing and return success.  In all cases, one, singular
++     * close-per-client is expected for all opens-per-client received.
++     * @param client
++     * Client requesting the open.
++     * @param options
++     * Options for the open.  Set to zero.
++     * @param access
++     * Access level for the open.  Set to kIOStorageAccessReader or
++     * kIOStorageAccessReaderWriter.
++     * @result
++     * Returns true if the open was successful, false otherwise.
++     */
++
++    virtual bool handleOpen(IOService *  client,
++                            IOOptionBits options,
++                            void *       access) APPLE_KEXT_OVERRIDE = 0;
++
++    /*!
++     * @function handleIsOpen
++     * @discussion
++     * The handleIsOpen method determines whether the specified client, or any
++     * client if none is specified, presently has an open on this object.
++     * @param client
++     * Client to check the open state of.  Set to zero to check the open state
++     * of all clients.
++     * @result
++     * Returns true if the client was (or clients were) open, false otherwise.
++     */
++
++    virtual bool handleIsOpen(const IOService * client) const APPLE_KEXT_OVERRIDE = 0;
++
++    /*!
++     * @function handleClose
++     * @discussion
++     * The handleClose method closes the client's access to this object.
++     * @param client
++     * Client requesting the close.
++     * @param options
++     * Options for the close.  Set to zero.
++     */
++
++    virtual void handleClose(IOService * client, IOOptionBits options) APPLE_KEXT_OVERRIDE = 0;
++
++public:
++
++#if TARGET_OS_OSX
++    virtual bool attach(IOService * provider) APPLE_KEXT_OVERRIDE;
++#endif /* TARGET_OS_OSX */
++
++    /*!
++     * @function complete
++     * @discussion
++     * Invokes the specified completion action of the read/write request.  If
++     * the completion action is unspecified, no action is taken.  This method
++     * serves simply as a convenience to storage subclass developers.
++     * @param completion
++     * Completion information for the data transfer.
++     * @param status
++     * Status of the data transfer.
++     * @param actualByteCount
++     * Actual number of bytes transferred in the data transfer.
++     */
++
++    static void complete(IOStorageCompletion * completion,
++                         IOReturn              status,
++                         UInt64                actualByteCount = 0);
++
++    /*!
++     * @function open
++     * @discussion
++     * Ask the storage object for permission to access its contents; the method
++     * is equivalent to IOService::open(), but with the correct parameter types.
++     *
++     * This method may also be invoked to upgrade or downgrade the access of an
++     * existing open (if it fails, the existing open prevails).
++     * @param client
++     * Client requesting the open.
++     * @param options
++     * Options for the open.  Set to zero.
++     * @param access
++     * Access level for the open.  Set to kIOStorageAccessReader or
++     * kIOStorageAccessReaderWriter.
++     * @result
++     * Returns true if the open was successful, false otherwise.
++     */
++
++    virtual bool open(IOService *     client,
++                      IOOptionBits    options,
++                      IOStorageAccess access);
++
++    /*!
++     * @function read
++     * @discussion
++     * Read data from the storage object at the specified byte offset into the
++     * specified buffer, synchronously.   When the read completes, this method
++     * will return to the caller.  The actual byte count field is optional.
++     * @param client
++     * Client requesting the read.
++     * @param byteStart
++     * Starting byte offset for the data transfer.
++     * @param buffer
++     * Buffer for the data transfer.  The size of the buffer implies the size of
++     * the data transfer.
++     * @param attributes
++     * Attributes of the data transfer.  See IOStorageAttributes.
++     * @param actualByteCount
++     * Returns the actual number of bytes transferred in the data transfer.
++     * @result
++     * Returns the status of the data transfer.
++     */
++
++    virtual IOReturn read(IOService *           client,
++                          UInt64                byteStart,
++                          IOMemoryDescriptor *  buffer,
++                          IOStorageAttributes * attributes      = 0,
++                          UInt64 *              actualByteCount = 0);
++
++    /*!
++     * @function write
++     * @discussion
++     * Write data into the storage object at the specified byte offset from the
++     * specified buffer, synchronously.   When the write completes, this method
++     * will return to the caller.  The actual byte count field is optional.
++     * @param client
++     * Client requesting the write.
++     * @param byteStart
++     * Starting byte offset for the data transfer.
++     * @param buffer
++     * Buffer for the data transfer.  The size of the buffer implies the size of
++     * the data transfer.
++     * @param attributes
++     * Attributes of the data transfer.  See IOStorageAttributes.
++     * @param actualByteCount
++     * Returns the actual number of bytes transferred in the data transfer.
++     * @result
++     * Returns the status of the data transfer.
++     */
++
++    virtual IOReturn write(IOService *           client,
++                           UInt64                byteStart,
++                           IOMemoryDescriptor *  buffer,
++                           IOStorageAttributes * attributes      = 0,
++                           UInt64 *              actualByteCount = 0);
++
++#if TARGET_OS_OSX
++    virtual IOReturn synchronizeCache(IOService * client) __attribute__ ((deprecated));
++#endif /* TARGET_OS_OSX */
++
++    /*!
++     * @function read
++     * @discussion
++     * Read data from the storage object at the specified byte offset into the
++     * specified buffer, asynchronously.   When the read completes, the caller
++     * will be notified via the specified completion action.
++     *
++     * The buffer will be retained for the duration of the read.
++     * @param client
++     * Client requesting the read.
++     * @param byteStart
++     * Starting byte offset for the data transfer.
++     * @param buffer
++     * Buffer for the data transfer.  The size of the buffer implies the size of
++     * the data transfer.
++     * @param attributes
++     * Attributes of the data transfer.  See IOStorageAttributes.  It is the
++     * responsibility of the callee to maintain the information for the duration
++     * of the data transfer, as necessary.
++     * @param completion
++     * Completion routine to call once the data transfer is complete.  It is the
++     * responsibility of the callee to maintain the information for the duration
++     * of the data transfer, as necessary.
++     */
++
++    virtual void read(IOService *           client,
++                      UInt64                byteStart,
++                      IOMemoryDescriptor *  buffer,
++                      IOStorageAttributes * attributes,
++                      IOStorageCompletion * completion) = 0;
++
++    /*!
++     * @function write
++     * @discussion
++     * Write data into the storage object at the specified byte offset from the
++     * specified buffer, asynchronously.   When the write completes, the caller
++     * will be notified via the specified completion action.
++     *
++     * The buffer will be retained for the duration of the write.
++     * @param client
++     * Client requesting the write.
++     * @param byteStart
++     * Starting byte offset for the data transfer.
++     * @param buffer
++     * Buffer for the data transfer.  The size of the buffer implies the size of
++     * the data transfer.
++     * @param attributes
++     * Attributes of the data transfer.  See IOStorageAttributes.  It is the
++     * responsibility of the callee to maintain the information for the duration
++     * of the data transfer, as necessary.
++     * @param completion
++     * Completion routine to call once the data transfer is complete.  It is the
++     * responsibility of the callee to maintain the information for the duration
++     * of the data transfer, as necessary.
++     */
++
++    virtual void write(IOService *           client,
++                       UInt64                byteStart,
++                       IOMemoryDescriptor *  buffer,
++                       IOStorageAttributes * attributes,
++                       IOStorageCompletion * completion) = 0;
++
++#if TARGET_OS_OSX
++    virtual IOReturn discard(IOService * client,
++                             UInt64      byteStart,
++                             UInt64      byteCount) __attribute__ ((deprecated));
++#endif /* TARGET_OS_OSX */
++
++    /*!
++     * @function unmap
++     * @discussion
++     * Delete unused data from the storage object at the specified byte offsets.
++     * @param client
++     * Client requesting the operation.
++     * @param extents
++     * List of extents.  See IOStorageExtent.  It is legal for the callee to
++     * overwrite the contents of this buffer in order to satisfy the request.
++     * @param extentsCount
++     * Number of extents.
++     * @param options
++     * Options for the unmap.  See IOStorageUnmapOptions.
++     * @result
++     * Returns the status of the operation.
++     */
++
++#if TARGET_OS_OSX
++    virtual IOReturn unmap(IOService *           client,
++                           IOStorageExtent *     extents,
++                           UInt32                extentsCount,
++                           IOStorageUnmapOptions options = 0); /* 10.6.6 */
++#else /* !TARGET_OS_OSX */
++    virtual IOReturn unmap(IOService *           client,
++                           IOStorageExtent *     extents,
++                           UInt32                extentsCount,
++                           IOStorageUnmapOptions options = 0) = 0;
++#endif /* !TARGET_OS_OSX */
++
++    /*!
++     * @function lockPhysicalExtents
++     * @discussion
++     * Lock the contents of the storage object against relocation temporarily,
++     * for the purpose of getting physical extents.
++     * @param client
++     * Client requesting the operation.
++     * @result
++     * Returns true if the lock was successful, false otherwise.
++     */
++
++    virtual bool lockPhysicalExtents(IOService * client); /* 10.7.0 */
++
++    /*!
++     * @function copyPhysicalExtent
++     * @discussion
++     * Convert the specified byte offset into a physical byte offset, relative
++     * to a physical storage object.  This call should only be made within the
++     * context of lockPhysicalExtents().
++     * @param client
++     * Client requesting the operation.
++     * @param byteStart
++     * Starting byte offset for the operation.  Returns a physical byte offset,
++     * relative to the physical storage object, on success.
++     * @param byteCount
++     * Size of the operation.  Returns the actual number of bytes which can be
++     * transferred, relative to the physical storage object, on success. 
++     * @result
++     * A reference to the physical storage object, which should be released by
++     * the caller, or a null on error.
++     */
++
++    virtual IOStorage * copyPhysicalExtent(IOService * client,
++                                           UInt64 *    byteStart,
++                                           UInt64 *    byteCount); /* 10.7.0 */
++
++    /*!
++     * @function unlockPhysicalExtents
++     * @discussion
++     * Unlock the contents of the storage object for relocation again.  This
++     * call must balance a successful call to lockPhysicalExtents().
++     * @param client
++     * Client requesting the operation.
++     */
++
++    virtual void unlockPhysicalExtents(IOService * client); /* 10.7.0 */
++
++    /*!
++     * @function setPriority
++     * @discussion
++     * Reprioritize read or write requests at the specified byte offsets.
++     * @param client
++     * Client requesting the operation.
++     * @param extents
++     * List of extents.  See IOStorageExtent.  It is legal for the callee to
++     * overwrite the contents of this buffer in order to satisfy the request.
++     * @param extentsCount
++     * Number of extents.
++     * @param priority
++     * New priority.  See IOStoragePriority.
++     * @result
++     * Returns the status of the operation.
++     */
++
++    virtual IOReturn setPriority(IOService *       client,
++                                 IOStorageExtent * extents,
++                                 UInt32            extentsCount,
++                                 IOStoragePriority priority); /* 10.10.0 */
++
++    /*!
++     * @function synchronize
++     * @discussion
++     * Flush the cached data in the storage object, if any.
++     * @param client
++     * Client requesting the synchronization.
++     * @param byteStart
++     * Starting byte offset for the synchronization.
++     * @param byteCount
++     * Size of the synchronization.  Set to zero to specify the end-of-media.
++     * @param options
++     * Options for the synchronization.  See IOStorageSynchronizeOptions.
++     * @result
++     * Returns the status of the synchronization.
++     */
++
++#if TARGET_OS_OSX
++    virtual IOReturn synchronize(IOService *                 client,
++                                 UInt64                      byteStart,
++                                 UInt64                      byteCount,
++                                 IOStorageSynchronizeOptions options = 0); /* 10.11.0 */
++#else /* !TARGET_OS_OSX */
++    virtual IOReturn synchronize(IOService *                 client,
++                                 UInt64                      byteStart,
++                                 UInt64                      byteCount,
++                                 IOStorageSynchronizeOptions options = 0) = 0;
++#endif /* !TARGET_OS_OSX */
++
++    /*!
++     * @function getProvisionStatus
++     * @discussion
++     * Get device block provision status
++     * @param client
++     * Client requesting the synchronization.
++     * @param byteStart
++     * Byte offset of logical extent on the device.
++     * @param byteCount
++     * Byte length of logical extent on the device, 0 mean the entire remaining space.
++     * @param extentsCount
++     * Number of extents allocated in extents. On return, this parameter indicate number
++     * of provision extents returned.
++     * @param extents
++     * List of provision extents. See IOStorageProvisionExtents.
++     * @param options
++     * Options for get provision status.  See IOStorageGetProvisionStatusOptions.
++     * @result
++     * Returns the status of the getProvisionStatus.
++     */
++
++    virtual IOReturn getProvisionStatus(IOService *                        client,
++                                        UInt64                             byteStart,
++                                        UInt64                             byteCount,
++                                        UInt32 *                           extentsCount,
++                                        IOStorageProvisionExtent *         extents,
++                                        IOStorageGetProvisionStatusOptions options = 0 ); /* 10.12.0 */
++
++    OSMetaClassDeclareReservedUsed(IOStorage,  0);
++    OSMetaClassDeclareReservedUsed(IOStorage,  1);
++    OSMetaClassDeclareReservedUsed(IOStorage,  2);
++    OSMetaClassDeclareReservedUsed(IOStorage,  3);
++    OSMetaClassDeclareReservedUsed(IOStorage,  4);
++    OSMetaClassDeclareReservedUsed(IOStorage,  5);
++    OSMetaClassDeclareReservedUsed(IOStorage,  6);
++    OSMetaClassDeclareReservedUnused(IOStorage,  7);
++    OSMetaClassDeclareReservedUnused(IOStorage,  8);
++    OSMetaClassDeclareReservedUnused(IOStorage,  9);
++    OSMetaClassDeclareReservedUnused(IOStorage, 10);
++    OSMetaClassDeclareReservedUnused(IOStorage, 11);
++    OSMetaClassDeclareReservedUnused(IOStorage, 12);
++    OSMetaClassDeclareReservedUnused(IOStorage, 13);
++    OSMetaClassDeclareReservedUnused(IOStorage, 14);
++    OSMetaClassDeclareReservedUnused(IOStorage, 15);
++};
++
++
++#if TARGET_OS_OSX
++#ifdef KERNEL_PRIVATE
++#define _kIOStorageSynchronizeOption_super__synchronizeCache 0xFFFFFFFF
++#define _respondsTo_synchronizeCache ( IOStorage::_expansionData )
++#endif /* KERNEL_PRIVATE */
++#endif /* TARGET_OS_OSX */
++
++#endif /* __cplusplus */
++#endif /* KERNEL */
++#endif /* !_IOSTORAGE_H */
+diff --git a/iokit/IOKit/storage/IOStorageControllerCharacteristics.h b/iokit/IOKit/storage/IOStorageControllerCharacteristics.h
+new file mode 100644
+index 0000000..d54d676
+--- /dev/null
++++ b/iokit/IOKit/storage/IOStorageControllerCharacteristics.h
+@@ -0,0 +1,1347 @@
++/*
++ * Copyright (c) 1998-2014 Apple Inc. All rights reserved.
++ *
++ * @APPLE_LICENSE_HEADER_START@
++ * 
++ * This file contains Original Code and/or Modifications of Original Code
++ * as defined in and that are subject to the Apple Public Source License
++ * Version 2.0 (the 'License'). You may not use this file except in
++ * compliance with the License. Please obtain a copy of the License at
++ * http://www.opensource.apple.com/apsl/ and read it before using this
++ * file.
++ * 
++ * The Original Code and all software distributed under the License are
++ * distributed on an 'AS IS' basis, WITHOUT WARRANTY OF ANY KIND, EITHER
++ * EXPRESS OR IMPLIED, AND APPLE HEREBY DISCLAIMS ALL SUCH WARRANTIES,
++ * INCLUDING WITHOUT LIMITATION, ANY WARRANTIES OF MERCHANTABILITY,
++ * FITNESS FOR A PARTICULAR PURPOSE, QUIET ENJOYMENT OR NON-INFRINGEMENT.
++ * Please see the License for the specific language governing rights and
++ * limitations under the License.
++ * 
++ * @APPLE_LICENSE_HEADER_END@
++ */
++
++#ifndef _IOKIT_IO_STORAGE_CONTROLLER_CHARACTERISTICS_H_
++#define _IOKIT_IO_STORAGE_CONTROLLER_CHARACTERISTICS_H_
++
++#include <TargetConditionals.h>
++
++/*
++ *	Controller Characteristics - Characteristics defined for controllers.
++ */
++
++
++/*!
++@defined kIOPropertyControllerCharacteristicsKey
++@discussion This key is used to define Controller Characteristics for a particular
++device and it has an associated dictionary which lists the
++controller characteristics.
++
++Requirement: Mandatory
++
++Example:
++<pre>
++@textblock
++<dict>
++	<key>Controller Characteristics</key>
++	<dict>
++		<key>Port Speed</key>
++		<string>Automatic</string>
++	</dict>
++</dict>
++@/textblock
++</pre>
++*/
++#define kIOPropertyControllerCharacteristicsKey		"Controller Characteristics"
++
++
++/*!
++@defined kIOPropertySASAddressKey
++@discussion This key is the unique 64-bit SAS Address for the device server
++node located at this port, or for the initiating host port.
++
++Requirement: Mandatory for SAS.
++
++Example:
++<pre>
++@textblock
++<dict>
++	<key>Controller Characteristics</key>
++	<dict>
++		<key>SAS Address</key>
++		<data>0011223344556677</data>
++	</dict>
++</dict>
++@/textblock
++</pre>
++*/
++#define kIOPropertySASAddressKey					"SAS Address"
++
++
++/*!
++@defined kIOPropertySCSIPortIdentifierKey
++@discussion This key is the unique port identifier for the device server
++node located at this port, or for the initiating host port.  The format for
++this data is allowed to be vendor-specific, as long as it is guaranteed to
++be unique.  Length is arbitrary, to allow for itnerfaces with non-standard
++identifier rules.  It is recommended to have this be a copy of an existing
++standard unique identifier for this port, should one  already exist for your
++interface type
++
++Requirement: Mandatory.
++
++Example:
++<pre>
++@textblock
++<dict>
++	<key>Controller Characteristics</key>
++	<dict>
++		<key>Unique SCSI Port Identifier</key>
++		<data>0011223344556677</data>
++	</dict>
++</dict>
++@/textblock
++</pre>
++*/
++#define kIOPropertySCSIPortIdentifierKey		"Unique SCSI Port Identifier"
++
++
++/*!
++@defined kIOPropertyFibreChannelNodeWorldWideNameKey
++@discussion This key is the unique 64-bit World Wide Name for the device server
++node located at this port, or for the initiating host port.
++
++Requirement: Mandatory for Fibre Channel Interface.
++
++Example:
++<pre>
++@textblock
++<dict>
++	<key>Controller Characteristics</key>
++	<dict>
++		<key>Node World Wide Name</key>
++		<data>0011223344556677</data>
++	</dict>
++</dict>
++@/textblock
++</pre>
++*/
++#define kIOPropertyFibreChannelNodeWorldWideNameKey		"Node World Wide Name"
++
++
++/*!
++@defined kIOPropertyFibreChannelPortWorldWideNameKey
++@discussion This key is the unique 64-bit World Wide Name for the port.
++
++Requirement: Mandatory for Fibre Channel Interface.
++
++Example:
++<pre>
++@textblock
++<dict>
++	<key>Controller Characteristics</key>
++	<dict>
++		<key>Port World Wide Name</key>
++		<data>0011223344556677</data>
++	</dict>
++</dict>
++@/textblock
++</pre>
++*/
++#define kIOPropertyFibreChannelPortWorldWideNameKey		"Port World Wide Name"
++
++
++/*!
++@defined kIOPropertyFibreChannelAddressIdentifierKey
++@discussion This key is the 24-bit Address Identifier (S_ID or D_ID) as
++defined in the FC-FS specification. It contains the address identifier
++of the source or destination Nx_Port.
++
++Note: This value can change. It is not a static value.
++
++Requirement: Optional (only necessary for Fibre Channel Interface).
++
++Example:
++<pre>
++@textblock
++<dict>
++	<key>Controller Characteristics</key>
++	<dict>
++		<key>Address Identifier</key>
++		<data>001122</data>
++	</dict>
++</dict>
++@/textblock
++</pre>
++*/
++#define kIOPropertyFibreChannelAddressIdentifierKey		"Address Identifier"
++
++
++/*!
++@defined kIOPropertyFibreChannelALPAKey
++@discussion This key is the 8-bit Arbitrated Loop Physical Address
++(AL_PA) value as defined in the FC-AL-2 specification.
++
++Note: This value can change. It is not a static value.
++
++Requirement: Optional (only necessary for Fibre Channel Interface).
++
++Example:
++<pre>
++@textblock
++<dict>
++	<key>Controller Characteristics</key>
++	<dict>
++		<key>AL_PA</key>
++		<data>04</data>
++	</dict>
++</dict>
++@/textblock
++</pre>
++*/
++#define kIOPropertyFibreChannelALPAKey					"AL_PA"
++
++
++/*!
++@defined kIOPropertyPortStatusKey
++@discussion This key is associated with the current port
++status of the physical link. The port status is either
++"Link Established", "No Link Established", or "Link Failed".
++
++Note: This value can change when the port status changes. It
++is not a static value.
++
++Requirement: Optional for any interconnect.
++
++Example:
++<pre>
++@textblock
++<dict>
++	<key>Controller Characteristics</key>
++	<dict>
++		<key>Port Status</key>
++		<string>Link Established</string>
++	</dict>
++</dict>
++@/textblock
++</pre>
++*/
++#define kIOPropertyPortStatusKey						"Port Status"
++
++
++/*!
++@defined kIOPropertyPortSpeedKey
++@discussion This key is associated with the current port
++speed. The port speed can be any valid speed for the interconnect.
++
++Note: This value can change. It is not a static value.
++
++Requirement: Optional for any interconnect.
++
++Example:
++<pre>
++@textblock
++<dict>
++	<key>Controller Characteristics</key>
++	<dict>
++		<key>Port Speed</key>
++		<string>Automatic (1 Gigabit)</string>
++	</dict>
++</dict>
++@/textblock
++</pre>
++*/
++#define kIOPropertyPortSpeedKey							"Port Speed"
++
++
++/*!
++@defined kIOPropertyPortTopologyKey
++@discussion This key is associated with the current port
++topology. The port topology can be any valid topology for the interconnect.
++
++Note: This value can change. It is not a static value.
++
++Requirement: Optional for any interconnect.
++
++Example:
++<pre>
++@textblock
++<dict>
++	<key>Controller Characteristics</key>
++	<dict>
++		<key>Port Topology</key>
++		<string>Automatic (N_Port)</string>
++	</dict>
++</dict>
++@/textblock
++</pre>
++*/
++#define kIOPropertyPortTopologyKey						"Port Topology"
++
++
++/*!
++@defined kIOPropertyPortDescriptionKey
++@discussion This key is associated with an human
++readable port description. Examples include
++"Channel A", "Port 1", etc.
++
++Requirement: Optional for all interconnects.
++
++Example:
++<pre>
++@textblock
++<dict>
++	<key>Controller Characteristics</key>
++	<dict>
++		<key>Port Description</key>
++		<string>Channel A</string>
++	</dict>
++</dict>
++@/textblock
++</pre>
++*/
++#define kIOPropertyPortDescriptionKey					"Port Description"
++
++
++/*!
++@defined kIOPropertySCSIParallelSignalingTypeKey
++@discussion This key is associated with the signaling type
++used for this SCSI Parallel bus. Valid values include
++"High Voltage Differential", "Low Voltage Differential",
++and "Single Ended".
++
++Requirement: Optional for SCSI Parallel Interface. Not
++defined for any other physical interconnect.
++
++Example:
++<pre>
++@textblock
++<dict>
++	<key>Controller Characteristics</key>
++	<dict>
++		<key>SCSI Parallel Signaling Type</key>
++		<string>High Voltage Differential</string>
++	</dict>
++</dict>
++@/textblock
++</pre>
++*/
++#define kIOPropertySCSIParallelSignalingTypeKey			"SCSI Parallel Signaling Type"
++
++
++/*!
++@defined kIOPropertyFibreChannelCableDescriptionKey
++@discussion This key is associated with the cabling type
++used for this Fibre Channel port. Valid values include
++"Copper" and "Fiber Optic".
++
++Requirement: Optional for Fibre Channel Interface. Not
++defined for any other physical interconnect.
++
++Example:
++<pre>
++@textblock
++<dict>
++	<key>Controller Characteristics</key>
++	<dict>
++		<key>Fibre Channel Cabling Type</key>
++		<string>Copper</string>
++	</dict>
++</dict>
++@/textblock
++</pre>
++*/
++#define kIOPropertyFibreChannelCableDescriptionKey		"Fibre Channel Cabling Type"
++
++
++/*!
++@defined kIOPropertyEncryptionTypeKey
++@discussion This key is associated with the encryption type
++used for this storage controller. Valid values currently include
++"AES-XTS", "AES-XEX" and "AES-CBC".
++
++Requirement: Optional for all storage controllers.
++
++Example:
++<pre>
++@textblock
++<dict>
++	<key>Controller Characteristics</key>
++	<dict>
++		<key>Encryption Type</key>
++		<string>AES-XTS</string>
++	</dict>
++</dict>
++@/textblock
++</pre>
++*/
++#define kIOPropertyEncryptionTypeKey	"Encryption Type"
++
++
++/*!
++@defined kIOPropertyLowPowerModeKey
++@discussion This key is associated with whether the storage
++device has low-power mode enabled. If enabled, it will set this 
++key to true.
++
++Requirement: Optional for any interconnect.
++
++Example:
++<pre>
++@textblock
++<dict>
++	<key>Controller Characteristics</key>
++	<dict>
++		<key>Low Power Mode</key>
++		<true/>
++	</dict>
++</dict>
++@/textblock
++</pre>
++*/
++#define kIOPropertyLowPowerModeKey		"Low Power Mode"
++
++
++/*
++ *	Values - Values for the characteristics defined above.
++ */
++
++
++/*!
++@defined kIOPropertyPortStatusLinkEstablishedKey
++@discussion This key defines the value of Link Established for the key
++kIOPropertyPortStatusKey.
++
++Example:
++<pre>
++@textblock
++<dict>
++	<key>Controller Characteristics</key>
++	<dict>
++		<key>Port Status</key>
++		<string>Link Established</string>
++	</dict>
++</dict>
++@/textblock
++</pre>
++*/
++#define kIOPropertyPortStatusLinkEstablishedKey			"Link Established"
++
++
++/*!
++@defined kIOPropertyPortStatusNoLinkEstablishedKey
++@discussion This key defines the value of No Link Established for the key
++kIOPropertyPortStatusKey.
++
++Example:
++<pre>
++@textblock
++<dict>
++	<key>Controller Characteristics</key>
++	<dict>
++		<key>Port Status</key>
++		<string>No Link Established</string>
++	</dict>
++</dict>
++@/textblock
++</pre>
++*/
++#define kIOPropertyPortStatusNoLinkEstablishedKey		"No Link Established"
++
++
++/*!
++@defined kIOPropertyPortStatusLinkFailedKey
++@discussion This key defines the value of Link Failed for the key
++kIOPropertyPortStatusKey.
++
++Example:
++<pre>
++@textblock
++<dict>
++	<key>Controller Characteristics</key>
++	<dict>
++		<key>Port Status</key>
++		<string>Link Failed</string>
++	</dict>
++</dict>
++@/textblock
++</pre>
++*/
++#define kIOPropertyPortStatusLinkFailedKey				"Link Failed"
++
++
++/*!
++@defined kIOPropertyPortSpeedAutomaticKey
++@discussion This key defines the value of Automatic for the key
++kIOPropertyPortSpeedKey. If the speed of the port is automatically
++adjusted by the host/device and a definitive speed is not known,
++this key should be used.
++
++Note: This value can change. It is not a static value.
++
++Requirement: Optional for any interconnect.
++
++Example:
++<pre>
++@textblock
++<dict>
++	<key>Controller Characteristics</key>
++	<dict>
++		<key>Port Speed</key>
++		<string>Automatic</string>
++	</dict>
++</dict>
++@/textblock
++</pre>
++*/
++#define kIOPropertyPortSpeedAutomaticKey				"Automatic"
++
++
++/*!
++@defined kIOPropertyPortSpeed1GigabitKey
++@discussion This key defines the value of 1 Gigabit for the key
++kIOPropertyPortSpeedKey. If the speed of the port is 1 Gigabit
++per second and is not automatically determined (i.e. the user
++configured the port to be exactly this speed),
++this key should be used.
++
++Note: This value can change. It is not a static value.
++
++Requirement: Optional for any interconnect.
++
++Example:
++<pre>
++@textblock
++<dict>
++	<key>Controller Characteristics</key>
++	<dict>
++		<key>Port Speed</key>
++		<string>1 Gigabit</string>
++	</dict>
++</dict>
++@/textblock
++</pre>
++*/
++#define kIOPropertyPortSpeed1GigabitKey					"1 Gigabit"
++
++/*!
++@defined kIOPropertyPortSpeed1_5GigabitKey
++@discussion This key defines the value of 1.5 Gigabit for the key
++kIOPropertyPortSpeedKey. If the speed of the port is 1.5 Gigabits
++per second and is not automatically determined (i.e. the user
++configured the port to be exactly this speed),
++this key should be used.
++
++Note: This value can change. It is not a static value.
++
++Requirement: Optional for any interconnect.
++
++Example:
++<pre>
++@textblock
++<dict>
++	<key>Controller Characteristics</key>
++	<dict>
++		<key>Port Speed</key>
++		<string>1.5 Gigabit</string>
++	</dict>
++</dict>
++@/textblock
++</pre>
++*/
++#define kIOPropertyPortSpeed1_5GigabitKey				"1.5 Gigabit"
++
++
++/*!
++@defined kIOPropertyPortSpeed2GigabitKey
++@discussion This key defines the value of 2 Gigabit for the key
++kIOPropertyPortSpeedKey. If the speed of the port is 2 Gigabits
++per second and is not automatically determined (i.e. the user
++configured the port to be exactly this speed),
++this key should be used.
++
++Note: This value can change. It is not a static value.
++
++Requirement: Optional for any interconnect.
++
++Example:
++<pre>
++@textblock
++<dict>
++	<key>Controller Characteristics</key>
++	<dict>
++		<key>Port Speed</key>
++		<string>2 Gigabit</string>
++	</dict>
++</dict>
++@/textblock
++</pre>
++*/
++#define kIOPropertyPortSpeed2GigabitKey					"2 Gigabit"
++
++
++/*!
++@defined kIOPropertyPortSpeed3GigabitKey
++@discussion This key defines the value of 3 Gigabit for the key
++kIOPropertyPortSpeedKey. If the speed of the port is 3 Gigabits
++per second and is not automatically determined (i.e. the user
++configured the port to be exactly this speed),
++this key should be used.
++
++Note: This value can change. It is not a static value.
++
++Requirement: Optional for any interconnect.
++
++Example:
++<pre>
++@textblock
++<dict>
++	<key>Controller Characteristics</key>
++	<dict>
++		<key>Port Speed</key>
++		<string>3 Gigabit</string>
++	</dict>
++</dict>
++@/textblock
++</pre>
++*/
++#define kIOPropertyPortSpeed3GigabitKey					"3 Gigabit"
++
++
++/*!
++@defined kIOPropertyPortSpeed4GigabitKey
++@discussion This key defines the value of 4 Gigabit for the key
++kIOPropertyPortSpeedKey. If the speed of the port is 4 Gigabits
++per second and is not automatically determined (i.e. the user
++configured the port to be exactly this speed),
++this key should be used.
++
++Note: This value can change. It is not a static value.
++
++Requirement: Optional for any interconnect.
++
++Example:
++<pre>
++@textblock
++<dict>
++	<key>Controller Characteristics</key>
++	<dict>
++		<key>Port Speed</key>
++		<string>4 Gigabit</string>
++	</dict>
++</dict>
++@/textblock
++</pre>
++*/
++#define kIOPropertyPortSpeed4GigabitKey					"4 Gigabit"
++
++/*!
++@defined kIOPropertyPortSpeed6GigabitKey
++@discussion This key defines the value of 6 Gigabit for the key
++kIOPropertyPortSpeedKey. If the speed of the port is 6 Gigabits
++per second and is not automatically determined (i.e. the user
++configured the port to be exactly this speed),
++this key should be used.
++
++Note: This value can change. It is not a static value.
++
++Requirement: Optional for any interconnect.
++
++Example:
++<pre>
++@textblock
++<dict>
++	<key>Controller Characteristics</key>
++	<dict>
++		<key>Port Speed</key>
++		<string>6 Gigabit</string>
++	</dict>
++</dict>
++@/textblock
++</pre>
++*/
++#define kIOPropertyPortSpeed6GigabitKey					"6 Gigabit"
++
++
++/*!
++@defined kIOPropertyPortSpeed8GigabitKey
++@discussion This key defines the value of 8 Gigabit for the key
++kIOPropertyPortSpeedKey. If the speed of the port is 8 Gigabits
++per second and is not automatically determined (i.e. the user
++configured the port to be exactly this speed),
++this key should be used.
++
++Note: This value can change. It is not a static value.
++
++Requirement: Optional for any interconnect.
++
++Example:
++<pre>
++@textblock
++<dict>
++	<key>Controller Characteristics</key>
++	<dict>
++		<key>Port Speed</key>
++		<string>8 Gigabit</string>
++	</dict>
++</dict>
++@/textblock
++</pre>
++*/
++#define kIOPropertyPortSpeed8GigabitKey					"8 Gigabit"
++
++
++/*!
++@defined kIOPropertyPortSpeed10GigabitKey
++@discussion This key defines the value of 10 Gigabit for the key
++kIOPropertyPortSpeedKey. If the speed of the port is 10 Gigabits
++per second and is not automatically determined (i.e. the user
++configured the port to be exactly this speed),
++this key should be used.
++
++Note: This value can change. It is not a static value.
++
++Requirement: Optional for any interconnect.
++
++Example:
++<pre>
++@textblock
++<dict>
++	<key>Controller Characteristics</key>
++	<dict>
++		<key>Port Speed</key>
++		<string>10 Gigabit</string>
++	</dict>
++</dict>
++@/textblock
++</pre>
++*/
++#define kIOPropertyPortSpeed10GigabitKey				"10 Gigabit"
++
++
++/*!
++@defined kIOPropertyPortSpeed12GigabitKey
++@discussion This key defines the value of 12 Gigabit for the key
++kIOPropertyPortSpeedKey. If the speed of the port is 12 Gigabits
++per second and is not automatically determined (i.e. the user
++configured the port to be exactly this speed),
++this key should be used.
++
++Note: This value can change. It is not a static value.
++
++Requirement: Optional for any interconnect.
++
++Example:
++<pre>
++@textblock
++<dict>
++	<key>Controller Characteristics</key>
++	<dict>
++		<key>Port Speed</key>
++		<string>12 Gigabit</string>
++	</dict>
++</dict>
++@/textblock
++</pre>
++*/
++#define kIOPropertyPortSpeed12GigabitKey				"12 Gigabit"
++
++
++/*!
++@defined kIOPropertyPortSpeed16GigabitKey
++@discussion This key defines the value of 16 Gigabit for the key
++kIOPropertyPortSpeedKey. If the speed of the port is 16 Gigabits
++per second and is not automatically determined (i.e. the user
++configured the port to be exactly this speed),
++this key should be used.
++
++Note: This value can change. It is not a static value.
++
++Requirement: Optional for any interconnect.
++
++Example:
++<pre>
++@textblock
++<dict>
++	<key>Controller Characteristics</key>
++	<dict>
++		<key>Port Speed</key>
++		<string>16 Gigabit</string>
++	</dict>
++</dict>
++@/textblock
++</pre>
++ */
++#define kIOPropertyPortSpeed16GigabitKey				"16 Gigabit"
++
++
++/*!
++@defined kIOPropertyPortSpeed40GigabitKey
++@discussion This key defines the value of 40 Gigabit for the key
++kIOPropertyPortSpeedKey. If the speed of the port is 40 Gigabits
++per second and is not automatically determined (i.e. the user
++configured the port to be exactly this speed),
++this key should be used.
++
++Note: This value can change. It is not a static value.
++
++Requirement: Optional for any interconnect.
++
++Example:
++<pre>
++@textblock
++<dict>
++	<key>Controller Characteristics</key>
++	<dict>
++		<key>Port Speed</key>
++		<string>40 Gigabit</string>
++	</dict>
++</dict>
++@/textblock
++</pre>
++*/
++#define kIOPropertyPortSpeed40GigabitKey				"40 Gigabit"
++
++
++/*!
++@defined kIOPropertyPortSpeedAutomatic1GigabitKey
++@discussion This key defines the value of Automatic (1 Gigabit)
++for the key kIOPropertyPortSpeedKey. If the speed of the port is
++1 Gigabit per second and is automatically determined by host
++software, this key should be used.
++
++Note: This value can change. It is not a static value.
++
++Requirement: Optional for any interconnect.
++
++Example:
++<pre>
++@textblock
++<dict>
++	<key>Controller Characteristics</key>
++	<dict>
++		<key>Port Speed</key>
++		<string>Automatic (1 Gigabit)</string>
++	</dict>
++</dict>
++@/textblock
++</pre>
++*/
++#define kIOPropertyPortSpeedAutomatic1GigabitKey		"Automatic (1 Gigabit)"
++
++
++/*!
++@defined kIOPropertyPortSpeedAutomatic1_5GigabitKey
++@discussion This key defines the value of Automatic (1.5 Gigabit) for the key
++kIOPropertyPortSpeedKey. If the speed of the port is
++1.5 Gigabits per second and is automatically determined by host
++software, this key should be used.
++
++Note: This value can change. It is not a static value.
++
++Requirement: Optional for any interconnect.
++
++Example:
++<pre>
++@textblock
++<dict>
++	<key>Controller Characteristics</key>
++	<dict>
++		<key>Port Speed</key>
++		<string>Automatic (1.5 Gigabit)</string>
++	</dict>
++</dict>
++@/textblock
++</pre>
++*/
++#define kIOPropertyPortSpeedAutomatic1_5GigabitKey		"Automatic (1.5 Gigabit)"
++
++
++/*!
++@defined kIOPropertyPortSpeedAutomatic2GigabitKey
++@discussion This key defines the value of Automatic (2 Gigabit)
++for the key kIOPropertyPortSpeedKey. If the speed of the port is
++2 Gigabits per second and is automatically determined by host
++software, this key should be used.
++
++Note: This value can change. It is not a static value.
++
++Requirement: Optional for any interconnect.
++
++Example:
++<pre>
++@textblock
++<dict>
++	<key>Controller Characteristics</key>
++	<dict>
++		<key>Port Speed</key>
++		<string>Automatic (2 Gigabit)</string>
++	</dict>
++</dict>
++@/textblock
++</pre>
++*/
++#define kIOPropertyPortSpeedAutomatic2GigabitKey		"Automatic (2 Gigabit)"
++
++
++/*!
++@defined kIOPropertyPortSpeedAutomatic3GigabitKey
++@discussion This key defines the value of Automatic (3 Gigabit)
++for the key kIOPropertyPortSpeedKey. If the speed of the port is
++3 Gigabits per second and is automatically determined by host
++software, this key should be used.
++
++Note: This value can change. It is not a static value.
++
++Requirement: Optional for any interconnect.
++
++Example:
++<pre>
++@textblock
++<dict>
++	<key>Controller Characteristics</key>
++	<dict>
++		<key>Port Speed</key>
++		<string>Automatic (3 Gigabit)</string>
++	</dict>
++</dict>
++@/textblock
++</pre>
++*/
++#define kIOPropertyPortSpeedAutomatic3GigabitKey		"Automatic (3 Gigabit)"
++
++
++/*!
++@defined kIOPropertyPortSpeedAutomatic4GigabitKey
++@discussion This key defines the value of Automatic (4 Gigabit)
++for the key kIOPropertyPortSpeedKey. If the speed of the port is
++4 Gigabits per second and is automatically determined by host
++software, this key should be used.
++
++Note: This value can change. It is not a static value.
++
++Requirement: Optional for any interconnect.
++
++Example:
++<pre>
++@textblock
++<dict>
++	<key>Controller Characteristics</key>
++	<dict>
++		<key>Port Speed</key>
++		<string>Automatic (4 Gigabit)</string>
++	</dict>
++</dict>
++@/textblock
++</pre>
++*/
++#define kIOPropertyPortSpeedAutomatic4GigabitKey		"Automatic (4 Gigabit)"
++
++
++/*!
++@defined kIOPropertyPortSpeedAutomatic6GigabitKey
++@discussion This key defines the value of Automatic (6 Gigabit)
++for the key kIOPropertyPortSpeedKey. If the speed of the port is
++6 Gigabits per second and is automatically determined by host
++software, this key should be used.
++
++Note: This value can change. It is not a static value.
++
++Requirement: Optional for any interconnect.
++
++Example:
++<pre>
++@textblock
++<dict>
++	<key>Controller Characteristics</key>
++	<dict>
++		<key>Port Speed</key>
++		<string>Automatic (6 Gigabit)</string>
++	</dict>
++</dict>
++@/textblock
++</pre>
++*/
++#define kIOPropertyPortSpeedAutomatic6GigabitKey		"Automatic (6 Gigabit)"
++
++
++/*!
++@defined kIOPropertyPortSpeedAutomatic8GigabitKey
++@discussion This key defines the value of Automatic (8 Gigabit)
++for the key kIOPropertyPortSpeedKey. If the speed of the port is
++8 Gigabits per second and is automatically determined by host
++software, this key should be used.
++
++Note: This value can change. It is not a static value.
++
++Requirement: Optional for any interconnect.
++
++Example:
++<pre>
++@textblock
++<dict>
++	<key>Controller Characteristics</key>
++	<dict>
++		<key>Port Speed</key>
++		<string>Automatic (8 Gigabit)</string>
++	</dict>
++</dict>
++@/textblock
++</pre>
++*/
++#define kIOPropertyPortSpeedAutomatic8GigabitKey		"Automatic (8 Gigabit)"
++
++
++/*!
++@defined kIOPropertyPortSpeedAutomatic10GigabitKey
++@discussion This key defines the value of Automatic (10 Gigabit)
++for the key kIOPropertyPortSpeedKey. If the speed of the port is
++10 Gigabits per second and is automatically determined by host
++software, this key should be used.
++
++Note: This value can change. It is not a static value.
++
++Requirement: Optional for any interconnect.
++
++Example:
++<pre>
++@textblock
++<dict>
++	<key>Controller Characteristics</key>
++	<dict>
++		<key>Port Speed</key>
++		<string>Automatic (10 Gigabit)</string>
++	</dict>
++</dict>
++@/textblock
++</pre>
++*/
++#define kIOPropertyPortSpeedAutomatic10GigabitKey		"Automatic (10 Gigabit)"
++
++
++/*!
++@defined kIOPropertyPortTopologyAutomaticKey
++@discussion This key defines the value of Automatic for the key
++kIOPropertyPortTopologyKey. If the topology of the port is automatically
++adjusted by the host/device and a definitive topology is not known,
++this key should be used.
++
++Note: This value can change. It is not a static value.
++
++Requirement: Optional for any interconnect.
++
++Example:
++<pre>
++@textblock
++<dict>
++	<key>Controller Characteristics</key>
++	<dict>
++		<key>Port Topology</key>
++		<string>Automatic</string>
++	</dict>
++</dict>
++@/textblock
++</pre>
++*/
++#define kIOPropertyPortTopologyAutomaticKey				"Automatic"
++
++
++/*!
++@defined kIOPropertyPortTopologyNPortKey
++@discussion This key defines the value of N_Port for the key
++kIOPropertyPortTopologyKey. If the topology of the port is an N_Port,
++this key should be used.
++
++Note: This value can change. It is not a static value.
++
++Requirement: Optional for any interconnect.
++
++Example:
++<pre>
++@textblock
++<dict>
++	<key>Controller Characteristics</key>
++	<dict>
++		<key>Port Topology</key>
++		<string>N_Port</string>
++	</dict>
++</dict>
++@/textblock
++</pre>
++*/
++#define kIOPropertyPortTopologyNPortKey					"N_Port"
++
++
++/*!
++@defined kIOPropertyPortTopologyNLPortKey
++@discussion This key defines the value of NL_Port for the key
++kIOPropertyPortTopologyKey. If the topology of the port is an NL_Port,
++this key should be used.
++
++Note: This value can change. It is not a static value.
++
++Requirement: Optional for any interconnect.
++
++Example:
++<pre>
++@textblock
++<dict>
++	<key>Controller Characteristics</key>
++	<dict>
++		<key>Port Topology</key>
++		<string>NL_Port</string>
++	</dict>
++</dict>
++@/textblock
++</pre>
++*/
++#define kIOPropertyPortTopologyNLPortKey				"NL_Port"
++
++
++/*!
++@defined kIOPropertyPortTopologyAutomaticNPortKey
++@discussion This key defines the value of Automatic (N_Port) for the key
++kIOPropertyPortTopologyKey. If the topology of the port is
++N_Port and is automatically determined by host software, this
++key should be used.
++
++Note: This value can change. It is not a static value.
++
++Requirement: Optional for any interconnect.
++
++Example:
++<pre>
++@textblock
++<dict>
++	<key>Controller Characteristics</key>
++	<dict>
++		<key>Port Topology</key>
++		<string>Automatic (N_Port)</string>
++	</dict>
++</dict>
++@/textblock
++</pre>
++*/
++#define kIOPropertyPortTopologyAutomaticNPortKey		"Automatic (N_Port)"
++
++
++/*!
++@defined kIOPropertyPortTopologyAutomaticNLPortKey
++@discussion This key defines the value of Automatic (NL_Port) for the key
++kIOPropertyPortTopologyKey. If the topology of the port is
++NL_Port and is automatically determined by host software, this
++key should be used.
++
++Note: This value can change. It is not a static value.
++
++Requirement: Optional for any interconnect.
++
++Example:
++<pre>
++@textblock
++<dict>
++	<key>Controller Characteristics</key>
++	<dict>
++		<key>Port Topology</key>
++		<string>Automatic (NL_Port)</string>
++	</dict>
++</dict>
++@/textblock
++</pre>
++*/
++#define kIOPropertyPortTopologyAutomaticNLPortKey		"Automatic (NL_Port)"
++
++
++/*!
++@defined kIOPropertySCSIParallelSignalingTypeHVDKey
++@discussion This key defines the value of High Voltage Differential for the key
++kIOPropertySCSIParallelSignalingTypeKey. If the signaling type of the port is
++High Voltage Differential, this key should be used.
++
++Requirement: Optional for SCSI Parallel Interface interconnect.
++
++Example:
++<pre>
++@textblock
++<dict>
++	<key>Controller Characteristics</key>
++	<dict>
++		<key>SCSI Parallel Signaling Type</key>
++		<string>High Voltage Differential</string>
++	</dict>
++</dict>
++@/textblock
++</pre>
++*/
++#define kIOPropertySCSIParallelSignalingTypeHVDKey		"High Voltage Differential"
++
++
++/*!
++@defined kIOPropertySCSIParallelSignalingTypeLVDKey
++@discussion This key defines the value of Low Voltage Differential for the key
++kIOPropertySCSIParallelSignalingTypeKey. If the signaling type of the port is
++Low Voltage Differential, this key should be used.
++
++Requirement: Optional for SCSI Parallel Interface interconnect.
++
++Example:
++<pre>
++@textblock
++<dict>
++	<key>Controller Characteristics</key>
++	<dict>
++		<key>SCSI Parallel Signaling Type</key>
++		<string>Low Voltage Differential</string>
++	</dict>
++</dict>
++@/textblock
++</pre>
++*/
++#define kIOPropertySCSIParallelSignalingTypeLVDKey		"Low Voltage Differential"
++
++
++/*!
++@defined kIOPropertySCSIParallelSignalingTypeSEKey
++@discussion This key defines the value of Single Ended for the key
++kIOPropertySCSIParallelSignalingTypeKey. If the signaling type of the port is
++Single Ended, this key should be used.
++
++Requirement: Optional for SCSI Parallel Interface interconnect.
++
++Example:
++<pre>
++@textblock
++<dict>
++	<key>Controller Characteristics</key>
++	<dict>
++		<key>SCSI Parallel Signaling Type</key>
++		<string>Single Ended</string>
++	</dict>
++</dict>
++@/textblock
++</pre>
++*/
++#define kIOPropertySCSIParallelSignalingTypeSEKey		"Single Ended"
++
++
++/*!
++@defined kIOPropertyFibreChannelCableDescriptionCopperKey
++@discussion This key defines the value of Copper for the key
++kIOPropertyFibreChannelCableDescriptionKey. If the cabling is
++Copper, this key should be used.
++
++Requirement: Optional for Fibre Channel Interface interconnect.
++
++Example:
++<pre>
++@textblock
++<dict>
++	<key>Controller Characteristics</key>
++	<dict>
++		<key>Fibre Channel Cabling Type</key>
++		<string>Copper</string>
++	</dict>
++</dict>
++@/textblock
++</pre>
++*/
++#define kIOPropertyFibreChannelCableDescriptionCopperKey		"Copper"
++
++
++/*!
++@defined kIOPropertyFibreChannelCableDescriptionFiberOpticKey
++@discussion This key defines the value of Fiber Optic for the key
++kIOPropertyFibreChannelCableDescriptionKey. If the cabling is
++Fiber Optic, this key should be used.
++
++Requirement: Optional for Fibre Channel Interface interconnect.
++
++Example:
++<pre>
++@textblock
++<dict>
++	<key>Controller Characteristics</key>
++	<dict>
++		<key>Fibre Channel Cabling Type</key>
++		<string>Fiber Optic</string>
++	</dict>
++</dict>
++@/textblock
++</pre>
++*/
++#define kIOPropertyFibreChannelCableDescriptionFiberOpticKey	"Fiber Optic"
++
++
++/*!
++@defined kIOPropertyAESCBCKey
++@discussion This key defines the value of AES-CBC for the key
++kIOPropertyEncryptionTypeKey. If the encryption used is
++AES-CBC, this key should be used.
++
++Requirement: Optional for all storage controllers.
++
++Example:
++<pre>
++@textblock
++<dict>
++	<key>Controller Characteristics</key>
++	<dict>
++		<key>Encryption Type</key>
++		<string>AES-CBC</string>
++	</dict>
++</dict>
++@/textblock
++</pre>
++*/
++#define kIOPropertyAESCBCKey	"AES-CBC"
++
++
++/*!
++@defined kIOPropertyAESXTSKey
++@discussion This key defines the value of AES-XTS for the key
++kIOPropertyEncryptionTypeKey. If the encryption used is
++AES-XTS, this key should be used.
++
++Requirement: Optional for all storage controllers.
++
++Example:
++<pre>
++@textblock
++<dict>
++	<key>Controller Characteristics</key>
++	<dict>
++		<key>Encryption Type</key>
++		<string>AES-XTS</string>
++	</dict>
++</dict>
++@/textblock
++</pre>
++*/
++#define kIOPropertyAESXTSKey	"AES-XTS"
++
++
++/*!
++@defined kIOPropertyAESXEXKey
++@discussion This key defines the value of AES-XEX for the key
++kIOPropertyEncryptionTypeKey. If the encryption used is
++AES-XEX, this key should be used.
++
++Requirement: Optional for all storage controllers.
++
++Example:
++<pre>
++@textblock
++<dict>
++	<key>Controller Characteristics</key>
++	<dict>
++		<key>Encryption Type</key>
++		<string>AES-XEX</string>
++	</dict>
++</dict>
++@/textblock
++</pre>
++*/
++#define kIOPropertyAESXEXKey	"AES-XEX"
++
++
++#endif	/* _IOKIT_IO_STORAGE_CONTROLLER_CHARACTERISTICS_H_ */
+diff --git a/iokit/IOKit/storage/IOStorageDeviceCharacteristics.h b/iokit/IOKit/storage/IOStorageDeviceCharacteristics.h
+new file mode 100644
+index 0000000..43de57c
+--- /dev/null
++++ b/iokit/IOKit/storage/IOStorageDeviceCharacteristics.h
+@@ -0,0 +1,693 @@
++/*
++ * Copyright (c) 1998-2014 Apple Inc. All rights reserved.
++ *
++ * @APPLE_LICENSE_HEADER_START@
++ * 
++ * This file contains Original Code and/or Modifications of Original Code
++ * as defined in and that are subject to the Apple Public Source License
++ * Version 2.0 (the 'License'). You may not use this file except in
++ * compliance with the License. Please obtain a copy of the License at
++ * http://www.opensource.apple.com/apsl/ and read it before using this
++ * file.
++ * 
++ * The Original Code and all software distributed under the License are
++ * distributed on an 'AS IS' basis, WITHOUT WARRANTY OF ANY KIND, EITHER
++ * EXPRESS OR IMPLIED, AND APPLE HEREBY DISCLAIMS ALL SUCH WARRANTIES,
++ * INCLUDING WITHOUT LIMITATION, ANY WARRANTIES OF MERCHANTABILITY,
++ * FITNESS FOR A PARTICULAR PURPOSE, QUIET ENJOYMENT OR NON-INFRINGEMENT.
++ * Please see the License for the specific language governing rights and
++ * limitations under the License.
++ * 
++ * @APPLE_LICENSE_HEADER_END@
++ */
++
++#ifndef _IOKIT_IO_STORAGE_DEVICE_CHARACTERISTICS_H_
++#define _IOKIT_IO_STORAGE_DEVICE_CHARACTERISTICS_H_
++
++#include <TargetConditionals.h>
++
++#if TARGET_OS_DRIVERKIT
++#include <DriverKit/storage/IOStorageProtocolCharacteristics.h>
++#else
++#include <IOKit/storage/IOStorageProtocolCharacteristics.h>
++#endif
++
++/*
++ *	Device Characteristics - Characteristics defined for devices.
++ */
++
++/*!
++@defined kIOPropertyDeviceCharacteristicsKey
++@discussion This key is used to define Device Characteristics for a particular
++device and it has an associated dictionary which lists the
++device characteristics. The device characteristics are Command Set specific
++and are listed in the header files for each command set.
++
++Requirement: Mandatory
++
++Example:
++<pre>
++@textblock
++<dict>
++	<key>Device Characteristics</key>
++	<dict>
++		<key>Vendor Name</key>
++		<string>Apple</string>
++		<key>Product Name</key>
++		<string>iPod</string>
++		<key>Product Revision Level</key>
++		<string>1.0</string>
++	</dict>
++</dict>
++@/textblock
++</pre>
++*/
++#define kIOPropertyDeviceCharacteristicsKey		"Device Characteristics"
++
++
++/*!
++@defined kIOPropertyVendorNameKey
++@discussion This key is used to define the Vendor Name for a particular device
++and it has an associated string.
++
++Requirement: Mandatory
++
++Example:
++<pre>
++@textblock
++<dict>
++	<key>Device Characteristics</key>
++	<dict>
++		<key>Vendor Name</key>
++		<string>Apple</string>
++		<key>Product Name</key>
++		<string>iPod</string>
++		<key>Product Revision Level</key>
++		<string>1.0</string>
++	</dict>
++</dict>
++@/textblock
++</pre>
++*/
++#define kIOPropertyVendorNameKey				"Vendor Name"
++
++
++/*!
++@defined kIOPropertyProductNameKey
++@discussion This key is used to define the Product Name for a particular device
++and it has an associated string.
++
++Requirement: Mandatory
++
++Example:
++<pre>
++@textblock
++<dict>
++	<key>Device Characteristics</key>
++	<dict>
++		<key>Vendor Name</key>
++		<string>Apple</string>
++		<key>Product Name</key>
++		<string>iPod</string>
++		<key>Product Revision Level</key>
++		<string>1.0</string>
++	</dict>
++</dict>
++@/textblock
++</pre>
++*/
++#define kIOPropertyProductNameKey				"Product Name"
++
++
++/*!
++@defined kIOPropertyProductRevisionLevelKey
++@discussion This key is used to define the Product Revision Level for a
++particular device and it has an associated string.
++
++Requirement: Mandatory
++
++Example:
++<pre>
++@textblock
++<dict>
++	<key>Device Characteristics</key>
++	<dict>
++		<key>Vendor Name</key>
++		<string>Apple</string>
++		<key>Product Name</key>
++		<string>iPod</string>
++		<key>Product Revision Level</key>
++		<string>1.0</string>
++	</dict>
++</dict>
++@/textblock
++</pre>
++*/
++#define kIOPropertyProductRevisionLevelKey		"Product Revision Level"
++
++
++/*!
++@defined kIOPropertyProductSerialNumberKey
++@discussion This key is used to define the Product Serial Number for a
++particular device and it has an associated data.
++
++Requirement: Mandatory
++
++Example:
++<pre>
++@textblock
++<dict>
++	<key>Device Characteristics</key>
++	<dict>
++		<key>Vendor Name</key>
++		<string>Apple</string>
++		<key>Product Name</key>
++		<string>iPod</string>
++		<key>Product Revision Level</key>
++		<string>1.0</string>
++		<key>Serial Number</key>
++		<string>123456789</string>
++	</dict>
++</dict>
++@/textblock
++</pre>
++*/
++#define kIOPropertyProductSerialNumberKey		"Serial Number"
++
++
++/*!
++@defined kIOPropertySupportedCDFeaturesKey
++@discussion This key is used to define the supported CD Features for a
++particular optical device and it has an associated bitfield. See
++<IOKit/scsi/IOSCSIMultimediaCommandsDevice.h> for definitions of the
++bits and associated bitmasks.
++
++Requirement: Mandatory for optical devices (Peripheral Device Type 05h).
++
++Example:
++<pre>
++@textblock
++<dict>
++	<key>Device Characteristics</key>
++	<dict>
++		<key>Vendor Name</key>
++		<string>Apple</string>
++		<key>Product Name</key>
++		<string>SuperDrive</string>
++		<key>Product Revision Level</key>
++		<string>1.0</string>
++		<key>CD Features</key>
++		<integer>1663</integer>
++		<key>DVD Features</key>
++		<integer>103</integer>
++	</dict>
++</dict>
++@/textblock
++</pre>
++*/
++#define kIOPropertySupportedCDFeaturesKey		"CD Features"
++
++
++/*!
++@defined kIOPropertySupportedDVDFeaturesKey
++@discussion This key is used to define the supported DVD Features for a
++particular optical device and it has an associated bitfield. See
++<IOKit/scsi/IOSCSIMultimediaCommandsDevice.h> for definitions of the
++bits and associated bitmasks.
++
++Requirement: Mandatory for optical devices (Peripheral Device Type 05h).
++
++Example:
++<pre>
++@textblock
++<dict>
++	<key>Device Characteristics</key>
++	<dict>
++		<key>Vendor Name</key>
++		<string>Apple</string>
++		<key>Product Name</key>
++		<string>SuperDrive</string>
++		<key>Product Revision Level</key>
++		<string>1.0</string>
++		<key>CD Features</key>
++		<integer>1663</integer>
++		<key>DVD Features</key>
++		<integer>103</integer>
++	</dict>
++</dict>
++@/textblock
++</pre>
++*/
++#define kIOPropertySupportedDVDFeaturesKey		"DVD Features"
++
++
++/*!
++@defined kIOPropertySupportedBDFeaturesKey
++@discussion This key is used to define the supported BD Features for a
++particular optical device and it has an associated bitfield. See
++<IOKit/scsi/IOSCSIMultimediaCommandsDevice.h> for definitions of the
++bits and associated bitmasks.
++
++Requirement: Mandatory for optical devices (Peripheral Device Type 05h).
++
++Example:
++<pre>
++@textblock
++<dict>
++	<key>Device Characteristics</key>
++	<dict>
++		<key>Vendor Name</key>
++		<string>Apple</string>
++		<key>Product Name</key>
++		<string>SuperDrive</string>
++		<key>Product Revision Level</key>
++		<string>1.0</string>
++		<key>CD Features</key>
++		<integer>1663</integer>
++		<key>DVD Features</key>
++		<integer>103</integer>
++		<key>BD Features</key>
++		<integer>21</integer>
++	</dict>
++</dict>
++@/textblock
++</pre>
++*/
++#define kIOPropertySupportedBDFeaturesKey		"BD Features"
++
++
++/*!
++@defined kIOPropertyRigidDiskGeometryKey
++@discussion This key is used to define a dictionary containing
++rigid disk geometry information.
++
++Requirement: Optional. If a device publishes this dictionary, it
++must publish all key/value pairs which are deemed Mandatory.
++
++Example:
++<pre>
++@textblock
++<dict>
++	<key>Device Characteristics</key>
++	<dict>
++		<key>Vendor Name</key>
++		<string>Apple</string>
++		<key>Product Name</key>
++		<string>iPod</string>
++		<key>Product Revision Level</key>
++		<string>1.0</string>
++		<key>Rigid Disk Geometry</key>
++		<dict>
++			<key>Sector Count per Track</key>
++			<integer>12345</integer>
++			<key>Head Count</key>
++			<integer>12</integer>
++			<key>Cylinder Count</key>
++			<integer>12345</integer>
++			<key>Bytes per Physical Sector</key>
++			<integer>512</integer>
++		</dict>
++	</dict>
++</dict>
++@/textblock
++</pre>
++*/
++#define kIOPropertyRigidDiskGeometryKey			"Rigid Disk Geometry"
++
++
++/*!
++@defined kIOPropertySectorCountPerTrackKey
++@discussion This key is used to define the number of sectors per
++each track for a particular medium.
++
++Requirement: Mandatory element of the Rigid Disk Geometry dictionary.
++
++Example:
++<pre>
++@textblock
++<dict>
++	<key>Device Characteristics</key>
++	<dict>
++		<key>Vendor Name</key>
++		<string>Apple</string>
++		<key>Product Name</key>
++		<string>iPod</string>
++		<key>Product Revision Level</key>
++		<string>1.0</string>
++		<key>Rigid Disk Geometry</key>
++		<dict>
++			<key>Sector Count per Track</key>
++			<integer>12345</integer>
++		</dict>
++	</dict>
++</dict>
++@/textblock
++</pre>
++*/
++#define kIOPropertySectorCountPerTrackKey		"Sector Count per Track"
++
++
++/*!
++@defined kIOPropertyHeadCountKey
++@discussion This key is used to define the number of heads for
++a particular medium.
++
++Requirement: Mandatory element of the Rigid Disk Geometry dictionary.
++
++Example:
++<pre>
++@textblock
++<dict>
++	<key>Device Characteristics</key>
++	<dict>
++		<key>Vendor Name</key>
++		<string>Apple</string>
++		<key>Product Name</key>
++		<string>iPod</string>
++		<key>Product Revision Level</key>
++		<string>1.0</string>
++		<key>Rigid Disk Geometry</key>
++		<dict>
++			<key>Sector Count per Track</key>
++			<integer>12345</integer>
++			<key>Head Count</key>
++			<integer>12</integer>
++			<key>Cylinder Count</key>
++			<integer>12345</integer>
++			<key>Bytes per Physical Sector</key>
++			<integer>512</integer>
++		</dict>
++	</dict>
++</dict>
++@/textblock
++</pre>
++*/
++#define kIOPropertyHeadCountKey					"Head Count"
++
++
++/*!
++@defined kIOPropertyCylinderCountKey
++@discussion This key is used to define the number of heads for
++a particular medium.
++
++Requirement: Mandatory element of the Rigid Disk Geometry dictionary.
++
++Example:
++<pre>
++@textblock
++<dict>
++	<key>Device Characteristics</key>
++	<dict>
++		<key>Vendor Name</key>
++		<string>Apple</string>
++		<key>Product Name</key>
++		<string>iPod</string>
++		<key>Product Revision Level</key>
++		<string>1.0</string>
++		<key>Rigid Disk Geometry</key>
++		<dict>
++			<key>Sector Count per Track</key>
++			<integer>12345</integer>
++			<key>Head Count</key>
++			<integer>12</integer>
++			<key>Cylinder Count</key>
++			<integer>12345</integer>
++			<key>Bytes per Physical Sector</key>
++			<integer>512</integer>
++		</dict>
++	</dict>
++</dict>
++@/textblock
++</pre>
++*/
++#define kIOPropertyCylinderCountKey				"Cylinder Count"
++
++
++/*!
++@defined kIOPropertyBytesPerPhysicalSectorKey
++@discussion This key is used to define the number of heads for
++a particular medium.
++
++Requirement: Mandatory element of the Rigid Disk Geometry dictionary.
++
++Example:
++<pre>
++@textblock
++<dict>
++	<key>Device Characteristics</key>
++	<dict>
++		<key>Vendor Name</key>
++		<string>Apple</string>
++		<key>Product Name</key>
++		<string>iPod</string>
++		<key>Product Revision Level</key>
++		<string>1.0</string>
++		<key>Rigid Disk Geometry</key>
++		<dict>
++			<key>Sector Count per Track</key>
++			<integer>12345</integer>
++			<key>Head Count</key>
++			<integer>12</integer>
++			<key>Cylinder Count</key>
++			<integer>12345</integer>
++			<key>Bytes per Physical Sector</key>
++			<integer>512</integer>
++		</dict>
++	</dict>
++</dict>
++@/textblock
++</pre>
++*/
++#define kIOPropertyBytesPerPhysicalSectorKey	"Bytes per Physical Sector"
++
++
++/*!
++@defined kIOPropertyPhysicalBlockSizeKey
++@discussion This key is used to define the physical block size of a hard disk drive.
++
++Requirement: Mandatory for hard disk drives with physical block size other than 512 bytes.
++
++Example:
++<pre>
++@textblock
++<dict>
++	<key>Device Characteristics</key>
++	<dict>
++		<key>Vendor Name</key>
++		<string>Apple</string>
++		<key>Product Name</key>
++		<string>iPod</string>
++		<key>Product Revision Level</key>
++		<string>1.0</string>
++		<key>Physical Block Size</key>
++		<integer>4096</integer>
++		<key>Logical Block Size</key>
++		<integer>512</integer>
++	</dict>
++</dict>
++@/textblock
++</pre>
++*/
++#define kIOPropertyPhysicalBlockSizeKey		"Physical Block Size"
++
++
++/*!
++@defined kIOPropertyLogicalBlockSizeKey
++@discussion This key is used to define the logical block size of a hard disk drive.
++
++Requirement: Mandatory for hard disk drives with logical block size other than 512 bytes
++or that does not match its physical block size.
++
++Example:
++<pre>
++@textblock
++<dict>
++	<key>Device Characteristics</key>
++	<dict>
++		<key>Vendor Name</key>
++		<string>Apple</string>
++		<key>Product Name</key>
++		<string>iPod</string>
++		<key>Product Revision Level</key>
++		<string>1.0</string>
++		<key>Physical Block Size</key>
++		<integer>4096</integer>
++		<key>Logical Block Size</key>
++		<integer>512</integer>
++	</dict>
++</dict>
++@/textblock
++</pre>
++*/
++#define kIOPropertyLogicalBlockSizeKey		"Logical Block Size"
++
++
++/*!
++@defined kIOPropertyTargetDiskModeKey
++@discussion This key is used to indicate the device is another computer in Target Disk Mode.
++
++Requirement: Optional.
++
++Example:
++<pre>
++@textblock
++<dict>
++	<key>Device Characteristics</key>
++	<dict>
++		<key>Vendor Name</key>
++		<string>AAPL</string>
++		<key>Product Name</key>
++		<string>FireWire Target</string>
++		<key>Product Revision Level</key>
++		<string>0000</string>
++		<key>Target Disk Mode</key>
++		<true/>
++	</dict>
++</dict>
++@/textblock
++</pre>
++*/
++#define kIOPropertyTargetDiskModeKey		"Target Disk Mode"
++
++
++/*!
++@defined kIOPropertyInvalidStartupDiskKey
++@discussion This key is used to denote devices when cannot be used as a startup disk.
++
++Requirement: Optional.
++
++Example:
++<pre>
++@textblock
++<dict>
++	<key>Device Characteristics</key>
++	<dict>
++		<key>Vendor Name</key>
++		<string>APPLE</string>
++		<key>Product Name</key>
++		<string>Target Disk Mode</string>
++		<key>Product Revision Level</key>
++		<string>0000</string>
++		<key>Invalid Startup Disk</key>
++		<true/>
++	</dict>
++</dict>
++@/textblock
++</pre>
++*/
++#define kIOPropertyInvalidStartupDiskKey        "Invalid Startup Disk"
++
++
++/*!
++@defined kIOPropertyMediumTypeKey
++@discussion This key is used to indicate the medium type of the device.
++
++Requirement: Optional.
++
++Example:
++<pre>
++@textblock
++<dict>
++	<key>Device Characteristics</key>
++	<dict>
++		<key>Vendor Name</key>
++		<string>AAPL</string>
++		<key>Product Name</key>
++		<string>FireWire Target</string>
++		<key>Product Revision Level</key>
++		<string>0000</string>
++		<key>Medium Type</key>
++		<string>Rotational</string>
++	</dict>
++</dict>
++@/textblock
++</pre>
++*/
++#define kIOPropertyMediumTypeKey		"Medium Type"
++
++
++/*!
++@defined kIOPropertyMediumTypeRotationalKey
++@discussion This key is used to indicate the medium type of the device is rotational.
++
++Requirement: Optional.
++
++Example:
++<pre>
++@textblock
++<dict>
++	<key>Device Characteristics</key>
++	<dict>
++		<key>Vendor Name</key>
++		<string>AAPL</string>
++		<key>Product Name</key>
++		<string>FireWire Target</string>
++		<key>Product Revision Level</key>
++		<string>0000</string>
++		<key>Medium Type</key>
++		<string>Rotational</string>
++	</dict>
++</dict>
++@/textblock
++</pre>
++*/
++#define kIOPropertyMediumTypeRotationalKey		"Rotational"
++
++
++/*!
++@defined kIOPropertyMediumTypeSolidStateKey
++@discussion This key is used to indicate the medium type of the device is solid state.
++
++Requirement: Optional.
++
++Example:
++<pre>
++@textblock
++<dict>
++	<key>Device Characteristics</key>
++	<dict>
++		<key>Vendor Name</key>
++		<string>AAPL</string>
++		<key>Product Name</key>
++		<string>FireWire Target</string>
++		<key>Product Revision Level</key>
++		<string>0000</string>
++		<key>Medium Type</key>
++		<string>Solid State</string>
++	</dict>
++</dict>
++@/textblock
++</pre>
++*/
++#define kIOPropertyMediumTypeSolidStateKey		"Solid State"
++
++
++/*!
++@defined kIOPropertyMediumRotationRateKey
++@discussion This key is used to indicate the medium rotation rate in RPM of the device.
++
++Requirement: Optional.
++
++Example:
++<pre>
++@textblock
++<dict>
++	<key>Device Characteristics</key>
++	<dict>
++		<key>Vendor Name</key>
++		<string>AAPL</string>
++		<key>Product Name</key>
++		<string>FireWire Target</string>
++		<key>Product Revision Level</key>
++		<string>0000</string>
++		<key>Rotation Rate</key>
++		<integer>7200</integer>
++	</dict>
++</dict>
++@/textblock
++</pre>
++*/
++#define kIOPropertyMediumRotationRateKey		"Rotation Rate"
++
++
++#endif	/* _IOKIT_IO_STORAGE_DEVICE_CHARACTERISTICS_H_ */
+diff --git a/iokit/IOKit/storage/IOStorageProtocolCharacteristics.h b/iokit/IOKit/storage/IOStorageProtocolCharacteristics.h
+new file mode 100644
+index 0000000..cb53429
+--- /dev/null
++++ b/iokit/IOKit/storage/IOStorageProtocolCharacteristics.h
+@@ -0,0 +1,696 @@
++/*
++ * Copyright (c) 1998-2014 Apple Inc. All rights reserved.
++ *
++ * @APPLE_LICENSE_HEADER_START@
++ * 
++ * This file contains Original Code and/or Modifications of Original Code
++ * as defined in and that are subject to the Apple Public Source License
++ * Version 2.0 (the 'License'). You may not use this file except in
++ * compliance with the License. Please obtain a copy of the License at
++ * http://www.opensource.apple.com/apsl/ and read it before using this
++ * file.
++ * 
++ * The Original Code and all software distributed under the License are
++ * distributed on an 'AS IS' basis, WITHOUT WARRANTY OF ANY KIND, EITHER
++ * EXPRESS OR IMPLIED, AND APPLE HEREBY DISCLAIMS ALL SUCH WARRANTIES,
++ * INCLUDING WITHOUT LIMITATION, ANY WARRANTIES OF MERCHANTABILITY,
++ * FITNESS FOR A PARTICULAR PURPOSE, QUIET ENJOYMENT OR NON-INFRINGEMENT.
++ * Please see the License for the specific language governing rights and
++ * limitations under the License.
++ * 
++ * @APPLE_LICENSE_HEADER_END@
++ */
++
++#ifndef _IOKIT_IO_STORAGE_PROTOCOL_CHARACTERISTICS_H_
++#define _IOKIT_IO_STORAGE_PROTOCOL_CHARACTERISTICS_H_
++
++#include <TargetConditionals.h>
++
++#if TARGET_OS_DRIVERKIT
++#include <DriverKit/storage/IOStorageControllerCharacteristics.h>
++#else
++#include <IOKit/storage/IOStorageControllerCharacteristics.h>
++#endif
++
++/*
++ *	Protocol Characteristics - Characteristics defined for protocols.
++ */
++
++/*!
++@defined kIOPropertyProtocolCharacteristicsKey
++@discussion This key is used to define Protocol Characteristics for a particular
++protocol and it has an associated dictionary which lists the
++protocol characteristics.
++
++Requirement: Mandatory
++
++Example:
++<pre>
++@textblock
++<dict>
++	<key>Protocol Characteristics</key>
++	<dict>
++		<key>Physical Interconnect</key>
++		<string>ATAPI</string>
++		<key>Physical Interconnect Location</key>
++		<string>Internal</string>
++	</dict>
++</dict>
++@/textblock
++</pre>
++*/
++#define	kIOPropertyProtocolCharacteristicsKey		"Protocol Characteristics"
++
++
++/*!
++@defined kIOPropertySCSIInitiatorIdentifierKey
++@discussion An identifier that will uniquely identify this SCSI Initiator for the
++SCSI Domain.
++
++Requirement: Mandatory for SCSI Parallel Interface, SAS,
++and Fibre Channel Interface.
++
++Example:
++<pre>
++@textblock
++<dict>
++	<key>Protocol Characteristics</key>
++	<dict>
++		<key>Physical Interconnect</key>
++		<string>SCSI Parallel Interface</string>
++		<key>Physical Interconnect Location</key>
++		<string>Internal</string>
++		<key>SCSI Initiator Identifier</key>
++		<integer>7</integer>
++	</dict>
++</dict>
++@/textblock
++</pre>
++*/
++#define kIOPropertySCSIInitiatorIdentifierKey		"SCSI Initiator Identifier"
++
++
++/*!
++@defined kIOPropertySCSIDomainIdentifierKey
++@discussion An identifier that will uniquely identify this SCSI Domain for the
++Physical Interconnect type. This identifier is only guaranteed to be unique for
++any given Physical Interconnect and is not guaranteed to be the same across
++restarts or shutdowns.
++
++Requirement: Mandatory for SCSI Parallel Interface and Fibre Channel Interface.
++
++Example:
++<pre>
++@textblock
++<dict>
++	<key>Protocol Characteristics</key>
++	<dict>
++		<key>Physical Interconnect</key>
++		<string>SCSI Parallel Interface</string>
++		<key>Physical Interconnect Location</key>
++		<string>Internal</string>
++		<key>SCSI Domain Identifier</key>
++		<integer>0</integer>
++	</dict>
++</dict>
++@/textblock
++</pre>
++*/
++#define kIOPropertySCSIDomainIdentifierKey			"SCSI Domain Identifier"
++
++
++/*!
++@defined kIOPropertySCSITargetIdentifierKey
++@discussion This is the SCSI Target Identifier for a given SCSI Target Device.
++
++Requirement: Mandatory for SCSI Parallel Interface and Fibre Channel Interface.
++
++Example:
++<pre>
++@textblock
++<dict>
++	<key>Protocol Characteristics</key>
++	<dict>
++		<key>Physical Interconnect</key>
++		<string>SCSI Parallel Interface</string>
++		<key>Physical Interconnect Location</key>
++		<string>Internal</string>
++		<key>SCSI Target Identifier</key>
++		<integer>3</integer>
++	</dict>
++</dict>
++@/textblock
++</pre>
++*/
++#define kIOPropertySCSITargetIdentifierKey			"SCSI Target Identifier"
++
++
++/*!
++@defined kIOPropertySCSILogicalUnitNumberKey
++@discussion This key is the SCSI Logical Unit Number for the device server
++controlled by the driver.
++
++Requirement: Mandatory for SCSI Parallel Interface, SAS, and Fibre Channel Interface.
++
++Example:
++<pre>
++@textblock
++<dict>
++	<key>Protocol Characteristics</key>
++	<dict>
++		<key>Physical Interconnect</key>
++		<string>SCSI Parallel Interface</string>
++		<key>Physical Interconnect Location</key>
++		<string>Internal</string>
++		<key>SCSI Logical Unit Number</key>
++		<integer>2</integer>
++	</dict>
++</dict>
++@/textblock
++</pre>
++*/
++#define kIOPropertySCSILogicalUnitNumberKey			"SCSI Logical Unit Number"
++
++
++/*!
++@defined kIOPropertyPhysicalInterconnectTypeKey
++@discussion This key is used to define the Physical Interconnect to which
++a device is attached.
++
++Requirement: Mandatory.
++
++Example:
++<pre>
++@textblock
++<dict>
++	<key>Protocol Characteristics</key>
++	<dict>
++		<key>Physical Interconnect</key>
++		<string>SCSI Parallel Interface</string>
++		<key>Physical Interconnect Location</key>
++		<string>Internal</string>
++	</dict>
++</dict>
++@/textblock
++</pre>
++*/
++#define kIOPropertyPhysicalInterconnectTypeKey		"Physical Interconnect"
++
++
++/*!
++@defined kIOPropertyPhysicalInterconnectLocationKey
++@discussion This key is used to define the Physical Interconnect
++Location.
++
++Requirement: Mandatory.
++
++Example:
++<pre>
++@textblock
++<dict>
++	<key>Protocol Characteristics</key>
++	<dict>
++		<key>Physical Interconnect</key>
++		<string>SCSI Parallel Interface</string>
++		<key>Physical Interconnect Location</key>
++		<string>Internal</string>
++	</dict>
++</dict>
++@/textblock
++</pre>
++*/
++#define kIOPropertyPhysicalInterconnectLocationKey	"Physical Interconnect Location"
++
++
++/*!
++@defined kIOPropertySCSIProtocolMultiInitKey
++@discussion This protocol characteristics key is used to inform the system
++that the protocol supports having multiple devices that act as initiators.
++
++Requirement: Optional.
++
++Example:
++<pre>
++@textblock
++<dict>
++	<key>Protocol Characteristics</key>
++	<dict>
++		<key>Physical Interconnect</key>
++		<string>Fibre Channel Interface</string>
++		<key>Physical Interconnect Location</key>
++		<string>External</string>
++		<key>Multiple Initiators</key>
++		<string>True</string>
++	</dict>
++</dict>
++@/textblock
++</pre>
++*/
++#define kIOPropertySCSIProtocolMultiInitKey			"Multiple Initiators"
++
++
++/*
++ *	Values - Values for the characteristics defined above.
++ */
++
++
++/*!
++@defined kIOPropertyInternalKey
++@discussion This key defines the value of Internal for the key
++kIOPropertyPhysicalInterconnectLocationKey. If the device is
++connected to an internal bus, this key should be set.
++
++Example:
++<pre>
++@textblock
++<dict>
++	<key>Protocol Characteristics</key>
++	<dict>
++		<key>Physical Interconnect</key>
++		<string>ATA</string>
++		<key>Physical Interconnect Location</key>
++		<string>Internal</string>
++	</dict>
++</dict>
++@/textblock
++</pre>
++*/
++#define kIOPropertyInternalKey						"Internal"
++
++
++/*!
++@defined kIOPropertyExternalKey
++@discussion This key defines the value of External for the key
++kIOPropertyPhysicalInterconnectLocationKey. If the device is
++connected to an external bus, this key should be set.
++
++Example:
++<pre>
++@textblock
++<dict>
++	<key>Protocol Characteristics</key>
++	<dict>
++		<key>Physical Interconnect</key>
++		<string>Fibre Channel Interface</string>
++		<key>Physical Interconnect Location</key>
++		<string>External</string>
++	</dict>
++</dict>
++@/textblock
++</pre>
++*/
++#define kIOPropertyExternalKey						"External"
++
++
++/*!
++@defined kIOPropertyInternalExternalKey
++@discussion This key defines the value of Internal/External for the key
++kIOPropertyPhysicalInterconnectLocationKey. If the device is connected
++to a bus and it is indeterminate whether it is internal or external,
++this key should be set.
++
++Example:
++<pre>
++@textblock
++<dict>
++	<key>Protocol Characteristics</key>
++	<dict>
++		<key>Physical Interconnect</key>
++		<string>SCSI Parallel Interface</string>
++		<key>Physical Interconnect Location</key>
++		<string>Internal/External</string>
++	</dict>
++</dict>
++@/textblock
++</pre>
++*/
++#define kIOPropertyInternalExternalKey				"Internal/External"
++
++
++/*!
++@defined kIOPropertyInterconnectFileKey
++@discussion This key defines the value of File for the key
++kIOPropertyPhysicalInterconnectLocationKey. If the device is a file
++that is being represented as a storage device, this key should be set.
++
++NOTE: This key should only be used when the Physical Interconnect is set to
++Virtual Interface.
++
++Example:
++<pre>
++@textblock
++<dict>
++	<key>Protocol Characteristics</key>
++	<dict>
++		<key>Physical Interconnect</key>
++		<string>Virtual Interface</string>
++		<key>Physical Interconnect Location</key>
++		<string>File</string>
++	</dict>
++</dict>
++@/textblock
++</pre>
++*/
++#define kIOPropertyInterconnectFileKey						"File"
++
++
++/*!
++@defined kIOPropertyInterconnectRAMKey
++@discussion This key defines the value of RAM for the key
++kIOPropertyPhysicalInterconnectLocationKey. If the device is system memory
++that is being represented as a storage device, this key should be set.
++
++NOTE: This key should only be used when the Physical Interconnect is set to
++Virtual Interface.
++
++Example:
++<pre>
++@textblock
++<dict>
++	<key>Protocol Characteristics</key>
++	<dict>
++		<key>Physical Interconnect</key>
++		<string>Virtual Interface</string>
++		<key>Physical Interconnect Location</key>
++		<string>RAM</string>
++	</dict>
++</dict>
++@/textblock
++</pre>
++*/
++#define kIOPropertyInterconnectRAMKey						"RAM"
++
++
++/*!
++@defined kIOPropertyPhysicalInterconnectTypeATA
++@discussion This key defines the value of ATA for the key
++kIOPropertyPhysicalInterconnectTypeKey. If the device is connected
++to an ATA bus, this key should be set.
++
++Example:
++<pre>
++@textblock
++<dict>
++	<key>Protocol Characteristics</key>
++	<dict>
++		<key>Physical Interconnect</key>
++		<string>ATA</string>
++		<key>Physical Interconnect Location</key>
++		<string>Internal</string>
++	</dict>
++</dict>
++@/textblock
++</pre>
++*/
++#define kIOPropertyPhysicalInterconnectTypeATA				"ATA"
++
++
++/*!
++@defined kIOPropertyPhysicalInterconnectTypeSerialATA
++@discussion This key defines the value of SATA for the key
++kIOPropertyPhysicalInterconnectTypeKey. If the device is connected
++to a SATA bus, this key should be set.
++
++Example:
++<pre>
++@textblock
++<dict>
++	<key>Protocol Characteristics</key>
++	<dict>
++		<key>Physical Interconnect</key>
++		<string>SATA</string>
++		<key>Physical Interconnect Location</key>
++		<string>Internal</string>
++	</dict>
++</dict>
++@/textblock
++</pre>
++*/
++#define kIOPropertyPhysicalInterconnectTypeSerialATA		"SATA"
++
++
++/*!
++@defined kIOPropertyPhysicalInterconnectTypeSerialAttachedSCSI
++@discussion This key defines the value of SAS for the key
++kIOPropertyPhysicalInterconnectTypeKey. If the device is connected
++to a SAS bus, this key should be set.
++
++Example:
++<pre>
++@textblock
++<dict>
++	<key>Protocol Characteristics</key>
++	<dict>
++		<key>Physical Interconnect</key>
++		<string>SAS</string>
++		<key>Physical Interconnect Location</key>
++		<string>External</string>
++	</dict>
++</dict>
++@/textblock
++</pre>
++*/
++#define kIOPropertyPhysicalInterconnectTypeSerialAttachedSCSI	"SAS"
++
++
++/*!
++@defined kIOPropertyPhysicalInterconnectTypeATAPI
++@discussion This key defines the value of ATAPI for the key
++kIOPropertyPhysicalInterconnectTypeKey. If the device is connected
++to an ATA bus and follows the ATAPI command specification, this key
++should be set.
++
++Example:
++<pre>
++@textblock
++<dict>
++	<key>Protocol Characteristics</key>
++	<dict>
++		<key>Physical Interconnect</key>
++		<string>ATAPI</string>
++		<key>Physical Interconnect Location</key>
++		<string>Internal</string>
++	</dict>
++</dict>
++@/textblock
++</pre>
++*/
++#define kIOPropertyPhysicalInterconnectTypeATAPI			"ATAPI"
++
++
++/*!
++@defined kIOPropertyPhysicalInterconnectTypeUSB
++@discussion This key defines the value of USB for the key
++kIOPropertyPhysicalInterconnectTypeKey. If the device is connected
++to a USB port, this key should be set.
++
++Example:
++<pre>
++@textblock
++<dict>
++	<key>Protocol Characteristics</key>
++	<dict>
++		<key>Physical Interconnect</key>
++		<string>USB</string>
++		<key>Physical Interconnect Location</key>
++		<string>External</string>
++	</dict>
++</dict>
++@/textblock
++</pre>
++*/
++#define kIOPropertyPhysicalInterconnectTypeUSB				"USB"
++
++
++/*!
++@defined kIOPropertyPhysicalInterconnectTypeFireWire
++@discussion This key defines the value of USB for the key
++kIOPropertyPhysicalInterconnectTypeKey. If the device is connected
++to a FireWire port, this key should be set.
++
++Example:
++<pre>
++@textblock
++<dict>
++	<key>Protocol Characteristics</key>
++	<dict>
++		<key>Physical Interconnect</key>
++		<string>FireWire</string>
++		<key>Physical Interconnect Location</key>
++		<string>External</string>
++	</dict>
++</dict>
++@/textblock
++</pre>
++*/
++#define kIOPropertyPhysicalInterconnectTypeFireWire			"FireWire"
++
++
++/*!
++ @defined kIOPropertyPhysicalInterconnectTypeSecureDigital
++ @discussion This key defines the value of Secure Digital for the key
++ kIOPropertyPhysicalInterconnectTypeSecureDigital. If the device is
++ connected to a Secure Digital port and follows the Secure Digital 
++ specification, this key should be set. 
++ 
++ Example:
++ <pre>
++ @textblock
++ <dict>
++    <key>Protocol Characteristics</key>
++    <dict>
++        <key>Physical Interconnect</key>
++        <string>Secure Digital</string>
++        <key>Physical Interconnect Location</key>
++        <string>Internal</string>
++    </dict>
++ </dict>
++ @/textblock
++ </pre>
++ */
++#define kIOPropertyPhysicalInterconnectTypeSecureDigital	"Secure Digital"
++
++
++/*!
++@defined kIOPropertyPhysicalInterconnectTypeSCSIParallel
++@discussion This key defines the value of SCSI Parallel Interface for the key
++kIOPropertyPhysicalInterconnectTypeKey. If the device is connected
++to a SCSI Parallel port, this key should be set.
++
++Example:
++<pre>
++@textblock
++<dict>
++	<key>Protocol Characteristics</key>
++	<dict>
++		<key>Physical Interconnect</key>
++		<string>SCSI Parallel Interface</string>
++		<key>Physical Interconnect Location</key>
++		<string>External</string>
++	</dict>
++</dict>
++@/textblock
++</pre>
++*/
++#define kIOPropertyPhysicalInterconnectTypeSCSIParallel		"SCSI Parallel Interface"
++
++
++/*!
++@defined kIOPropertyPhysicalInterconnectTypeFibreChannel
++@discussion This key defines the value of Fibre Channel Interface for the key
++kIOPropertyPhysicalInterconnectTypeKey. If the device is connected
++to a Fibre Channel port, this key should be set.
++
++Example:
++<pre>
++@textblock
++<dict>
++	<key>Protocol Characteristics</key>
++	<dict>
++		<key>Physical Interconnect</key>
++		<string>Fibre Channel Interface</string>
++		<key>Physical Interconnect Location</key>
++		<string>External</string>
++	</dict>
++</dict>
++@/textblock
++</pre>
++*/
++#define kIOPropertyPhysicalInterconnectTypeFibreChannel		"Fibre Channel Interface"
++
++
++/*!
++@defined kIOPropertyPhysicalInterconnectTypeVirtual
++@discussion This key defines the value of Virtual Interface for the key
++kIOPropertyPhysicalInterconnectTypeVirtual. If the device is being made to look
++like a storage device, but is not such in actuality, such as a File or RAM, this
++key should be set.
++
++Example:
++<pre>
++@textblock
++<dict>
++	<key>Protocol Characteristics</key>
++	<dict>
++		<key>Physical Interconnect</key>
++		<string>Virtual Interface</string>
++		<key>Physical Interconnect Location</key>
++		<string>File</string>
++	</dict>
++</dict>
++@/textblock
++</pre>
++*/
++#define kIOPropertyPhysicalInterconnectTypeVirtual		"Virtual Interface"
++
++
++/*!
++@defined kIOPropertyPhysicalInterconnectTypePCI
++@discussion This key defines the value of PCI for the key
++kIOPropertyPhysicalInterconnectTypePCI. If the device is connected
++via PCI, this key should be set.
++
++Example:
++<pre>
++@textblock
++<dict>
++	<key>Protocol Characteristics</key>
++	<dict>
++		<key>Physical Interconnect</key>
++		<string>PCI</string>
++		<key>Physical Interconnect Location</key>
++		<string>Internal</string>
++	</dict>
++</dict>
++@/textblock
++</pre>
++*/
++#define kIOPropertyPhysicalInterconnectTypePCI		"PCI"
++
++/*!
++ @defined kIOPropertyPhysicalInterconnectTypePCIExpress
++ @discussion This key defines the value of PCI-Express for the key
++ kIOPropertyPhysicalInterconnectTypePCIExpress. If the device is connected
++ via PCI-Express, this key should be set.
++ 
++ Example:
++ <pre>
++ @textblock
++ <dict>
++ 	<key>Protocol Characteristics</key>
++ 	<dict>
++ 		<key>Physical Interconnect</key>
++ 		<string>PCI-Express</string>
++ 		<key>Physical Interconnect Location</key>
++ 		<string>Internal</string>
++ 	</dict>
++ </dict>
++ @/textblock
++ </pre>
++ */
++#define kIOPropertyPhysicalInterconnectTypePCIExpress		"PCI-Express"
++
++/*!
++ @defined kIOPropertyPhysicalInterconnectTypeAppleFabric
++ @discussion This key defines the value of Apple Fabric for the key
++ kIOPropertyPhysicalInterconnectTypeAppleFabric. If the device is connected
++ via Apple Fabric, this key should be set.
++
++ Example:
++ <pre>
++ @textblock
++ <dict>
++ 	<key>Protocol Characteristics</key>
++ 	<dict>
++ 		<key>Physical Interconnect</key>
++ 		<string>Apple Fabric</string>
++ 		<key>Physical Interconnect Location</key>
++ 		<string>Internal</string>
++ 	</dict>
++ </dict>
++ @/textblock
++ </pre>
++ */
++#define kIOPropertyPhysicalInterconnectTypeAppleFabric		"Apple Fabric"
++
++#endif	/* _IOKIT_IO_STORAGE_PROTOCOL_CHARACTERISTICS_H_ */
+diff --git a/iokit/IOKit/storage/sources.json b/iokit/IOKit/storage/sources.json
+new file mode 100644
+index 0000000..a2f6544
+--- /dev/null
++++ b/iokit/IOKit/storage/sources.json
+@@ -0,0 +1,30 @@
++{
++  "IOBlockStorageDevice.h": {
++    "url": "https://raw.githubusercontent.com/apple-oss-distributions/IOStorageFamily/IOStorageFamily-323/IOBlockStorageDevice.h",
++    "sha256": "afe6609327355c84a70f764c55291d41931e47dedbfb49dc9a2b3601902cdd9c"
++  },
++  "IOMedia.h": {
++    "url": "https://raw.githubusercontent.com/apple-oss-distributions/IOStorageFamily/IOStorageFamily-323/IOMedia.h",
++    "sha256": "f8d96b002ec37bdc32e8b715394b8324e399f73ede88ac5d2d9770780e7a3bab"
++  },
++  "IOStorage.h": {
++    "url": "https://raw.githubusercontent.com/apple-oss-distributions/IOStorageFamily/IOStorageFamily-323/IOStorage.h",
++    "sha256": "9f8125d6b4fc3915185960f571ba5007ff59bbad362199dddd67c005b294f540"
++  },
++  "IOStorageDeviceCharacteristics.h": {
++    "url": "https://raw.githubusercontent.com/apple-oss-distributions/IOStorageFamily/IOStorageFamily-323/IOStorageDeviceCharacteristics.h",
++    "sha256": "eb054c1ac78d6d893b1c60221aeedad4edddec735836a76924aef722469b2be4"
++  },
++  "IOStorageProtocolCharacteristics.h": {
++    "url": "https://raw.githubusercontent.com/apple-oss-distributions/IOStorageFamily/IOStorageFamily-323/IOStorageProtocolCharacteristics.h",
++    "sha256": "704a61da21588227bda6e0fdacadf24e763fe36ff2e215da47b7d922cd619649"
++  },
++  "IOStorageControllerCharacteristics.h": {
++    "url": "https://raw.githubusercontent.com/apple-oss-distributions/IOStorageFamily/IOStorageFamily-323/IOStorageControllerCharacteristics.h",
++    "sha256": "5a187d3e33b5a45d1a55b798d80b2973ea5da1b55735f7a6bef5acec024fc844"
++  },
++  "APPLE_LICENSE": {
++    "url": "https://raw.githubusercontent.com/apple-oss-distributions/IOStorageFamily/IOStorageFamily-323/APPLE_LICENSE",
++    "sha256": "e5881019d8766c1e88a5fe1dbca4ba40c78011d41fcb18f6e9f50df60182685b"
++  }
++}
 diff --git a/iokit/Kernel/IOPlatformExpert.cpp b/iokit/Kernel/IOPlatformExpert.cpp
 index 7a32a23..17a08ed 100644
 --- a/iokit/Kernel/IOPlatformExpert.cpp
@@ -196,6 +5141,444 @@ index d74c063..84086c0 100644
  	if (__improbable(!ok)) {
  		panic("Failed to start IOService matching");
  	}
+diff --git a/iokit/Kernel/arm/SagitUFSStorage.cpp b/iokit/Kernel/arm/SagitUFSStorage.cpp
+new file mode 100644
+index 0000000..0c02c2c
+--- /dev/null
++++ b/iokit/Kernel/arm/SagitUFSStorage.cpp
+@@ -0,0 +1,432 @@
++/*
++ * IOKit block storage for the internal UFS LUN (sagit).
++ *
++ * Why this file exists: APFS is an IOKit driver.  It attaches to an IOMedia and
++ * refuses to mount a device that has none -- its container_load() runs
++ * check_rootmount_qualification() and answers ENOENT for a bare dev_t, which is
++ * the "apfs=2" the boot probe kept printing while the root device was handed
++ * over as a raw vnode by rd=ufsroot0.
++ *
++ * The storage stack it expects is the ordinary one:
++ *
++ *   SagitUFSBlockDevice (this file, IOBlockStorageDevice)
++ *      -> IOBlockStorageDriver (IOStorageFamily, matched automatically)
++ *      -> IOMedia (whole LUN)
++ *      -> IOGUIDPartitionScheme (same kext, reads our GPT)
++ *      -> IOMedia per partition, Content "Apple_APFS"
++ *      -> apfs attaches, publishes one IOMedia per volume with a UUID property
++ *
++ * That last property is what /chosen/root-matching looks for, so the boot needs
++ * rd=uuid boot-uuid=<System volume UUID> plus a root-matching dictionary that
++ * names the volume UUID -- the scheme the reference port uses.
++ *
++ * The driver itself still lives in bsd/dev/sagit_ufs.c: this file only asks it
++ * for geometry and byte-range I/O through the same bounce buffer as the BSD
++ * path, so the two entry points never have two commands in flight.
++ */
++#include <pexpert/arm64/board_config.h>
++
++#if defined(SAGIT)
++
++#include <IOKit/IOLib.h>
++#include <IOKit/IOService.h>
++#include <IOKit/IOKitKeys.h>
++#include <IOKit/storage/IOBlockStorageDevice.h>
++#include <IOKit/storage/IOStorageDeviceCharacteristics.h>
++#include <IOKit/storage/IOStorageProtocolCharacteristics.h>
++#include <libkern/c++/OSDictionary.h>
++#include <libkern/c++/OSString.h>
++#include <sys/systm.h>
++
++extern "C" {
++int sagit_ufs_lun_geometry(uint64_t *blocks, uint32_t *block_size);
++int sagit_ufs_lun_read(uint64_t byte_off, void *buf, size_t len);
++int sagit_ufs_lun_write(uint64_t byte_off, const void *buf, size_t len);
++}
++
++/* The BSD layer addresses the device in 512-byte sectors; media follows it. */
++#define SAGIT_STORAGE_SECTOR  512u
++#define SAGIT_STORAGE_CHUNK   (128u * 1024u)
++
++static uint8_t sagit_storage_bounce[SAGIT_STORAGE_CHUNK] __attribute__((aligned(4096)));
++
++class SagitUFSBlockDevice;
++
++static SagitUFSBlockDevice *sagit_storage_device;
++
++class SagitUFSBlockDevice : public IOBlockStorageDevice {
++	OSDeclareDefaultStructors(SagitUFSBlockDevice);
++
++public:
++	bool initLUN(uint64_t sectors, uint32_t blockSize);
++	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++
++	IOReturn doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 block,
++	    UInt64 nblks, IOStorageAttributes *attributes,
++	    IOStorageCompletion *completion) APPLE_KEXT_OVERRIDE;
++	IOReturn doSynchronize(UInt64 block, UInt64 nblks,
++	    IOStorageSynchronizeOptions options) APPLE_KEXT_OVERRIDE;
++	IOReturn doEjectMedia() APPLE_KEXT_OVERRIDE;
++	IOReturn doFormatMedia(UInt64 byteCapacity) APPLE_KEXT_OVERRIDE;
++	UInt32 doGetFormatCapacities(UInt64 *capacities,
++	    UInt32 capacitiesMaxCount) const APPLE_KEXT_OVERRIDE;
++	char *getVendorString() APPLE_KEXT_OVERRIDE;
++	char *getProductString() APPLE_KEXT_OVERRIDE;
++	char *getRevisionString() APPLE_KEXT_OVERRIDE;
++	char *getAdditionalDeviceInfoString() APPLE_KEXT_OVERRIDE;
++	IOReturn reportBlockSize(UInt64 *blockSize) APPLE_KEXT_OVERRIDE;
++	IOReturn reportMaxValidBlock(UInt64 *maxBlock) APPLE_KEXT_OVERRIDE;
++	IOReturn reportMediaState(bool *mediaPresent, bool *changed) APPLE_KEXT_OVERRIDE;
++	IOReturn reportRemovability(bool *isRemovable) APPLE_KEXT_OVERRIDE;
++	IOReturn reportEjectability(bool *isEjectable) APPLE_KEXT_OVERRIDE;
++	IOReturn reportWriteProtection(bool *isWriteProtected) APPLE_KEXT_OVERRIDE;
++
++private:
++	bool transfer(IOMemoryDescriptor *buffer, uint64_t offset, uint64_t length);
++
++	uint64_t fSectors;              /* whole LUN, in 512-byte sectors */
++	uint32_t fDeviceBlockSize;      /* 4096 for this controller */
++	bool     fReported;
++};
++
++OSDefineMetaClassAndStructors(SagitUFSBlockDevice, IOBlockStorageDevice);
++
++bool
++SagitUFSBlockDevice::initLUN(uint64_t sectors, uint32_t blockSize)
++{
++	OSDictionary *protocol;
++	OSDictionary *medium;
++	OSString *transport;
++	OSString *location;
++	OSString *solidState;
++	bool ok;
++
++	if (!IOBlockStorageDevice::init(NULL)) {
++		return false;
++	}
++	fSectors = sectors;
++	fDeviceBlockSize = blockSize ? blockSize : 4096;
++	fReported = false;
++
++	setName("sagit-ufs");
++	setProperty("Physical Block Size", fDeviceBlockSize, 64);
++	setProperty(kIOMaximumBlockCountReadKey, SAGIT_STORAGE_CHUNK / fDeviceBlockSize, 64);
++	setProperty(kIOMaximumBlockCountWriteKey, SAGIT_STORAGE_CHUNK / fDeviceBlockSize, 64);
++	setProperty(kIOMaximumByteCountReadKey, SAGIT_STORAGE_CHUNK, 64);
++	setProperty(kIOMaximumByteCountWriteKey, SAGIT_STORAGE_CHUNK, 64);
++	setProperty(kIOMaximumSegmentCountReadKey, 1, 64);
++	setProperty(kIOMaximumSegmentCountWriteKey, 1, 64);
++	setProperty(kIOMaximumSegmentByteCountReadKey, SAGIT_STORAGE_CHUNK, 64);
++	setProperty(kIOMaximumSegmentByteCountWriteKey, SAGIT_STORAGE_CHUNK, 64);
++	setProperty(kIOMinimumSegmentAlignmentByteCountKey, fDeviceBlockSize, 64);
++
++	protocol = OSDictionary::withCapacity(2);
++	medium = OSDictionary::withCapacity(1);
++	transport = OSString::withCString("UFS");
++	location = OSString::withCString("Internal");
++	solidState = OSString::withCString("Solid State");
++	if (protocol == NULL || medium == NULL || transport == NULL ||
++	    location == NULL || solidState == NULL) {
++		ok = false;
++	} else {
++		protocol->setObject("Physical Interconnect", transport);
++		protocol->setObject("Physical Interconnect Location", location);
++		medium->setObject("Medium Type", solidState);
++		ok = setProperty("Protocol Characteristics", protocol) &&
++		    setProperty("Device Characteristics", medium);
++	}
++	if (protocol) protocol->release();
++	if (medium) medium->release();
++	if (transport) transport->release();
++	if (location) location->release();
++	if (solidState) solidState->release();
++	if (!ok) {
++		return false;
++	}
++
++	printf("SAGIT ST: block device %llu sectors x %u\n",
++	    (unsigned long long)fSectors, SAGIT_STORAGE_SECTOR);
++	return true;
++}
++
++bool
++SagitUFSBlockDevice::start(IOService *provider)
++{
++	if (!IOBlockStorageDevice::start(provider)) {
++		return false;
++	}
++	printf("SAGIT ST: block device started\n");
++	return true;
++}
++
++bool
++SagitUFSBlockDevice::transfer(IOMemoryDescriptor *buffer, uint64_t offset,
++    uint64_t length)
++{
++	const bool toMemory = (buffer->getDirection() & kIODirectionIn) != 0;
++	uint64_t done = 0;
++
++	while (done < length) {
++		IOByteCount chunk = (IOByteCount)MIN(length - done,
++		    (uint64_t)SAGIT_STORAGE_CHUNK);
++
++		if (toMemory) {
++			if (sagit_ufs_lun_read(offset + done, sagit_storage_bounce,
++			    chunk) != 0) {
++				return false;
++			}
++			if (buffer->writeBytes(done, sagit_storage_bounce,
++			    chunk) != chunk) {
++				return false;
++			}
++		} else {
++			if (buffer->readBytes(done, sagit_storage_bounce,
++			    chunk) != chunk) {
++				return false;
++			}
++			if (sagit_ufs_lun_write(offset + done, sagit_storage_bounce,
++			    chunk) != 0) {
++				return false;
++			}
++		}
++		done += chunk;
++	}
++	return true;
++}
++
++IOReturn
++SagitUFSBlockDevice::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 block,
++    UInt64 nblks, IOStorageAttributes *attributes,
++    IOStorageCompletion *completion)
++{
++	IOReturn status = kIOReturnSuccess;
++	uint64_t offset;
++	uint64_t length;
++
++	if (buffer == NULL || nblks == 0) {
++		status = kIOReturnBadArgument;
++		goto out;
++	}
++	offset = block * SAGIT_STORAGE_SECTOR;
++	length = buffer->getLength();
++	if (length != nblks * SAGIT_STORAGE_SECTOR ||
++	    block + nblks > fSectors) {
++		printf("SAGIT ST: bad request block %llu nblks %llu len %llu\n",
++		    (unsigned long long)block, (unsigned long long)nblks,
++		    (unsigned long long)length);
++		status = kIOReturnBadArgument;
++		goto out;
++	}
++	if (!transfer(buffer, offset, length)) {
++		status = kIOReturnIOError;
++	}
++out:
++	if (completion != NULL) {
++		IOStorage::complete(completion, status,
++		    status == kIOReturnSuccess ? buffer->getLength() : 0);
++	}
++	return status;
++}
++
++IOReturn
++SagitUFSBlockDevice::doSynchronize(UInt64 block, UInt64 nblks,
++    IOStorageSynchronizeOptions options)
++{
++	if (options != 0) {
++		return kIOReturnUnsupported;
++	}
++	if (block >= fSectors || nblks > fSectors - block) {
++		return kIOReturnBadArgument;
++	}
++	return kIOReturnSuccess;
++}
++
++IOReturn SagitUFSBlockDevice::doEjectMedia(void) { return kIOReturnUnsupported; }
++IOReturn SagitUFSBlockDevice::doFormatMedia(UInt64) { return kIOReturnUnsupported; }
++
++UInt32
++SagitUFSBlockDevice::doGetFormatCapacities(UInt64 *capacities,
++    UInt32 capacitiesMaxCount) const
++{
++	if (capacities != NULL && capacitiesMaxCount > 0) {
++		capacities[0] = fSectors * SAGIT_STORAGE_SECTOR;
++	}
++	return capacities == NULL || capacitiesMaxCount == 0 ? 0 : 1;
++}
++
++char *SagitUFSBlockDevice::getVendorString(void) { return (char *)"JEDEC"; }
++char *SagitUFSBlockDevice::getProductString(void) { return (char *)"UFS Storage"; }
++char *SagitUFSBlockDevice::getRevisionString(void) { return (char *)"1.0"; }
++char *SagitUFSBlockDevice::getAdditionalDeviceInfoString(void) { return (char *)"UFSHCI"; }
++
++IOReturn
++SagitUFSBlockDevice::reportBlockSize(UInt64 *blockSize)
++{
++	if (blockSize == NULL) {
++		return kIOReturnBadArgument;
++	}
++	*blockSize = SAGIT_STORAGE_SECTOR;
++	return kIOReturnSuccess;
++}
++
++IOReturn
++SagitUFSBlockDevice::reportMaxValidBlock(UInt64 *maxBlock)
++{
++	if (maxBlock == NULL) {
++		return kIOReturnBadArgument;
++	}
++	*maxBlock = fSectors ? fSectors - 1 : 0;
++	return kIOReturnSuccess;
++}
++
++IOReturn
++SagitUFSBlockDevice::reportMediaState(bool *mediaPresent, bool *changed)
++{
++	if (mediaPresent == NULL) {
++		return kIOReturnBadArgument;
++	}
++	*mediaPresent = true;
++	if (changed != NULL) {
++		*changed = !fReported;
++	}
++	fReported = true;
++	return kIOReturnSuccess;
++}
++
++IOReturn
++SagitUFSBlockDevice::reportRemovability(bool *isRemovable)
++{
++	if (isRemovable == NULL) {
++		return kIOReturnBadArgument;
++	}
++	*isRemovable = false;
++	return kIOReturnSuccess;
++}
++
++IOReturn
++SagitUFSBlockDevice::reportEjectability(bool *isEjectable)
++{
++	return reportRemovability(isEjectable);
++}
++
++IOReturn
++SagitUFSBlockDevice::reportWriteProtection(bool *isWriteProtected)
++{
++	if (isWriteProtected == NULL) {
++		return kIOReturnBadArgument;
++	}
++	*isWriteProtected = false;
++	return kIOReturnSuccess;
++}
++
++/*
++ * Publishing.
++ *
++ * Called once from SweetPlatformExpert::start(), early enough that the media
++ * tree exists before bsd_init's vfs_mountroot() runs.  registerService() ends
++ * with startMatching(), so IOBlockStorageDriver finds the device on its own.
++ */
++extern "C" int
++sagit_storage_start(IOService *platform)
++{
++	SagitUFSBlockDevice *device;
++	uint64_t blocks = 0;
++	uint32_t blockSize = 0;
++	int error;
++
++	if (sagit_storage_device != NULL) {
++		return 0;
++	}
++	if (platform == NULL) {
++		printf("SAGIT ST: no platform to attach to\n");
++		return EINVAL;
++	}
++	error = sagit_ufs_lun_geometry(&blocks, &blockSize);
++	if (error != 0) {
++		printf("SAGIT ST: geometry failed %d\n", error);
++		return error;
++	}
++
++	device = new SagitUFSBlockDevice;
++	if (device == NULL || !device->initLUN(blocks * (blockSize / SAGIT_STORAGE_SECTOR),
++	    blockSize)) {
++		printf("SAGIT ST: cannot create block device\n");
++		if (device != NULL) {
++			device->release();
++		}
++		return ENOMEM;
++	}
++	if (!device->attach(platform)) {
++		printf("SAGIT ST: attach failed\n");
++		device->release();
++		return ENXIO;
++	}
++	device->registerService();
++	sagit_storage_device = device;
++	return 0;
++}
++
++/*
++ * Diagnostic: how far the stack got.  Printed from bsd_init just before the
++ * root mount, and again by sagit_dump_mounts' callers when something panics.
++ */
++static void
++sagit_storage_dump(IOService *service, int depth)
++{
++	OSIterator *iterator;
++	OSObject *object;
++
++	if (service == NULL || depth > 3) {
++		return;
++	}
++	iterator = service->getChildIterator(gIOServicePlane);
++	if (iterator == NULL) {
++		return;
++	}
++	while ((object = iterator->getNextObject()) != NULL) {
++		IOService *child = OSDynamicCast(IOService, object);
++		OSObject *content;
++
++		if (child == NULL) {
++			continue;
++		}
++		content = child->getProperty("Content");
++		OSString *name = OSDynamicCast(OSString, content);
++
++		printf("SAGIT ST: [%d] %s content=%s\n", depth,
++		    child->getMetaClass()->getClassName(),
++		    name ? name->getCStringNoCopy() : "-");
++		sagit_storage_dump(child, depth + 1);
++	}
++	iterator->release();
++}
++
++extern "C" int
++sagit_storage_report(void)
++{
++	int spins;
++
++	if (sagit_storage_device == NULL) {
++		printf("SAGIT ST: no block device published\n");
++		return 0;
++	}
++	/* driver matching and the GPT scan are asynchronous: let them finish */
++	for (spins = 0; spins < 300; spins++) {
++		OSIterator *iterator = sagit_storage_device->getChildIterator(gIOServicePlane);
++		bool any = false;
++
++		if (iterator != NULL) {
++			any = iterator->getNextObject() != NULL;
++			iterator->release();
++		}
++		if (any) {
++			break;
++		}
++		IOSleep(10);
++	}
++	printf("SAGIT ST: media tree after %d ms\n", spins * 10);
++	sagit_storage_dump(sagit_storage_device, 1);
++	return spins;
++}
++
++#endif /* SAGIT */
 diff --git a/iokit/Kernel/arm/SweetEntitlements.cpp b/iokit/Kernel/arm/SweetEntitlements.cpp
 new file mode 100644
 index 0000000..e1b85ed
@@ -1512,10 +6895,10 @@ index 0000000..a237c0d
 +#endif /* SAGIT */
 diff --git a/iokit/Kernel/arm/SweetPlatformExpert.cpp b/iokit/Kernel/arm/SweetPlatformExpert.cpp
 new file mode 100644
-index 0000000..d061c87
+index 0000000..490f9e2
 --- /dev/null
 +++ b/iokit/Kernel/arm/SweetPlatformExpert.cpp
-@@ -0,0 +1,212 @@
+@@ -0,0 +1,225 @@
 +/*
 + * Minimal device-tree platform expert for Redmi Note 10 Pro (sagit).
 + * Uses XNU's normal platform, power-domain and nub initialization. Hardware
@@ -1532,6 +6915,7 @@ index 0000000..d061c87
 +#include <libkern/c++/OSData.h>
 +
 +/* SweetFramebuffer.cpp: create the display service on the nub it belongs to. */
++extern "C" int sagit_storage_start(IOService *platform);
 +extern "C" void sagit_fb_attach_nub(IOService *nub);
 +extern "C" int sagit_fb_state;
 +extern "C" int sagit_fb_dt_displays;
@@ -1563,6 +6947,18 @@ index 0000000..d061c87
 +	}
 +	registerService();
 +	IOLog("SAGIT: platform expert registered\n");
++	/*
++	 * APFS is an IOKit driver and needs an IOMedia under the root device.
++	 * Publishing the UFS block device here means the media tree exists by
++	 * the time bsd_init calls vfs_mountroot().
++	 */
++	{
++		int error = sagit_storage_start(this);
++
++		if (error != 0) {
++			printf("SAGIT ST: storage start failed %d\n", error);
++		}
++	}
 +	return true;
 +}
 +

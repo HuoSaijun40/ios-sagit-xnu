@@ -764,10 +764,10 @@ index 0000000..3bb08bb
 +#endif /* _BSD_DEV_SAGIT_GLINK_H_ */
 diff --git a/bsd/dev/sagit_ufs.c b/bsd/dev/sagit_ufs.c
 new file mode 100644
-index 0000000..209c55c
+index 0000000..fc75e3c
 --- /dev/null
 +++ b/bsd/dev/sagit_ufs.c
-@@ -0,0 +1,717 @@
+@@ -0,0 +1,832 @@
 +/*
 + * SAGIT internal UFS root device (read-only).
 + *
@@ -891,6 +891,7 @@ index 0000000..209c55c
 +	uint8_t lun;
 +	uint8_t tag;
 +	uint64_t first_block, nblocks;          /* partition, in 4 KiB device blocks */
++	uint64_t lun_blocks;                    /* whole device, in 4 KiB blocks */
 +	uint32_t secsize;                       /* logical sector size for the BSD layer */
 +	int bmajor, cmajor;
 +	dev_t bdev;
@@ -1089,6 +1090,17 @@ index 0000000..209c55c
 +	memcpy(&entry_lba, b + 72, 8);
 +	memcpy(&nent, b + 80, 4);
 +	memcpy(&esz, b + 84, 4);
++	/*
++	 * AlternateLBA of the primary header is the last usable block of the
++	 * device: the IOKit media wants the whole LUN, not just userdata, so the
++	 * partition scheme comes from the same GPT the BSD side already reads.
++	 */
++	{
++		uint64_t alt_lba;
++
++		memcpy(&alt_lba, b + 32, 8);
++		su.lun_blocks = alt_lba + 1;
++	}
 +	if (esz != 128 || nent == 0 || nent * esz > BOUNCE_SIZE) {
 +		printf("SAGIT UFS: unsupported GPT entries %u x %u\n", nent, esz);
 +		return ENXIO;
@@ -1484,8 +1496,110 @@ index 0000000..209c55c
 +	*dev = su.bdev;
 +	return 0;
 +}
++/*
++ * IOKit side of the driver.
++ *
++ * Until now this file only ever spoke to the buffer cache: the BSD layer handed
++ * it a buf_t and it moved 4 KiB blocks through the bounce buffer.  APFS is an
++ * IOKit driver and will not touch a device that has no IOMedia under it -- its
++ * container_load() runs check_rootmount_qualification() and answers ENOENT for a
++ * bare dev_t, which is the "apfs=2" the boot probe kept printing.
++ *
++ * So the driver has to serve IOBlockStorageDevice requests too.  These three
++ * entry points are that whole surface: geometry, read, write -- all in bytes,
++ * all through the same bounce buffer and the same lock as the BSD path, so the
++ * two sides never have two commands in flight.
++ */
++int
++sagit_ufs_lun_geometry(uint64_t *blocks, uint32_t *block_size)
++{
++	if (!su.ready) {
++		int error = sagit_ufs_init();
++		if (error) {
++			return error;
++		}
++	}
++	if (su.lun_blocks == 0) {
++		return ENXIO;
++	}
++	*blocks = su.lun_blocks;
++	*block_size = UFS_BLOCK;
++	return 0;
++}
++
++static int
++sagit_ufs_lun_io(uint64_t byte_off, void *buf, size_t len, bool is_write)
++{
++	uint8_t *p = (uint8_t *)buf;
++	uint64_t end = byte_off + (uint64_t)len;
++
++	if (len == 0) {
++		return 0;
++	}
++	if (p == NULL || end < byte_off || end > su.lun_blocks * UFS_BLOCK) {
++		return EINVAL;
++	}
++	if (!su.ready) {
++		return ENXIO;
++	}
++
++	lck_mtx_lock(&sagit_ufs_lock);
++	while (len > 0) {
++		uint64_t lba = byte_off / UFS_BLOCK;
++		uint32_t skip = (uint32_t)(byte_off % UFS_BLOCK);
++		uint32_t want = (uint32_t)MIN(len, (size_t)(BOUNCE_SIZE - skip));
++		uint32_t blocks = (skip + want + UFS_BLOCK - 1) / UFS_BLOCK;
++		uint8_t *bounce = (uint8_t *)(su.dma + DMA_BOUNCE);
++		int error;
++
++		if (blocks == 0 || blocks > BOUNCE_SIZE / UFS_BLOCK) {
++			lck_mtx_unlock(&sagit_ufs_lock);
++			return EINVAL;
++		}
++
++		if (is_write) {
++			/* a partial block keeps the bytes we are not replacing */
++			if (skip != 0 || want != blocks * UFS_BLOCK) {
++				error = ufs_read_blocks(lba, blocks);
++				if (error) {
++					lck_mtx_unlock(&sagit_ufs_lock);
++					return error;
++				}
++			}
++			memcpy(bounce + skip, p, want);
++			error = ufs_write_blocks(lba, blocks);
++		} else {
++			error = ufs_read_blocks(lba, blocks);
++			if (error == 0) {
++				memcpy(p, bounce + skip, want);
++			}
++		}
++		if (error) {
++			lck_mtx_unlock(&sagit_ufs_lock);
++			return error;
++		}
++
++		p += want;
++		byte_off += want;
++		len -= want;
++	}
++	lck_mtx_unlock(&sagit_ufs_lock);
++	return 0;
++}
++
++int
++sagit_ufs_lun_read(uint64_t byte_off, void *buf, size_t len)
++{
++	return sagit_ufs_lun_io(byte_off, buf, len, false);
++}
++
++int
++sagit_ufs_lun_write(uint64_t byte_off, const void *buf, size_t len)
++{
++	return sagit_ufs_lun_io(byte_off, (void *)buf, len, true);
++}
++
 +#endif /* ARM64_BOARD_CONFIG_SAGIT */
-\ No newline at end of file
 diff --git a/bsd/sagit_hfs/core/FileExtentMapping.c b/bsd/sagit_hfs/core/FileExtentMapping.c
 index 4401f14..7af0f26 100644
 --- a/bsd/sagit_hfs/core/FileExtentMapping.c
