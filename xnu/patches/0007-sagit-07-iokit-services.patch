@@ -2187,10 +2187,10 @@ index 0000000..5d65b14
 +#endif /* !_IOSTORAGE_H */
 diff --git a/iokit/IOKit/storage/IOStorageControllerCharacteristics.h b/iokit/IOKit/storage/IOStorageControllerCharacteristics.h
 new file mode 100644
-index 0000000..d54d676
+index 0000000..1925de6
 --- /dev/null
 +++ b/iokit/IOKit/storage/IOStorageControllerCharacteristics.h
-@@ -0,0 +1,1347 @@
+@@ -0,0 +1,1352 @@
 +/*
 + * Copyright (c) 1998-2014 Apple Inc. All rights reserved.
 + *
@@ -2217,7 +2217,12 @@ index 0000000..d54d676
 +#ifndef _IOKIT_IO_STORAGE_CONTROLLER_CHARACTERISTICS_H_
 +#define _IOKIT_IO_STORAGE_CONTROLLER_CHARACTERISTICS_H_
 +
-+#include <TargetConditionals.h>
++/*
++ * sagit: the kernel build has no <TargetConditionals.h> (xnu guards its own
++ * uses with #if !KERNEL), and every TARGET_OS_* use in this file is inside an
++ * #if, where an undefined macro is simply 0 -- the iOS variant, which is the
++ * IOStorageFamily this port links against.
++ */
 +
 +/*
 + *	Controller Characteristics - Characteristics defined for controllers.
@@ -3540,10 +3545,10 @@ index 0000000..d54d676
 +#endif	/* _IOKIT_IO_STORAGE_CONTROLLER_CHARACTERISTICS_H_ */
 diff --git a/iokit/IOKit/storage/IOStorageDeviceCharacteristics.h b/iokit/IOKit/storage/IOStorageDeviceCharacteristics.h
 new file mode 100644
-index 0000000..43de57c
+index 0000000..a55ad71
 --- /dev/null
 +++ b/iokit/IOKit/storage/IOStorageDeviceCharacteristics.h
-@@ -0,0 +1,693 @@
+@@ -0,0 +1,698 @@
 +/*
 + * Copyright (c) 1998-2014 Apple Inc. All rights reserved.
 + *
@@ -3570,7 +3575,12 @@ index 0000000..43de57c
 +#ifndef _IOKIT_IO_STORAGE_DEVICE_CHARACTERISTICS_H_
 +#define _IOKIT_IO_STORAGE_DEVICE_CHARACTERISTICS_H_
 +
-+#include <TargetConditionals.h>
++/*
++ * sagit: the kernel build has no <TargetConditionals.h> (xnu guards its own
++ * uses with #if !KERNEL), and every TARGET_OS_* use in this file is inside an
++ * #if, where an undefined macro is simply 0 -- the iOS variant, which is the
++ * IOStorageFamily this port links against.
++ */
 +
 +#if TARGET_OS_DRIVERKIT
 +#include <DriverKit/storage/IOStorageProtocolCharacteristics.h>
@@ -4239,10 +4249,10 @@ index 0000000..43de57c
 +#endif	/* _IOKIT_IO_STORAGE_DEVICE_CHARACTERISTICS_H_ */
 diff --git a/iokit/IOKit/storage/IOStorageProtocolCharacteristics.h b/iokit/IOKit/storage/IOStorageProtocolCharacteristics.h
 new file mode 100644
-index 0000000..cb53429
+index 0000000..217ffbe
 --- /dev/null
 +++ b/iokit/IOKit/storage/IOStorageProtocolCharacteristics.h
-@@ -0,0 +1,696 @@
+@@ -0,0 +1,701 @@
 +/*
 + * Copyright (c) 1998-2014 Apple Inc. All rights reserved.
 + *
@@ -4269,7 +4279,12 @@ index 0000000..cb53429
 +#ifndef _IOKIT_IO_STORAGE_PROTOCOL_CHARACTERISTICS_H_
 +#define _IOKIT_IO_STORAGE_PROTOCOL_CHARACTERISTICS_H_
 +
-+#include <TargetConditionals.h>
++/*
++ * sagit: the kernel build has no <TargetConditionals.h> (xnu guards its own
++ * uses with #if !KERNEL), and every TARGET_OS_* use in this file is inside an
++ * #if, where an undefined macro is simply 0 -- the iOS variant, which is the
++ * IOStorageFamily this port links against.
++ */
 +
 +#if TARGET_OS_DRIVERKIT
 +#include <DriverKit/storage/IOStorageControllerCharacteristics.h>
@@ -5143,10 +5158,10 @@ index d74c063..84086c0 100644
  	}
 diff --git a/iokit/Kernel/arm/SagitUFSStorage.cpp b/iokit/Kernel/arm/SagitUFSStorage.cpp
 new file mode 100644
-index 0000000..0c02c2c
+index 0000000..2a49533
 --- /dev/null
 +++ b/iokit/Kernel/arm/SagitUFSStorage.cpp
-@@ -0,0 +1,432 @@
+@@ -0,0 +1,436 @@
 +/*
 + * IOKit block storage for the internal UFS LUN (sagit).
 + *
@@ -5181,8 +5196,12 @@ index 0000000..0c02c2c
 +#include <IOKit/IOService.h>
 +#include <IOKit/IOKitKeys.h>
 +#include <IOKit/storage/IOBlockStorageDevice.h>
-+#include <IOKit/storage/IOStorageDeviceCharacteristics.h>
-+#include <IOKit/storage/IOStorageProtocolCharacteristics.h>
++/*
++ * No IOStorage*Characteristics.h here: those two headers include
++ * <TargetConditionals.h>, which the kernel build does not have (xnu guards
++ * its own uses with #if !KERNEL).  The keys are the plain strings below,
++ * which is all those headers would have provided.
++ */
 +#include <libkern/c++/OSDictionary.h>
 +#include <libkern/c++/OSString.h>
 +#include <sys/systm.h>
