@@ -538,6 +538,60 @@ index 0a00656..643a778 100644
  #if defined(__x86_64__) && (DEVELOPMENT || DEBUG)
  	read_lbr();
  #endif
+diff --git a/osfmk/kern/lock_rw.c b/osfmk/kern/lock_rw.c
+index 416c84f..7017b94 100644
+--- a/osfmk/kern/lock_rw.c
++++ b/osfmk/kern/lock_rw.c
+@@ -1101,7 +1101,8 @@ lck_rw_lock_exclusive_check_contended(
+ 	if (lock->lck_rw_can_sleep) {
+ 		lck_rw_lock_count_inc(thread, lock);
+ 	} else if (get_preemption_level() == 0) {
+-		panic("Taking non-sleepable RW lock with preemption enabled");
++		panic("Taking non-sleepable RW lock with preemption enabled: "
++		    "lock %p caller %p", lock, __builtin_return_address(0));
+ 	}
+ 
+ 	if (LCK_RW_LOCK_EXCLUSIVE_TAS(lock)) {
+@@ -1135,7 +1136,8 @@ lck_rw_lock_exclusive_internal_inline(
+ 	if (lock->lck_rw_can_sleep) {
+ 		lck_rw_lock_count_inc(thread, lock);
+ 	} else if (get_preemption_level() == 0) {
+-		panic("Taking non-sleepable RW lock with preemption enabled");
++		panic("Taking non-sleepable RW lock with preemption enabled: "
++		    "lock %p caller %p", lock, __builtin_return_address(0));
+ 	}
+ 
+ 	if (LCK_RW_LOCK_EXCLUSIVE_TAS(lock)) {
+@@ -1374,7 +1376,8 @@ lck_rw_lock_shared_internal_inline(
+ 	if (lock->lck_rw_can_sleep) {
+ 		lck_rw_lock_count_inc(thread, lock);
+ 	} else if (get_preemption_level() == 0) {
+-		panic("Taking non-sleepable RW lock with preemption enabled");
++		panic("Taking non-sleepable RW lock with preemption enabled: "
++		    "lock %p caller %p", lock, __builtin_return_address(0));
+ 	}
+ 
+ 	for (;;) {
+@@ -1921,7 +1924,8 @@ lck_rw_try_lock_shared_internal_inline(
+ 	if (lock->lck_rw_can_sleep) {
+ 		lck_rw_lock_count_inc(thread, lock);
+ 	} else if (get_preemption_level() == 0) {
+-		panic("Taking non-sleepable RW lock with preemption enabled");
++		panic("Taking non-sleepable RW lock with preemption enabled: "
++		    "lock %p caller %p", lock, __builtin_return_address(0));
+ 	}
+ 
+ #if     CONFIG_DTRACE
+@@ -1995,7 +1999,8 @@ lck_rw_try_lock_exclusive_internal_inline(
+ 	if (lock->lck_rw_can_sleep) {
+ 		lck_rw_lock_count_inc(thread, lock);
+ 	} else if (get_preemption_level() == 0) {
+-		panic("Taking non-sleepable RW lock with preemption enabled");
++		panic("Taking non-sleepable RW lock with preemption enabled: "
++		    "lock %p caller %p", lock, __builtin_return_address(0));
+ 	}
+ 
+ 	assertf(lock->lck_rw_owner == 0, "state=0x%x, owner=%p",
 diff --git a/osfmk/kern/processor.c b/osfmk/kern/processor.c
 index aad9f3b..272653d 100644
 --- a/osfmk/kern/processor.c
