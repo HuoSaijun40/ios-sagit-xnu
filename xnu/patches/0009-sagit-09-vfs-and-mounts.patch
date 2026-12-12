@@ -451,7 +451,7 @@ index d047621..f3e1dac 100644
  	if (dq->dq_id == 0) {
  		dq->dq_flags &= ~DQ_MOD;
 diff --git a/bsd/vfs/vfs_subr.c b/bsd/vfs/vfs_subr.c
-index f64d8c6..b67083f 100644
+index f64d8c6..3975351 100644
 --- a/bsd/vfs/vfs_subr.c
 +++ b/bsd/vfs/vfs_subr.c
 @@ -149,6 +149,9 @@
@@ -483,7 +483,7 @@ index f64d8c6..b67083f 100644
  	/*
  	 * Reset any prior "unmounting everything" state.  This handles the
  	 * situation where mount root and then unmountall and re-mountroot
-@@ -1239,22 +1254,65 @@ vfs_mountroot(void)
+@@ -1239,21 +1254,89 @@ vfs_mountroot(void)
  	}
  	if ((error = bdevvp(rootdev, &rootvp))) {
  		printf("vfs_mountroot: can't setup bdevvp\n");
@@ -522,14 +522,22 @@ index f64d8c6..b67083f 100644
 +
 +			PE_parse_boot_argn("sagitstop", &stop, sizeof(stop));
 +			if (stop == 2) {
-+				char list[192];
++				char list[400];
 +				size_t len = 0;
 +
++				/*
++				 * Name plus the two things that decide whether a filesystem
++				 * can own / at all: its vfsflags (VFC_VFSCANMOUNTROOT) and
++				 * whether it supplied a vfc_mountroot routine
++				 * (VFS_TBLCANMOUNTROOT at vfs_fsadd time).
++				 */
 +				list[0] = 0;
-+				for (v = vfsconf; v != NULL && len + 20 < sizeof(list);
++				for (v = vfsconf; v != NULL && len + 40 < sizeof(list);
 +				    v = v->vfc_next) {
 +					len += (size_t)snprintf(list + len,
-+					    sizeof(list) - len, " %s", v->vfc_name);
++					    sizeof(list) - len, " %s(f%#x,m%d)",
++					    v->vfc_name, v->vfc_vfsflags,
++					    v->vfc_mountroot != NULL);
 +				}
 +				panic("SAGIT FS[2]: candidates for /:%s", list);
 +			}
@@ -542,14 +550,30 @@ index f64d8c6..b67083f 100644
  		    && !ISSET(vfsp->vfc_vfsflags, VFC_VFSCANMOUNTROOT)) {
  			continue;
  		}
- 
++#if defined(SAGIT)
++		/*
++		 * sagitrootfs=apfs pins the candidate list to one filesystem, so hfs
++		 * never gets to probe an APFS container (its mountroot is tried first
++		 * because it registers first) and the failure list stays readable.
++		 */
++		{
++			char only[32];
++
++			if (PE_parse_boot_argn("sagitrootfs", only, sizeof(only)) &&
++			    strncmp(only, vfsp->vfc_name, sizeof(only)) != 0) {
++				printf("SAGIT FS: sagitrootfs=%s, skipping \"%s\"\n",
++				    only, vfsp->vfc_name);
++				continue;
++			}
++		}
++#endif
++
 +		printf("SAGIT MK 3/10: trying \"%s\" via %s\n", vfsp->vfc_name,
 +		    vfsp->vfc_mountroot ? "vfc_mountroot" : "VFS_MOUNT");
-+
+ 
  		mp = vfs_rootmountalloc_internal(vfsp, "root_device");
  		mp->mnt_devvp = rootvp;
- 
-@@ -1263,6 +1321,8 @@ vfs_mountroot(void)
+@@ -1263,8 +1346,32 @@ vfs_mountroot(void)
  		} else {
  			error = VFS_MOUNT(mp, rootvp, 0, ctx);
  		}
@@ -557,8 +581,32 @@ index f64d8c6..b67083f 100644
 +		    vfsp->vfc_name, error);
  
  		if (!error) {
++#if defined(SAGIT)
++			/*
++			 * sagitstop=4 has to be asked here, at the top of the success
++			 * branch: further down, the CONFIG_MACF block returns 0 for any
++			 * filesystem without MNT_MULTILABEL (APFS and HFS+ both), so the
++			 * copy of this probe that used to sit next to "MK 8/10" was
++			 * unreachable on SAGIT -- "which filesystem owns /" could never
++			 * be photographed.  Keep the message string identical: it is a
++			 * required marker.
++			 */
++			{
++				int stop = 0;
++
++				PE_parse_boot_argn("sagitstop", &stop, sizeof(stop));
++				if (stop == 4) {
++					panic("SAGIT FS[4]: \"%s\" mounted /, "
++					    "flags %#x, rootdev %d/%d", vfsp->vfc_name,
++					    mp->mnt_flag, major(rootdev),
++					    minor(rootdev));
++				}
++			}
++#endif
  			if (bdevvp_rootvp != rootvp) {
-@@ -1291,6 +1351,9 @@ vfs_mountroot(void)
+ 				/*
+ 				 * rootvp changed...
+@@ -1291,6 +1398,9 @@ vfs_mountroot(void)
  			 *   support all the queries necessary... however, reasonable
  			 *   defaults will have been set, so no reason to bail or care
  			 */
@@ -568,7 +616,7 @@ index f64d8c6..b67083f 100644
  			vfs_init_io_attributes(rootvp, mp);
  
  			if (mp->mnt_ioflags & MNT_IOFLAGS_FUSION_DRIVE) {
-@@ -1323,6 +1386,7 @@ vfs_mountroot(void)
+@@ -1323,6 +1433,7 @@ vfs_mountroot(void)
  			 * Probe root file system for additional features.
  			 */
  			(void)VFS_START(mp, 0, ctx);
@@ -576,7 +624,7 @@ index f64d8c6..b67083f 100644
  
  			VFSATTR_INIT(&vfsattr);
  			VFSATTR_WANTED(&vfsattr, f_capabilities);
-@@ -1355,6 +1419,9 @@ vfs_mountroot(void)
+@@ -1355,6 +1466,9 @@ vfs_mountroot(void)
  			 * rootvp)... it (or we) will have also taken
  			 * a usecount reference which we want to keep
  			 */
@@ -586,27 +634,16 @@ index f64d8c6..b67083f 100644
  			vnode_put(rootvp);
  
  #if CONFIG_MACF
-@@ -1382,6 +1449,19 @@ vfs_mountroot(void)
- 				dounmount(mp, MNT_FORCE, 0, ctx);
+@@ -1383,6 +1497,8 @@ vfs_mountroot(void)
  				goto fail;
  			}
-+#endif
+ #endif
 +			printf("SAGIT MK 8/10: vfs_mountroot success, "
 +			    "returning 0\n");
-+#if defined(SAGIT)
-+			{
-+				int stop = 0;
-+
-+				PE_parse_boot_argn("sagitstop", &stop, sizeof(stop));
-+				if (stop == 4) {
-+					panic("SAGIT FS[4]: \"%s\" mounted /, flags %#x",
-+					    vfsp->vfc_name, mp->mnt_flag);
-+				}
-+			}
- #endif
  			KDBG_RELEASE(DBG_MOUNTROOT | DBG_FUNC_END, 0, 3);
  			return 0;
-@@ -1394,6 +1474,9 @@ fail:
+ 		}
+@@ -1394,6 +1510,9 @@ fail:
  			printf("%s_mountroot failed: %d\n", vfsp->vfc_name, error);
  		}
  	}
@@ -616,7 +653,7 @@ index f64d8c6..b67083f 100644
  	KDBG_RELEASE(DBG_MOUNTROOT | DBG_FUNC_END, error ? error : ENODEV, 4);
  	return ENODEV;
  }
-@@ -1944,6 +2027,25 @@ vfs_getvfs(fsid_t *fsid)
+@@ -1944,6 +2063,25 @@ vfs_getvfs(fsid_t *fsid)
  	return mount_list_lookupby_fsid(fsid, 0, 0);
  }
  
@@ -642,7 +679,7 @@ index f64d8c6..b67083f 100644
  static struct mount *
  vfs_getvfs_locked(fsid_t *fsid)
  {
-@@ -10995,7 +11097,7 @@ rmdir_remove_orphaned_appleDouble(vnode_t vp, vfs_context_t ctx, int * restart_f
+@@ -10995,7 +11133,7 @@ rmdir_remove_orphaned_appleDouble(vnode_t vp, vfs_context_t ctx, int * restart_f
  	uio_t auio = NULL;
  	int eofflag, siz = UIO_BUFF_SIZE, alloc_size = 0, nentries = 0;
  	int open_flag = 0, full_erase_flag = 0;

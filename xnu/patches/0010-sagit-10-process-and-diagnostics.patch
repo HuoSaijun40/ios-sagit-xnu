@@ -123,7 +123,7 @@ index c64e636..8766f1b 100644
  			break;
  		case 3:
 diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
-index 4df41ba..9ce5548 100644
+index 4df41ba..f732fcd 100644
 --- a/bsd/kern/bsd_init.c
 +++ b/bsd/kern/bsd_init.c
 @@ -148,6 +148,17 @@
@@ -144,7 +144,22 @@ index 4df41ba..9ce5548 100644
  #include <sys/proc_uuid_policy.h>       /* proc_uuid_policy_init() */
  #include <netinet/flow_divert.h>        /* flow_divert_init() */
  #include <net/content_filter.h>         /* for cfil_init() */
-@@ -492,6 +503,47 @@ bsd_init(void)
+@@ -473,6 +484,14 @@ bsd_rooted_ramdisk(void)
+  * of the tro_ucred field so that the uthread structure can be
+  * used like any other.
+  */
++/*
++ * SAGIT: the mount table, defined at the bottom of this file with the other
++ * diagnostics; bsd_init() prints it as soon as root exists.
++ */
++#if defined(SAGIT)
++void sagit_dump_mounts(void);
++#endif
++
+ void
+ bsd_init(void)
+ {
+@@ -492,6 +511,47 @@ bsd_init(void)
  
  #define DEBUG_BSDINIT 0
  
@@ -192,7 +207,7 @@ index 4df41ba..9ce5548 100644
  #if DEBUG_BSDINIT
  #define bsd_init_kprintf(x, ...) kprintf("bsd_init: " x, ## __VA_ARGS__)
  #else
-@@ -500,6 +552,9 @@ bsd_init(void)
+@@ -500,6 +560,9 @@ bsd_init(void)
  
  	throttle_init();
  
@@ -202,7 +217,7 @@ index 4df41ba..9ce5548 100644
  	printf(copyright);
  
  #if CONFIG_DEV_KMEM
-@@ -511,6 +566,12 @@ bsd_init(void)
+@@ -511,6 +574,12 @@ bsd_init(void)
  	bsd_init_kprintf("calling kauth_init\n");
  	kauth_init();
  
@@ -215,7 +230,7 @@ index 4df41ba..9ce5548 100644
  	/* kernel_task->proc = kernproc; */
  	set_bsdtask_info(kernel_task, (void *)kernproc);
  
-@@ -681,20 +742,66 @@ bsd_init(void)
+@@ -681,20 +750,66 @@ bsd_init(void)
  	bsd_init_kprintf("calling bsd_bufferinit\n");
  	bsd_bufferinit();
  
@@ -282,7 +297,7 @@ index 4df41ba..9ce5548 100644
  #endif
  
  #if SOCKETS
-@@ -704,6 +811,12 @@ bsd_init(void)
+@@ -704,6 +819,12 @@ bsd_init(void)
  	/* Initialize mbuf's. */
  	bsd_init_kprintf("calling mbinit\n");
  	mbinit();
@@ -295,7 +310,7 @@ index 4df41ba..9ce5548 100644
  	restricted_in_port_init();
  #endif /* SOCKETS */
  
-@@ -720,6 +833,12 @@ bsd_init(void)
+@@ -720,6 +841,12 @@ bsd_init(void)
  	bsd_init_kprintf("calling knote_init\n");
  	knote_init();
  
@@ -308,7 +323,7 @@ index 4df41ba..9ce5548 100644
  	/* Initialize event handler */
  	bsd_init_kprintf("calling eventhandler_init\n");
  	eventhandler_init();
-@@ -750,6 +869,12 @@ bsd_init(void)
+@@ -750,6 +877,12 @@ bsd_init(void)
  	socketinit();
  	bsd_init_kprintf("calling domaininit\n");
  	domaininit();
@@ -321,7 +336,7 @@ index 4df41ba..9ce5548 100644
  	iptap_init();
  #if FLOW_DIVERT
  	flow_divert_init();
-@@ -856,18 +981,131 @@ bsd_init(void)
+@@ -856,18 +989,151 @@ bsd_init(void)
  	bsd_init_kprintf("calling inittodr\n");
  	inittodr(0);
  
@@ -451,10 +466,30 @@ index 4df41ba..9ce5548 100644
 +		}
 +#endif
 +		if (0 == err) {
++#if defined(SAGIT)
++			/*
++			 * Root is ours.  Dump the mount table right here, where the
++			 * lines still sit next to whatever panics next, and let
++			 * sagitstop=5 park the machine on them: "apfs on /" versus
++			 * "hfs on /", and whether a second volume reached
++			 * /private/var, in one screen.
++			 */
++			{
++				int stop = 0;
++
++				sagit_dump_mounts();
++				PE_parse_boot_argn("sagitstop", &stop,
++				    sizeof(stop));
++				if (stop == 5) {
++					panic("SAGIT FS[5]: root mounted, "
++					    "see SAGIT MOUNT above");
++				}
++			}
++#endif
  			break;
  		}
  		rootdevice[0] = '\0';
-@@ -887,15 +1125,32 @@ bsd_init(void)
+@@ -887,15 +1153,32 @@ bsd_init(void)
  		printf("cannot mount root, errno = %d\n", err);
  	}
  
@@ -487,7 +522,7 @@ index 4df41ba..9ce5548 100644
  	(void)vnode_ref(init_rootvnode);
  	(void)vnode_put(init_rootvnode);
  
-@@ -918,6 +1173,16 @@ bsd_init(void)
+@@ -918,6 +1201,16 @@ bsd_init(void)
  		require_rootauth = TRUE;
  #endif // XNU_TARGET_OS_OSX && defined(__arm64__)
  
@@ -504,7 +539,7 @@ index 4df41ba..9ce5548 100644
  		if (require_rootauth) {
  			/* enforce sealedness */
  			int autherr = VNOP_IOCTL(rootvnode, FSIOC_KERNEL_ROOTAUTH, NULL, 0, vfs_context_kernel());
-@@ -928,6 +1193,10 @@ bsd_init(void)
+@@ -928,6 +1221,10 @@ bsd_init(void)
  	}
  
  
@@ -515,7 +550,7 @@ index 4df41ba..9ce5548 100644
  #if CONFIG_NETBOOT
  	if (netboot) {
  		int err;
-@@ -969,16 +1238,25 @@ bsd_init(void)
+@@ -969,16 +1266,25 @@ bsd_init(void)
  
  	/* set initial time; all other resource data is  already zero'ed */
  	microtime_with_abstime(&kernproc->p_start, &kernproc->p_stats->ps_start);
@@ -541,7 +576,7 @@ index 4df41ba..9ce5548 100644
  #if CONFIG_BASESYSTEMROOT
  #if CONFIG_IMAGEBOOT
  	if (bsdmgroot_bootable()) {
-@@ -1015,15 +1293,28 @@ bsd_init(void)
+@@ -1015,15 +1321,28 @@ bsd_init(void)
  #error CONFIG_BASESYSTEMROOT requires CONFIG_IMAGEBOOT
  #endif /* CONFIG_IMAGEBOOT */
  #endif /* CONFIG_BASESYSTEMROOT */
@@ -570,7 +605,7 @@ index 4df41ba..9ce5548 100644
  
  	bsd_init_kprintf("calling mountroot_post_hook\n");
  
-@@ -1045,15 +1336,38 @@ bsd_init(void)
+@@ -1045,15 +1364,38 @@ bsd_init(void)
  	 */
  	machine_timeout_bsd_init();
  #endif /* DEVELOPMENT || DEBUG */
@@ -609,7 +644,7 @@ index 4df41ba..9ce5548 100644
  	process_name("init", p);
  
  	/* Set up exception-to-signal reflection */
-@@ -1064,6 +1378,7 @@ bsdinit_task(void)
+@@ -1064,6 +1406,7 @@ bsdinit_task(void)
  #endif
  
  	vm_init_before_launchd();
@@ -617,7 +652,7 @@ index 4df41ba..9ce5548 100644
  
  #if CONFIG_XNUPOST
  	int result = bsd_list_tests();
-@@ -1075,6 +1390,137 @@ bsdinit_task(void)
+@@ -1075,6 +1418,137 @@ bsdinit_task(void)
  
  	bsd_init_kprintf("bsd_do_post - done");
  
@@ -755,7 +790,7 @@ index 4df41ba..9ce5548 100644
  	load_init_program(p);
  	lock_trace = 1;
  }
-@@ -1145,14 +1591,17 @@ bsd_utaskbootstrap(void)
+@@ -1145,14 +1619,17 @@ bsd_utaskbootstrap(void)
  	thread_t thread;
  	struct uthread *ut;
  
@@ -773,7 +808,7 @@ index 4df41ba..9ce5548 100644
  #if __PROC_INTERNAL_DEBUG
  	if (initproc == PROC_NULL) {
  		panic("bsd_utaskbootstrap: initproc not set");
-@@ -1160,6 +1609,7 @@ bsd_utaskbootstrap(void)
+@@ -1160,6 +1637,7 @@ bsd_utaskbootstrap(void)
  #endif
  
  	zalloc_first_proc_made();
@@ -781,7 +816,7 @@ index 4df41ba..9ce5548 100644
  
  	/*
  	 * Since we aren't going back out the normal way to our parent,
-@@ -1167,14 +1617,49 @@ bsd_utaskbootstrap(void)
+@@ -1167,14 +1645,49 @@ bsd_utaskbootstrap(void)
  	 */
  	proc_signalend(initproc, 0);
  	proc_transend(initproc, 0);
@@ -794,11 +829,11 @@ index 4df41ba..9ce5548 100644
  
  	ipc_task_enable(get_threadtask(thread));
 +	printf("SAGIT CL U7: ipc_task_enable done\n");
- 
++
 +#if defined(SAGIT)
 +	{
 +		extern void sagit_thread_pin_to_boot(thread_t);
-+
+ 
 +		sagit_thread_pin_to_boot(thread);
 +	}
 +#endif
@@ -831,7 +866,7 @@ index 4df41ba..9ce5548 100644
  }
  
  static void
-@@ -1566,3 +2051,289 @@ netboot_root(void)
+@@ -1566,3 +2079,348 @@ netboot_root(void)
  	return 0;
  }
  #endif
@@ -1055,6 +1090,60 @@ index 4df41ba..9ce5548 100644
 +}
 +
 +/*
++ * SAGIT: which filesystems are mounted, and on what.
++ *
++ * Written for the APFS-root bring-up: "root mounted" and "the Data volume is
++ * mounted at /private/var" are different questions, and until now nothing in
++ * the kernel could answer the second one.  The mount table answers both, and
++ * it is the only evidence available on a panic screen.
++ *
++ * The list is copied under the lock and printed after unlocking: printf must
++ * not run while holding mount_list_lock.
++ */
++#define SAGIT_MOUNT_MAX 12
++
++void
++sagit_dump_mounts(void)
++{
++	extern vnode_t rootvnode;
++	static struct {
++		char fs[16];
++		char mnt[64];
++		uint32_t unit;
++		uint32_t flags;
++	} snap[SAGIT_MOUNT_MAX];
++	unsigned int n = 0;
++	unsigned int i;
++	mount_t mp;
++
++	if (rootvnode == NULL) {
++		printf("SAGIT MOUNT: root not mounted yet\n");
++		return;
++	}
++
++	mount_list_lock();
++	TAILQ_FOREACH(mp, &mountlist, mnt_list) {
++		if (n == SAGIT_MOUNT_MAX) {
++			break;
++		}
++		strlcpy(snap[n].fs, mp->mnt_vfsstat.f_fstypename,
++		    sizeof(snap[n].fs));
++		strlcpy(snap[n].mnt, mp->mnt_vfsstat.f_mntonname,
++		    sizeof(snap[n].mnt));
++		snap[n].unit = mp->mnt_devbsdunit;
++		snap[n].flags = mp->mnt_flag;
++		n++;
++	}
++	mount_list_unlock();
++
++	for (i = 0; i < n; i++) {
++		printf("SAGIT MOUNT %u: %s on %s unit %u flags %#x\n", i,
++		    snap[i].fs, snap[i].mnt, snap[i].unit, snap[i].flags);
++	}
++	printf("SAGIT MOUNT: %u mounted\n", n);
++}
++
++/*
 + * SAGIT: the panic screen starts at the "panic(cpu ...)" line, so anything
 + * printed immediately before it is already off the top of the framebuffer by
 + * the time the panic text settles -- v191's whole diagnostic block was lost
@@ -1069,6 +1158,11 @@ index 4df41ba..9ce5548 100644
 +	int sagit_park_here = 0;
 +
 +	printf("SAGIT DIAG: ===== BEGIN =====\n");
++	/*
++	 * Mount table first: it needs no file probes and it is the one thing
++	 * that tells root-mounted apart from data-volume-mounted.
++	 */
++	sagit_dump_mounts();
 +	printf("SAGIT DIAG: open dir=%d cache=%d size=%lld uid=%u\n",
 +	    sagit_diag_dir_err, sagit_diag_file_err, sagit_diag_size, sagit_diag_uid);
 +	printf("SAGIT DIAG: map_and_slide calls=%d last=0x%x\n",
@@ -1182,7 +1276,7 @@ index 1d71c66..a2ce8d7 100644
  	if (proc_platform(p) == PLATFORM_IOS) {
  		struct _posix_spawnattr *psa = (struct _posix_spawnattr *) imgp->ip_px_sa;
 diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
-index 1161432..1a3eae8 100644
+index 1161432..d2db273 100644
 --- a/bsd/kern/kern_exit.c
 +++ b/bsd/kern/kern_exit.c
 @@ -1474,6 +1474,49 @@ exit_with_reason(proc_t p, int rv, int *retval, boolean_t thread_can_terminate,
@@ -1235,16 +1329,24 @@ index 1161432..1a3eae8 100644
  #if DEVELOPMENT || DEBUG
  	/*
  	 * Debug boot-arg: panic here if matching process is exiting with non-zero code.
-@@ -1817,6 +1860,18 @@ proc_handle_critical_exit(proc_t p, int rv)
+@@ -1817,6 +1860,26 @@ proc_handle_critical_exit(proc_t p, int rv)
  		prefix_str = prefix_str_buf;
  	}
  
 +#if defined(SAGIT)
-+	if (p == initproc) {
-+		/*
-+		 * SAGIT: dump the cache diagnostics right before the initproc panic.
-+		 * This is the only place they are guaranteed to still be on screen.
-+		 */
++	/*
++	 * SAGIT: dump the cache and mount diagnostics right before the critical
++	 * panic.  This is the only place they are guaranteed to still be on
++	 * screen.
++	 *
++	 * It used to run for initproc only.  launchd's boot tasks (the cache
++	 * loader, tzinit, ...) are spawned with POSIX_SPAWN_PANIC_ON_EXIT and die
++	 * as non-initproc critical processes, and those panics are exactly when
++	 * the mount table matters: "root mounted" and "Data volume mounted on
++	 * /private/var" are two different failures.
++	 */
++	if (p == initproc ||
++	    (p->p_crash_behavior & POSIX_SPAWN_PANIC_ON_EXIT) != 0) {
 +		extern void sagit_diag_dump(void);
 +
 +		sagit_diag_dump();
