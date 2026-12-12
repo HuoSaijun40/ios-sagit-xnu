@@ -857,7 +857,7 @@ index 78315a2..3562c0a 100644
  #else /* TARGET_OS_IPHONE && !TARGET_OS_SIMULATOR */
  #define APPLE_KEXT_VTABLE_PADDING   1
 diff --git a/makedefs/MakeInc.def b/makedefs/MakeInc.def
-index 79933cc..9dfe864 100644
+index 79933cc..23bcfad 100644
 --- a/makedefs/MakeInc.def
 +++ b/makedefs/MakeInc.def
 @@ -29,7 +29,7 @@ SUPPORTED_ARM64_MACHINE_CONFIGS = NONE
@@ -940,6 +940,19 @@ index 79933cc..9dfe864 100644
  endif # DO_CTFMERGE
  
  
+@@ -1077,7 +1105,11 @@ EXPDIR = EXPORT_HDRS/$(COMPONENT)
+ #
+ # Strip Flags
+ #
+-STRIP_FLAGS_RELEASE	= -S -x
++# SAGIT: -x drops every local symbol, which leaves a RELEASE panic with nothing
++# but bare addresses (5894 exported symbols out of ~70k).  Keep them: `keepsyms`
++# then prints function names in the backtrace.  -S (no debug info) stays, so the
++# dSYM is unaffected and the image only grows by the symbol table.
++STRIP_FLAGS_RELEASE	= -S
+ STRIP_FLAGS_DEVELOPMENT	= -S
+ STRIP_FLAGS_KASAN = $(STRIP_FLAGS_DEVELOPMENT)
+ STRIP_FLAGS_DEBUG	= -S
 diff --git a/osfmk/arm64/tunables/tunables.s b/osfmk/arm64/tunables/tunables.s
 new file mode 100644
 index 0000000..8137e3e
