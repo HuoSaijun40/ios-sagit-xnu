@@ -123,7 +123,7 @@ index c64e636..8766f1b 100644
  			break;
  		case 3:
 diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
-index 4df41ba..a5b406b 100644
+index 4df41ba..9ce5548 100644
 --- a/bsd/kern/bsd_init.c
 +++ b/bsd/kern/bsd_init.c
 @@ -148,6 +148,17 @@
@@ -831,7 +831,7 @@ index 4df41ba..a5b406b 100644
  }
  
  static void
-@@ -1566,3 +2051,288 @@ netboot_root(void)
+@@ -1566,3 +2051,289 @@ netboot_root(void)
  	return 0;
  }
  #endif
@@ -1076,16 +1076,17 @@ index 4df41ba..a5b406b 100644
 +
 +	/*
 +	 * This runs right before the initproc panic, and on the panic path.
-+	 * By then the process's file descriptor table may already be destroyed:
-+	 * fdt_destroy() clears fd_dirs_lock, so the first namei() inside
-+	 * vnode_open() finds a non-sleepable lock with preemption enabled and
++	 * By then fdt_invalidate() has released the fd table: fd_cdir is gone and
++	 * fd_dirs_lock has been destroyed, so the first namei() inside
++	 * vnode_open() takes a non-sleepable lock with preemption enabled and
 +	 * panics -- which hides the initproc panic string behind a lock panic.
-+	 * Skip the probes when that lock is not live.
++	 * Skip the probes when the table is not live.  lck_rw_can_sleep is private
++	 * to lock_rw.c, so use fd_cdir, which fdt_invalidate() clears.
 +	 */
 +	{
 +		struct proc *p = current_proc();
 +
-+		if (p == NULL || !p->p_fd.fd_dirs_lock.lck_rw_can_sleep) {
++		if (p == NULL || p->p_fd.fd_cdir == NULLVP) {
 +			printf("SAGIT DIAG: fd table not live (proc %p), "
 +			    "skipping file probes\n", p);
 +			printf("SAGIT DIAG: END\n");
