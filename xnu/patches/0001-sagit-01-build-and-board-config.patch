@@ -801,10 +801,10 @@ index b9d65e4..ac5c302 100644
  _KUNCGetNotificationID
  _KUNCUserNotificationDisplayAlert
 diff --git a/iokit/conf/files.arm64 b/iokit/conf/files.arm64
-index f731d43..3360bc1 100644
+index f731d43..0346475 100644
 --- a/iokit/conf/files.arm64
 +++ b/iokit/conf/files.arm64
-@@ -5,3 +5,17 @@ iokit/Kernel/IOPMrootDomain.cpp    					optional iokitcpp
+@@ -5,3 +5,27 @@ iokit/Kernel/IOPMrootDomain.cpp    					optional iokitcpp
  
  # SMP
  iokit/Kernel/arm/AppleARMSMP.cpp    					optional iokitcpp
@@ -822,6 +822,16 @@ index f731d43..3360bc1 100644
 +iokit/Kernel/arm/hid/IOHIDEventServiceUserClient.cpp             optional iokitcpp
 +iokit/Kernel/arm/SweetSurface.cpp                                optional iokitcpp
 +iokit/Kernel/arm/SweetFramebuffer.cpp                            optional iokitcpp
++iokit/IOStorageFamily/IOStorage.cpp                             optional iokitcpp
++iokit/IOStorageFamily/IOBlockStorageDevice.cpp                  optional iokitcpp
++iokit/IOStorageFamily/IOBlockStorageDriver.cpp                  optional iokitcpp
++iokit/IOStorageFamily/IOMedia.cpp                               optional iokitcpp
++iokit/IOStorageFamily/IOMediaBSDClient.cpp                      optional iokitcpp
++iokit/IOStorageFamily/IOPartitionScheme.cpp                     optional iokitcpp
++iokit/IOStorageFamily/IOGUIDPartitionScheme.cpp                 optional iokitcpp
++iokit/IOStorageFamily/IOFilterScheme.cpp                        optional iokitcpp
++iokit/IOStorageFamily/IORequest.cpp                             optional iokitcpp
++iokit/IOStorageFamily/IORequestsPool.cpp                        optional iokitcpp
 diff --git a/libkern/libkern/c++/OSMetaClass.h b/libkern/libkern/c++/OSMetaClass.h
 index 78315a2..3562c0a 100644
 --- a/libkern/libkern/c++/OSMetaClass.h
