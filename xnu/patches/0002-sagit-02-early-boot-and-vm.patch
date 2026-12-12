@@ -430,7 +430,7 @@ index 0000000..205dbbe
 +
 +static const uint8_t sagit_no_amcc_rorgn __attribute__((unused)) = 0;
 diff --git a/osfmk/arm64/arm_vm_init.c b/osfmk/arm64/arm_vm_init.c
-index d89b0f1..4d1d777 100644
+index d89b0f1..9e4d24c 100644
 --- a/osfmk/arm64/arm_vm_init.c
 +++ b/osfmk/arm64/arm_vm_init.c
 @@ -41,6 +41,7 @@
@@ -441,7 +441,39 @@ index d89b0f1..4d1d777 100644
  #include <arm/cpu_data_internal.h>
  #include <arm/misc_protos.h>
  #include <pexpert/arm64/boot.h>
-@@ -1812,6 +1813,66 @@ init_ptpages(tt_entry_t *tt, vm_map_address_t start, vm_map_address_t end, bool
+@@ -286,6 +287,18 @@ SECURITY_READ_ONLY_LATE(unsigned long)        segSizePRELINKTEXT;
+ SECURITY_READ_ONLY_LATE(static vm_offset_t)   segPLKTEXTEXECB;
+ SECURITY_READ_ONLY_LATE(static unsigned long) segSizePLKTEXTEXEC;
+ 
++#if defined(ARM64_BOARD_CONFIG_SAGIT)
++/*
++ * Static ARMv8.0 helpers emitted by kernelcache_patcher (tools/project/analysis/
++ * armv8.py) when a relinked iOS kext uses an instruction the Kryo 280 cannot
++ * execute.  The helpers live in a segment of their own, so map it RX next to the
++ * coalesced kext text; no trap emulation is involved.
++ */
++__attribute__((used)) const char sagit_armv8_aot_v1[] = "MI6_ARMV8_AOT_V1";
++SECURITY_READ_ONLY_LATE(static vm_offset_t)   segARMV8EXECB;
++SECURITY_READ_ONLY_LATE(static unsigned long) segSizeARMV8EXEC;
++#endif
++
+ SECURITY_READ_ONLY_LATE(static vm_offset_t)   segPLKDATACONSTB;
+ SECURITY_READ_ONLY_LATE(static unsigned long) segSizePLKDATACONST;
+ 
+@@ -1374,6 +1387,12 @@ noAuxKC:
+ 
+ 	/* Map coalesced kext TEXT_EXEC segment RX (could be empty) */
+ 	arm_vm_page_granular_ROX(segPLKTEXTEXECB, segSizePLKTEXTEXEC, ARM64_GRANULE_ALLOW_BLOCK | ARM64_GRANULE_ALLOW_HINT); // Refined in OSKext::readPrelinkedExtensions
++#if defined(ARM64_BOARD_CONFIG_SAGIT)
++	/* Helpers stay pinned below end_kern and executable after MMU teardown. */
++	if (segSizeARMV8EXEC) {
++		arm_vm_page_granular_ROX(segARMV8EXECB, segSizeARMV8EXEC, 0);
++	}
++#endif
+ 
+ 	/* if new segments not present, set space between PRELINK_TEXT and xnu TEXT to RWNX
+ 	 * otherwise we no longer expect any space between the coalesced kext read only segments and xnu rosegments
+@@ -1812,6 +1831,66 @@ init_ptpages(tt_entry_t *tt, vm_map_address_t start, vm_map_address_t end, bool
  #define ARM64_PHYSMAP_SLIDE_RANGE (1ULL << 30) // 1 GB
  #define ARM64_PHYSMAP_SLIDE_MASK  (ARM64_PHYSMAP_SLIDE_RANGE - 1)
  
@@ -508,7 +540,7 @@ index d89b0f1..4d1d777 100644
  void
  arm_vm_init(uint64_t memory_size, boot_args * args)
  {
-@@ -1859,7 +1920,7 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+@@ -1859,7 +1938,7 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
  	}
  
  #if defined(ARM_LARGE_MEMORY)
@@ -517,7 +549,7 @@ index d89b0f1..4d1d777 100644
  	physmap_base = VM_MIN_KERNEL_ADDRESS - (physmap_l1_entries << ARM_TT_L1_SHIFT);
  #else
  	physmap_base = phystokv(args->topOfKernelData);
-@@ -1883,10 +1944,10 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+@@ -1883,10 +1962,10 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
  #if defined(ARM_LARGE_MEMORY)
  	/* For large memory systems with no PPL such as virtual machines */
  	static_memory_end = phystokv(args->topOfKernelData);
@@ -531,7 +563,17 @@ index d89b0f1..4d1d777 100644
  #endif // ARM_LARGE_MEMORY
  #endif
  
-@@ -2140,18 +2201,28 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+@@ -1993,6 +2072,9 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+ 	segPRELINKTEXTB  = (vm_offset_t) getsegdatafromheader(&_mh_execute_header, "__PRELINK_TEXT", &segSizePRELINKTEXT);
+ 	segPLKDATACONSTB = (vm_offset_t) getsegdatafromheader(&_mh_execute_header, "__PLK_DATA_CONST", &segSizePLKDATACONST);
+ 	segPLKTEXTEXECB  = (vm_offset_t) getsegdatafromheader(&_mh_execute_header, "__PLK_TEXT_EXEC", &segSizePLKTEXTEXEC);
++#if defined(ARM64_BOARD_CONFIG_SAGIT)
++	segARMV8EXECB = (vm_offset_t) getsegdatafromheader(&_mh_execute_header, "__ARMV8_EXEC", &segSizeARMV8EXEC);
++#endif
+ 	segTEXTB         = (vm_offset_t) getsegdatafromheader(&_mh_execute_header, "__TEXT", &segSizeTEXT);
+ 	segDATACONSTB    = (vm_offset_t) getsegdatafromheader(&_mh_execute_header, "__DATA_CONST", &segSizeDATACONST);
+ 	segTEXTEXECB     = (vm_offset_t) getsegdatafromheader(&_mh_execute_header, "__TEXT_EXEC", &segSizeTEXTEXEC);
+@@ -2140,18 +2222,28 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
  
  	arm_set_user_tbi();
  
@@ -560,7 +602,7 @@ index d89b0f1..4d1d777 100644
  
  	// From here on out, we're off the bootstrap translation tables.
  
-@@ -2244,7 +2315,9 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+@@ -2244,7 +2336,9 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
      }
  #endif
  #endif
@@ -570,7 +612,7 @@ index d89b0f1..4d1d777 100644
  
  	disable_preemption();
  
-@@ -2295,6 +2368,7 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+@@ -2295,6 +2389,7 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
  		va_l1 = va_l2_end;
  		cpu_l1_tte++;
  	}

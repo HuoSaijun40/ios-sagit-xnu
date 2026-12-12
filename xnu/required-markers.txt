@@ -69,3 +69,4 @@ sagitstop
 registered, typenum
 SAGIT FS: no candidate mounted
 SAGIT VTABLE: ios kext layout (padding 0)
+MI6_ARMV8_AOT_V1
