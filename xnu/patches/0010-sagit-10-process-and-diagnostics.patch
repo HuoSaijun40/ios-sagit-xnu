@@ -123,7 +123,7 @@ index c64e636..8766f1b 100644
  			break;
  		case 3:
 diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
-index 4df41ba..808c6a1 100644
+index 4df41ba..a5b406b 100644
 --- a/bsd/kern/bsd_init.c
 +++ b/bsd/kern/bsd_init.c
 @@ -148,6 +148,17 @@
@@ -794,11 +794,11 @@ index 4df41ba..808c6a1 100644
  
  	ipc_task_enable(get_threadtask(thread));
 +	printf("SAGIT CL U7: ipc_task_enable done\n");
-+
+ 
 +#if defined(SAGIT)
 +	{
 +		extern void sagit_thread_pin_to_boot(thread_t);
- 
++
 +		sagit_thread_pin_to_boot(thread);
 +	}
 +#endif
@@ -831,7 +831,7 @@ index 4df41ba..808c6a1 100644
  }
  
  static void
-@@ -1566,3 +2051,268 @@ netboot_root(void)
+@@ -1566,3 +2051,288 @@ netboot_root(void)
  	return 0;
  }
  #endif
@@ -1073,6 +1073,26 @@ index 4df41ba..808c6a1 100644
 +	    sagit_diag_dir_err, sagit_diag_file_err, sagit_diag_size, sagit_diag_uid);
 +	printf("SAGIT DIAG: map_and_slide calls=%d last=0x%x\n",
 +	    sagit_mp_calls, sagit_mp_last_kr);
++
++	/*
++	 * This runs right before the initproc panic, and on the panic path.
++	 * By then the process's file descriptor table may already be destroyed:
++	 * fdt_destroy() clears fd_dirs_lock, so the first namei() inside
++	 * vnode_open() finds a non-sleepable lock with preemption enabled and
++	 * panics -- which hides the initproc panic string behind a lock panic.
++	 * Skip the probes when that lock is not live.
++	 */
++	{
++		struct proc *p = current_proc();
++
++		if (p == NULL || !p->p_fd.fd_dirs_lock.lck_rw_can_sleep) {
++			printf("SAGIT DIAG: fd table not live (proc %p), "
++			    "skipping file probes\n", p);
++			printf("SAGIT DIAG: END\n");
++			return;
++		}
++	}
++
 +
 +	{
 +		uint32_t i;
