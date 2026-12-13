@@ -123,7 +123,7 @@ index c64e636..8766f1b 100644
  			break;
  		case 3:
 diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
-index 4df41ba..f063bc6 100644
+index 4df41ba..834a38a 100644
 --- a/bsd/kern/bsd_init.c
 +++ b/bsd/kern/bsd_init.c
 @@ -148,6 +148,17 @@
@@ -336,7 +336,7 @@ index 4df41ba..f063bc6 100644
  	iptap_init();
  #if FLOW_DIVERT
  	flow_divert_init();
-@@ -856,18 +989,188 @@ bsd_init(void)
+@@ -856,18 +989,199 @@ bsd_init(void)
  	bsd_init_kprintf("calling inittodr\n");
  	inittodr(0);
  
@@ -386,21 +386,34 @@ index 4df41ba..f063bc6 100644
 +			sagit_storage_report();
 +
 +			/*
-+			 * Two ways to find /:
-+			 *
-+			 *   boot-uuid given -> the iOS way: setconf() ->
-+			 *       IOFindBSDRoot() -> root-matching against the IOMedia
-+			 *       that carries that UUID.  This is the path apfs needs.
-+			 *
-+			 *   otherwise       -> the original port path: resolve the UFS
-+			 *       root dev_t directly.  Kept so an HFS root still boots.
++			 * Root discovery is still the UFS dev_t path below, for both
++			 * roots.  The iOS way -- setconf() -> IOFindBSDRoot() ->
++			 * root-matching -- is not usable yet; see the comment on
++			 * boot-uuid further down.  What changed here is only the order:
++			 * the storage stack is published first, so that by the time the
++			 * root is asked for, the media tree already reflects the disk.
 +			 */
 +			have_uuid = PE_parse_boot_argn("boot-uuid", uuid_arg,
 +			    sizeof(uuid_arg));
 +			if (have_uuid) {
-+				printf("SAGIT: boot-uuid %s -> setconf()\n", uuid_arg);
-+				setconf();
-+				goto sagit_root_done;
++				/*
++				 * Not calling setconf() here.  IOFindBSDRoot() opens
++				 * with
++				 *     IOService::waitForMatchingService(matching, 30s)
++				 * and that path jumps through notification machinery this
++				 * port never brought up: v281 died with "Undefined kernel
++				 * instruction" and a PC far outside the image -- the same
++				 * class of failure as devfs_make_node() against a null
++				 * dev_root, which is why the platform expert no longer
++				 * publishes the block device either.
++				 *
++				 * So: report the UUID, and let the storage stack be
++				 * inspected first.  Whether apfs attached is the fact that
++				 * decides the next move, and it is visible without asking
++				 * IOKit to find the root for us.
++				 */
++				printf("SAGIT: boot-uuid %s (setconf deferred)\n",
++				    uuid_arg);
 +			}
 +
 +#if defined(SAGIT)
@@ -450,8 +463,6 @@ index 4df41ba..f063bc6 100644
 +			} else {
 +				panic("SAGIT: ufsroot0 unavailable: %d", ufs_err);
 +			}
-+sagit_root_done:
-+			;
 +		}
 +#else
  		bsd_init_kprintf("calling setconf\n");
@@ -526,7 +537,7 @@ index 4df41ba..f063bc6 100644
  			break;
  		}
  		rootdevice[0] = '\0';
-@@ -887,15 +1190,32 @@ bsd_init(void)
+@@ -887,15 +1201,32 @@ bsd_init(void)
  		printf("cannot mount root, errno = %d\n", err);
  	}
  
@@ -559,7 +570,7 @@ index 4df41ba..f063bc6 100644
  	(void)vnode_ref(init_rootvnode);
  	(void)vnode_put(init_rootvnode);
  
-@@ -918,6 +1238,16 @@ bsd_init(void)
+@@ -918,6 +1249,16 @@ bsd_init(void)
  		require_rootauth = TRUE;
  #endif // XNU_TARGET_OS_OSX && defined(__arm64__)
  
@@ -576,7 +587,7 @@ index 4df41ba..f063bc6 100644
  		if (require_rootauth) {
  			/* enforce sealedness */
  			int autherr = VNOP_IOCTL(rootvnode, FSIOC_KERNEL_ROOTAUTH, NULL, 0, vfs_context_kernel());
-@@ -928,6 +1258,10 @@ bsd_init(void)
+@@ -928,6 +1269,10 @@ bsd_init(void)
  	}
  
  
@@ -587,7 +598,7 @@ index 4df41ba..f063bc6 100644
  #if CONFIG_NETBOOT
  	if (netboot) {
  		int err;
-@@ -969,16 +1303,25 @@ bsd_init(void)
+@@ -969,16 +1314,25 @@ bsd_init(void)
  
  	/* set initial time; all other resource data is  already zero'ed */
  	microtime_with_abstime(&kernproc->p_start, &kernproc->p_stats->ps_start);
@@ -613,7 +624,7 @@ index 4df41ba..f063bc6 100644
  #if CONFIG_BASESYSTEMROOT
  #if CONFIG_IMAGEBOOT
  	if (bsdmgroot_bootable()) {
-@@ -1015,15 +1358,28 @@ bsd_init(void)
+@@ -1015,15 +1369,28 @@ bsd_init(void)
  #error CONFIG_BASESYSTEMROOT requires CONFIG_IMAGEBOOT
  #endif /* CONFIG_IMAGEBOOT */
  #endif /* CONFIG_BASESYSTEMROOT */
@@ -642,7 +653,7 @@ index 4df41ba..f063bc6 100644
  
  	bsd_init_kprintf("calling mountroot_post_hook\n");
  
-@@ -1045,15 +1401,38 @@ bsd_init(void)
+@@ -1045,15 +1412,38 @@ bsd_init(void)
  	 */
  	machine_timeout_bsd_init();
  #endif /* DEVELOPMENT || DEBUG */
@@ -681,7 +692,7 @@ index 4df41ba..f063bc6 100644
  	process_name("init", p);
  
  	/* Set up exception-to-signal reflection */
-@@ -1064,6 +1443,7 @@ bsdinit_task(void)
+@@ -1064,6 +1454,7 @@ bsdinit_task(void)
  #endif
  
  	vm_init_before_launchd();
@@ -689,7 +700,7 @@ index 4df41ba..f063bc6 100644
  
  #if CONFIG_XNUPOST
  	int result = bsd_list_tests();
-@@ -1075,6 +1455,137 @@ bsdinit_task(void)
+@@ -1075,6 +1466,137 @@ bsdinit_task(void)
  
  	bsd_init_kprintf("bsd_do_post - done");
  
@@ -827,7 +838,7 @@ index 4df41ba..f063bc6 100644
  	load_init_program(p);
  	lock_trace = 1;
  }
-@@ -1145,14 +1656,17 @@ bsd_utaskbootstrap(void)
+@@ -1145,14 +1667,17 @@ bsd_utaskbootstrap(void)
  	thread_t thread;
  	struct uthread *ut;
  
@@ -845,7 +856,7 @@ index 4df41ba..f063bc6 100644
  #if __PROC_INTERNAL_DEBUG
  	if (initproc == PROC_NULL) {
  		panic("bsd_utaskbootstrap: initproc not set");
-@@ -1160,6 +1674,7 @@ bsd_utaskbootstrap(void)
+@@ -1160,6 +1685,7 @@ bsd_utaskbootstrap(void)
  #endif
  
  	zalloc_first_proc_made();
@@ -853,7 +864,7 @@ index 4df41ba..f063bc6 100644
  
  	/*
  	 * Since we aren't going back out the normal way to our parent,
-@@ -1167,14 +1682,49 @@ bsd_utaskbootstrap(void)
+@@ -1167,14 +1693,49 @@ bsd_utaskbootstrap(void)
  	 */
  	proc_signalend(initproc, 0);
  	proc_transend(initproc, 0);
@@ -903,7 +914,7 @@ index 4df41ba..f063bc6 100644
  }
  
  static void
-@@ -1566,3 +2116,348 @@ netboot_root(void)
+@@ -1566,3 +2127,348 @@ netboot_root(void)
  	return 0;
  }
  #endif
