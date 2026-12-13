@@ -26815,10 +26815,10 @@ index d74c063..84086c0 100644
  	}
 diff --git a/iokit/Kernel/arm/SagitUFSStorage.cpp b/iokit/Kernel/arm/SagitUFSStorage.cpp
 new file mode 100644
-index 0000000..0c29fbc
+index 0000000..a06679f
 --- /dev/null
 +++ b/iokit/Kernel/arm/SagitUFSStorage.cpp
-@@ -0,0 +1,861 @@
+@@ -0,0 +1,982 @@
 +/*
 + * IOKit block storage for the internal UFS LUN (sagit).
 + *
@@ -26924,6 +26924,9 @@ index 0000000..0c29fbc
 + */
 +static unsigned sagit_st_hint_raw;
 +static unsigned sagit_st_hint_canonical;
++/* Set when we publish the APFS partition media ourselves. */
++static unsigned sagit_st_apfs_published;
++static unsigned sagit_st_apfs_base_mb;
 +static unsigned sagit_st_named_media;   /* nodes whose Content was non-null */
 +static unsigned sagit_st_depth4_media;  /* partitions: children of the scheme */
 +
@@ -26958,12 +26961,12 @@ index 0000000..0c29fbc
 +extern "C" const char *
 +sagit_storage_summary(void)
 +{
-+	static char line[320];
++	static char line[384];
 +
 +	snprintf(line, sizeof(line),
 +	    " [ST start=%d dev=%d drv=%u sch=%u blk=%u raw=%u mbr=%04x gpt=%08x"
 +	    " g4k=%08x pt0=%08x sectors=%llu media=%u depth=%u"
-+	    " nc=%u p4=%u gp=%u ap=%u ot=%u ah=%u he=%u h7=%u]",
++	    " nc=%u p4=%u gp=%u ap=%u ot=%u ah=%u he=%u h7=%u p2=%u am=%u]",
 +	    sagit_st_started, sagit_storage_device != NULL ? 1 : 0,
 +	    sagit_st_driver_state, sagit_st_scheme_state,
 +	    sagit_st_block_size,
@@ -26972,7 +26975,8 @@ index 0000000..0c29fbc
 +	    sagit_st_sectors, sagit_st_media_count, sagit_st_depth_max,
 +	    sagit_st_named_media, sagit_st_depth4_media,
 +	    sagit_st_guid_media, sagit_st_apfs_media, sagit_st_other_media,
-+	    sagit_st_apfs_hint, sagit_st_hint_raw, sagit_st_hint_canonical);
++	    sagit_st_apfs_hint, sagit_st_hint_raw, sagit_st_hint_canonical,
++	    sagit_st_apfs_published, sagit_st_apfs_base_mb);
 +	return line;
 +}
 +
@@ -27415,6 +27419,118 @@ index 0000000..0c29fbc
 + * partition list, start() only publishes what probe() found.  Matching does
 + * both for a media that appeared at boot; nothing does it for ours.
 + */
++/*
++ * Little-endian readers for the raw GPT bytes.
++ */
++static uint64_t
++sagit_gpt_u64(const uint8_t *q)
++{
++	uint64_t v = 0;
++
++	for (int i = 7; i >= 0; i--) {
++		v = (v << 8) | q[i];
++	}
++	return v;
++}
++
++static uint32_t
++sagit_gpt_u32(const uint8_t *q)
++{
++	return (uint32_t)q[0] | ((uint32_t)q[1] << 8) |
++	    ((uint32_t)q[2] << 16) | ((uint32_t)q[3] << 24);
++}
++
++/*
++ * Publish the APFS partition ourselves.
++ *
++ * IOGUIDPartitionScheme does create the partition media -- 18 appear at depth
++ * 4 -- but their Content Hint matches neither EF57347C (raw byte order) nor
++ * 7C3457EF (canonical), and com.apple.filesystems.apfs matches only
++ * Content Hint = 7C3457EF-0000-11AA-AA11-00306543ECAC.  Instead of hunting for
++ * why the scheme's hint comes out wrong, read the partition table here and
++ * publish the APFS media with the hint apfs wants.
++ *
++ * Attached to the whole-disk media, so its base is the partition's absolute
++ * byte offset -- the same relationship the scheme builds.
++ */
++static void
++sagit_storage_publish_apfs(IOMedia *whole)
++{
++	static const uint8_t apfsType[16] = {
++		0xEF, 0x57, 0x34, 0x7C, 0x00, 0x00, 0xAA, 0x11,
++		0xAA, 0x11, 0x00, 0x30, 0x65, 0x43, 0xEC, 0xAC
++	};
++	static const char apfsHint[] =
++	    "7C3457EF-0000-11AA-AA11-00306543ECAC";
++	uint8_t *b = sagit_storage_bounce;
++	uint64_t tableLBA, tableBytes;
++	uint32_t count, entrySize, i;
++
++	if (whole == NULL) {
++		return;
++	}
++	if (sagit_ufs_lun_read(4096, b, 512) != 0) {
++		return;
++	}
++	tableLBA   = sagit_gpt_u64(b + 72);
++	count      = sagit_gpt_u32(b + 80);
++	entrySize  = sagit_gpt_u32(b + 84);
++	if (tableLBA == 0 || count == 0 || count > 128 || entrySize < 128) {
++		return;
++	}
++	tableBytes = (uint64_t)count * entrySize;
++	if (tableBytes > SAGIT_STORAGE_CHUNK) {
++		return;
++	}
++	if (sagit_ufs_lun_read(tableLBA * 4096, b, (size_t)tableBytes) != 0) {
++		return;
++	}
++
++	for (i = 0; i < count; i++) {
++		const uint8_t *entry = b + (uint64_t)i * entrySize;
++		uint64_t start, end, base, size;
++		bool match = true;
++		IOMedia *partition;
++
++		for (int k = 0; k < 16; k++) {
++			if (entry[k] != apfsType[k]) {
++				match = false;
++				break;
++			}
++		}
++		if (!match) {
++			continue;
++		}
++		start = sagit_gpt_u64(entry + 32);
++		end   = sagit_gpt_u64(entry + 40);
++		if (end <= start) {
++			continue;
++		}
++		base = start * 4096;
++		size = (end - start + 1) * 4096;
++
++		partition = new IOMedia;
++		if (partition == NULL) {
++			return;
++		}
++		if (!partition->init(base, size, 4096, 0, false, true, apfsHint)) {
++			partition->release();
++			continue;
++		}
++		if (!partition->attach(whole)) {
++			partition->release();
++			continue;
++		}
++		partition->registerService();
++		sagit_st_apfs_published = 1;
++		sagit_st_apfs_base_mb  = (unsigned)(base >> 20);
++		sagit_st_log_append("ST apfs: published at MB %u, size MB %u\n",
++		    sagit_st_apfs_base_mb, (unsigned)(size >> 20));
++		return;
++	}
++	sagit_st_log_append("ST apfs: no APFS type in the table\n");
++}
++
 +static void
 +sagit_storage_start_scheme(IOMedia *media)
 +{
@@ -27559,8 +27675,13 @@ index 0000000..0c29fbc
 +	 * whole-disk IOMedia (depth 2), no Apple_APFS media ever appears, and
 +	 * apfs can only answer ENOENT.
 +	 */
-+	sagit_storage_sample_boot_sector();
-+	sagit_storage_start_scheme(sagit_storage_find_media(device, 1));
++	{
++		IOMedia *whole = sagit_storage_find_media(device, 1);
++
++		sagit_storage_sample_boot_sector();
++		sagit_storage_start_scheme(whole);
++		sagit_storage_publish_apfs(whole);
++	}
 +	return 0;
 +}
 +
