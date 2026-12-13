@@ -10171,10 +10171,10 @@ index 0000000..e39c7fd
 +#endif /* !_IOBLOCKSTORAGEDEVICE_H */
 diff --git a/iokit/IOStorageFamily/IOBlockStorageDriver.cpp b/iokit/IOStorageFamily/IOBlockStorageDriver.cpp
 new file mode 100644
-index 0000000..29885a6
+index 0000000..f38a693
 --- /dev/null
 +++ b/iokit/IOStorageFamily/IOBlockStorageDriver.cpp
-@@ -0,0 +1,3586 @@
+@@ -0,0 +1,3595 @@
 +/*
 + * Copyright (c) 1998-2019 Apple Inc. All rights reserved.
 + *
@@ -10370,6 +10370,25 @@ index 0000000..29885a6
 +
 +    bool success;
 +
++#if defined(ARM64_BOARD_CONFIG_SAGIT)
++    /*
++     * This driver is matched during platform start -- registerService() runs
++     * startMatching() synchronously, from SweetPlatformExpert::start().  At
++     * that point three of the four things the stock start() does are unsafe:
++     *
++     *   open(this)            walks gIOGeneralInterest, which IOKit has not
++     *                         built yet (it is set up with the root domain)
++     *   PMinit()              installs the PM work loops on its first caller,
++     *                         which it asserts is the IOPMrootDomain
++     *   provider->joinPMtree() walks the tree PMinit() was supposed to make
++     *
++     * All three exist to support removal and power transitions.  A fixed
++     * internal disk does neither, so take only the one step that matters:
++     * hand the provider over to handleStart(), which reads the device
++     * characteristics and creates the media.
++     */
++    success = handleStart(provider);
++#else
 +    // Open the block storage device.
 +
 +    success = open(this);
@@ -10380,25 +10399,15 @@ index 0000000..29885a6
 +
 +        success = handleStart(provider);
 +
-+#if defined(SAGIT_STORAGE_NO_PM)
-+        /*
-+         * No power management on this port.  IOService::PMinit() assumes the
-+         * first caller is the IOPMrootDomain (it asserts the cast and then
-+         * installs work loops on it); calling it from a storage driver hands
-+         * the PM machinery a foreign object and the next PM walk jumps into
-+         * unmapped memory.  joinPMtree() walks the same tree.  Both are
-+         * optional for a driver that never suspends.
-+         */
-+#else
 +        PMinit();
 +
 +        provider->joinPMtree(this);
-+#endif
 +
 +        // Close the block storage device.
 +
 +        close(this);
 +    }
++#endif
 +
 +    if (success)
 +    {
@@ -26806,10 +26815,10 @@ index d74c063..84086c0 100644
  	}
 diff --git a/iokit/Kernel/arm/SagitUFSStorage.cpp b/iokit/Kernel/arm/SagitUFSStorage.cpp
 new file mode 100644
-index 0000000..473fb09
+index 0000000..b47b37c
 --- /dev/null
 +++ b/iokit/Kernel/arm/SagitUFSStorage.cpp
-@@ -0,0 +1,510 @@
+@@ -0,0 +1,546 @@
 +/*
 + * IOKit block storage for the internal UFS LUN (sagit).
 + *
@@ -27213,6 +27222,42 @@ index 0000000..473fb09
 + * tree exists before bsd_init's vfs_mountroot() runs.  registerService() ends
 + * with startMatching(), so IOBlockStorageDriver finds the device on its own.
 + */
++/*
++ * The platform expert runs before bsd_init, but the media may only be
++ * published once bsd_init's vfsinit() has built devfs: IOMediaBSDClient
++ * creates /dev nodes in start(), and devfs_make_node() dereferences dev_root,
++ * which vfsinit() is what creates.  So the platform is only recorded early
++ * and the device is published from bsd_init, immediately before vfs_mountroot.
++ */
++static IOService *sagit_storage_platform;
++
++extern "C" int sagit_storage_start(IOService *platform);
++
++extern "C" void
++sagit_storage_note_platform(IOService *platform)
++{
++	if (platform != NULL && sagit_storage_platform == NULL) {
++		platform->retain();
++		sagit_storage_platform = platform;
++		printf("SAGIT ST: platform noted, publishing later\n");
++		sagit_st_log_append("ST: platform noted (deferred publish)\n");
++	}
++}
++
++extern "C" int
++sagit_storage_publish(void)
++{
++	if (sagit_storage_device != NULL) {
++		return 0;
++	}
++	if (sagit_storage_platform == NULL) {
++		printf("SAGIT ST: no platform recorded\n");
++		sagit_st_log_append("ST: no platform recorded\n");
++		return EINVAL;
++	}
++	return sagit_storage_start(sagit_storage_platform);
++}
++
 +extern "C" int
 +sagit_storage_start(IOService *platform)
 +{
@@ -28636,10 +28681,10 @@ index 0000000..a237c0d
 +#endif /* SAGIT */
 diff --git a/iokit/Kernel/arm/SweetPlatformExpert.cpp b/iokit/Kernel/arm/SweetPlatformExpert.cpp
 new file mode 100644
-index 0000000..490f9e2
+index 0000000..7066142
 --- /dev/null
 +++ b/iokit/Kernel/arm/SweetPlatformExpert.cpp
-@@ -0,0 +1,225 @@
+@@ -0,0 +1,226 @@
 +/*
 + * Minimal device-tree platform expert for Redmi Note 10 Pro (sagit).
 + * Uses XNU's normal platform, power-domain and nub initialization. Hardware
@@ -28657,6 +28702,7 @@ index 0000000..490f9e2
 +
 +/* SweetFramebuffer.cpp: create the display service on the nub it belongs to. */
 +extern "C" int sagit_storage_start(IOService *platform);
++extern "C" void sagit_storage_note_platform(IOService *platform);
 +extern "C" void sagit_fb_attach_nub(IOService *nub);
 +extern "C" int sagit_fb_state;
 +extern "C" int sagit_fb_dt_displays;
@@ -28689,17 +28735,17 @@ index 0000000..490f9e2
 +	registerService();
 +	IOLog("SAGIT: platform expert registered\n");
 +	/*
-+	 * APFS is an IOKit driver and needs an IOMedia under the root device.
-+	 * Publishing the UFS block device here means the media tree exists by
-+	 * the time bsd_init calls vfs_mountroot().
++	 * Do not publish the UFS block device here.  Matching it now would start
++	 * IOMediaBSDClient, whose start() calls devfs_make_node() -- and devfs
++	 * does not exist until bsd_init's vfsinit() (bsd/kern/bsd_init.c), which
++	 * runs long after this.  devfs_make_node() against the null dev_root is
++	 * what "Undefined kernel instruction" with a PC far outside the image
++	 * was: a jump through a garbage pointer.
++	 *
++	 * Keep the platform so bsd_init can attach to it once the BSD side is up;
++	 * see sagit_storage_publish().
 +	 */
-+	{
-+		int error = sagit_storage_start(this);
-+
-+		if (error != 0) {
-+			printf("SAGIT ST: storage start failed %d\n", error);
-+		}
-+	}
++	sagit_storage_note_platform(this);
 +	return true;
 +}
 +
