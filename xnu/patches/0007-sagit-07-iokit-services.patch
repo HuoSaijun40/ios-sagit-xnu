@@ -26815,10 +26815,10 @@ index d74c063..84086c0 100644
  	}
 diff --git a/iokit/Kernel/arm/SagitUFSStorage.cpp b/iokit/Kernel/arm/SagitUFSStorage.cpp
 new file mode 100644
-index 0000000..86aefe5
+index 0000000..bef7041
 --- /dev/null
 +++ b/iokit/Kernel/arm/SagitUFSStorage.cpp
-@@ -0,0 +1,744 @@
+@@ -0,0 +1,771 @@
 +/*
 + * IOKit block storage for the internal UFS LUN (sagit).
 + *
@@ -26904,7 +26904,9 @@ index 0000000..86aefe5
 + * GPT header signature at 512.  Expected: 55aa and 20494645 ("EFI " LE). */
 +static unsigned sagit_st_mbr_sig;
 +static unsigned sagit_st_gpt_sig;
++static unsigned sagit_st_gpt4k_sig;
 +static unsigned sagit_st_raw_status;
++static unsigned sagit_st_block_size;
 +
 +static SagitUFSBlockDevice *sagit_storage_device;
 +
@@ -26940,11 +26942,13 @@ index 0000000..86aefe5
 +	static char line[192];
 +
 +	snprintf(line, sizeof(line),
-+	    " [ST start=%d dev=%d drv=%u sch=%u raw=%u mbr=%04x gpt=%08x"
-+	    " sectors=%llu media=%u depth=%u]",
++	    " [ST start=%d dev=%d drv=%u sch=%u blk=%u raw=%u mbr=%04x gpt=%08x"
++	    " g4k=%08x sectors=%llu media=%u depth=%u]",
 +	    sagit_st_started, sagit_storage_device != NULL ? 1 : 0,
 +	    sagit_st_driver_state, sagit_st_scheme_state,
++	    sagit_st_block_size,
 +	    sagit_st_raw_status, sagit_st_mbr_sig, sagit_st_gpt_sig,
++	    sagit_st_gpt4k_sig,
 +	    sagit_st_sectors, sagit_st_media_count, sagit_st_depth_max);
 +	return line;
 +}
@@ -27014,6 +27018,7 @@ index 0000000..86aefe5
 +	}
 +	fSectors = sectors;
 +	fDeviceBlockSize = blockSize ? blockSize : 4096;
++	sagit_st_block_size = fDeviceBlockSize;
 +	fReported = false;
 +
 +	setName("sagit-ufs");
@@ -27120,10 +27125,10 @@ index 0000000..86aefe5
 +		status = kIOReturnBadArgument;
 +		goto out;
 +	}
-+	offset = block * SAGIT_STORAGE_SECTOR;
++	offset = block * fDeviceBlockSize;
 +	length = buffer->getLength();
-+	if (length != nblks * SAGIT_STORAGE_SECTOR ||
-+	    block + nblks > fSectors) {
++	if (length != nblks * fDeviceBlockSize ||
++	    offset + length > fSectors * SAGIT_STORAGE_SECTOR) {
 +		printf("SAGIT ST: bad request block %llu nblks %llu len %llu\n",
 +		    (unsigned long long)block, (unsigned long long)nblks,
 +		    (unsigned long long)length);
@@ -27178,7 +27183,13 @@ index 0000000..86aefe5
 +	if (blockSize == NULL) {
 +		return kIOReturnBadArgument;
 +	}
-+	*blockSize = SAGIT_STORAGE_SECTOR;
++	/*
++	 * The device's logical block size, not 512.  This disk is 4K native: the
++	 * protective MBR still sits at offset 0 with its 55AA at 510, but the GPT
++	 * header is at LBA 1 *of the 4K geometry*, i.e. offset 4096 -- which is
++	 * why the scheme read zeros at 512 and found no "EFI PART".
++	 */
++	*blockSize = fDeviceBlockSize;
 +	return kIOReturnSuccess;
 +}
 +
@@ -27188,7 +27199,12 @@ index 0000000..86aefe5
 +	if (maxBlock == NULL) {
 +		return kIOReturnBadArgument;
 +	}
-+	*maxBlock = fSectors ? fSectors - 1 : 0;
++	{
++		uint64_t total = fSectors * SAGIT_STORAGE_SECTOR;
++
++		/* fSectors counts 512-byte sectors; the driver counts 4K blocks. */
++		*maxBlock = total ? (total / fDeviceBlockSize) - 1 : 0;
++	}
 +	return kIOReturnSuccess;
 +}
 +
@@ -27305,6 +27321,17 @@ index 0000000..86aefe5
 +	    ((unsigned)bounce[513] << 8) |
 +	    ((unsigned)bounce[514] << 16) |
 +	    ((unsigned)bounce[515] << 24);
++
++	/* The header for a 4K-native disk lives at offset 4096. */
++	status = sagit_ufs_lun_read(4096, bounce, 16);
++	if (status == 0) {
++		sagit_st_gpt4k_sig = (unsigned)bounce[0] |
++		    ((unsigned)bounce[1] << 8) |
++		    ((unsigned)bounce[2] << 16) |
++		    ((unsigned)bounce[3] << 24);
++	} else {
++		sagit_st_gpt4k_sig = (unsigned)status;
++	}
 +}
 +
 +static IOMedia *
