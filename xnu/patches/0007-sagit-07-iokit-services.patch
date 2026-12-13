@@ -26815,10 +26815,10 @@ index d74c063..84086c0 100644
  	}
 diff --git a/iokit/Kernel/arm/SagitUFSStorage.cpp b/iokit/Kernel/arm/SagitUFSStorage.cpp
 new file mode 100644
-index 0000000..8d629c7
+index 0000000..0c29fbc
 --- /dev/null
 +++ b/iokit/Kernel/arm/SagitUFSStorage.cpp
-@@ -0,0 +1,848 @@
+@@ -0,0 +1,861 @@
 +/*
 + * IOKit block storage for the internal UFS LUN (sagit).
 + *
@@ -26917,6 +26917,13 @@ index 0000000..8d629c7
 + * Content Hint = 7C3457EF-0000-11AA-AA11-00306543ECAC, not Content =
 + * Apple_APFS, which appears nowhere in the prelinked kernelcache. */
 +static unsigned sagit_st_apfs_hint;
++/* Two buckets for the same question, to tell the two causes apart:
++ *   he= hint begins EF57347C -- the raw little-endian byte order of the APFS
++ *       GUID, i.e. uuid_unswap() did not run
++ *   h7= hint begins 7C3457EF -- the canonical GUID apfs's personality wants
++ */
++static unsigned sagit_st_hint_raw;
++static unsigned sagit_st_hint_canonical;
 +static unsigned sagit_st_named_media;   /* nodes whose Content was non-null */
 +static unsigned sagit_st_depth4_media;  /* partitions: children of the scheme */
 +
@@ -26951,12 +26958,12 @@ index 0000000..8d629c7
 +extern "C" const char *
 +sagit_storage_summary(void)
 +{
-+	static char line[256];
++	static char line[320];
 +
 +	snprintf(line, sizeof(line),
 +	    " [ST start=%d dev=%d drv=%u sch=%u blk=%u raw=%u mbr=%04x gpt=%08x"
 +	    " g4k=%08x pt0=%08x sectors=%llu media=%u depth=%u"
-+	    " nc=%u p4=%u gp=%u ap=%u ot=%u ah=%u]",
++	    " nc=%u p4=%u gp=%u ap=%u ot=%u ah=%u he=%u h7=%u]",
 +	    sagit_st_started, sagit_storage_device != NULL ? 1 : 0,
 +	    sagit_st_driver_state, sagit_st_scheme_state,
 +	    sagit_st_block_size,
@@ -26965,7 +26972,7 @@ index 0000000..8d629c7
 +	    sagit_st_sectors, sagit_st_media_count, sagit_st_depth_max,
 +	    sagit_st_named_media, sagit_st_depth4_media,
 +	    sagit_st_guid_media, sagit_st_apfs_media, sagit_st_other_media,
-+	    sagit_st_apfs_hint);
++	    sagit_st_apfs_hint, sagit_st_hint_raw, sagit_st_hint_canonical);
 +	return line;
 +}
 +
@@ -27631,6 +27638,12 @@ index 0000000..8d629c7
 +				    h[2] == '3' && h[3] == '4' && h[4] == '5' &&
 +				    h[5] == '7' && h[6] == 'E' && h[7] == 'F') {
 +					sagit_st_apfs_hint++;
++					sagit_st_hint_canonical++;
++				}
++				if (h != NULL && h[0] == 'E' && h[1] == 'F' &&
++				    h[2] == '5' && h[3] == '7' && h[4] == '3' &&
++				    h[5] == '4' && h[6] == '7' && h[7] == 'C') {
++					sagit_st_hint_raw++;
 +				}
 +			}
 +		}
