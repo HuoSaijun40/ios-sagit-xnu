@@ -26815,10 +26815,10 @@ index d74c063..84086c0 100644
  	}
 diff --git a/iokit/Kernel/arm/SagitUFSStorage.cpp b/iokit/Kernel/arm/SagitUFSStorage.cpp
 new file mode 100644
-index 0000000..bef7041
+index 0000000..a73d792
 --- /dev/null
 +++ b/iokit/Kernel/arm/SagitUFSStorage.cpp
-@@ -0,0 +1,771 @@
+@@ -0,0 +1,788 @@
 +/*
 + * IOKit block storage for the internal UFS LUN (sagit).
 + *
@@ -26907,6 +26907,9 @@ index 0000000..bef7041
 +static unsigned sagit_st_gpt4k_sig;
 +static unsigned sagit_st_raw_status;
 +static unsigned sagit_st_block_size;
++/* Media by Content, which is what actually decides whether apfs can attach. */
++static unsigned sagit_st_guid_media;
++static unsigned sagit_st_apfs_media;
 +
 +static SagitUFSBlockDevice *sagit_storage_device;
 +
@@ -26943,13 +26946,14 @@ index 0000000..bef7041
 +
 +	snprintf(line, sizeof(line),
 +	    " [ST start=%d dev=%d drv=%u sch=%u blk=%u raw=%u mbr=%04x gpt=%08x"
-+	    " g4k=%08x sectors=%llu media=%u depth=%u]",
++	    " g4k=%08x sectors=%llu media=%u depth=%u gp=%u ap=%u]",
 +	    sagit_st_started, sagit_storage_device != NULL ? 1 : 0,
 +	    sagit_st_driver_state, sagit_st_scheme_state,
 +	    sagit_st_block_size,
 +	    sagit_st_raw_status, sagit_st_mbr_sig, sagit_st_gpt_sig,
 +	    sagit_st_gpt4k_sig,
-+	    sagit_st_sectors, sagit_st_media_count, sagit_st_depth_max);
++	    sagit_st_sectors, sagit_st_media_count, sagit_st_depth_max,
++	    sagit_st_guid_media, sagit_st_apfs_media);
 +	return line;
 +}
 +
@@ -27533,7 +27537,13 @@ index 0000000..bef7041
 +	OSIterator *iterator;
 +	OSObject *object;
 +
-+	if (service == NULL || depth > 3) {
++	/*
++	 * 6, not 3.  The tree is
++	 *   1 driver 2 whole disk 3 partition scheme 4 Apple_APFS partition
++	 * and stopping at 3 hid the only level that matters -- the partition
++	 * media -- so the count read 3 whether the GPT had been parsed or not.
++	 */
++	if (service == NULL || depth > 6) {
 +		return;
 +	}
 +	iterator = service->getChildIterator(gIOServicePlane);
@@ -27557,6 +27567,13 @@ index 0000000..bef7041
 +		    child->getMetaClass()->getClassName(),
 +		    name ? name->getCStringNoCopy() : "-");
 +		sagit_st_media_count++;
++		if (name != NULL) {
++			if (name->isEqualTo("GUID_partition_scheme")) {
++				sagit_st_guid_media++;
++			} else if (name->isEqualTo("Apple_APFS")) {
++				sagit_st_apfs_media++;
++			}
++		}
 +		if ((unsigned)depth > sagit_st_depth_max) {
 +			sagit_st_depth_max = (unsigned)depth;
 +		}
