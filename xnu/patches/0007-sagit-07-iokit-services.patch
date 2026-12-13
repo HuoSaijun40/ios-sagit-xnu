@@ -29811,10 +29811,10 @@ index 0000000..83ddb66
 +#endif /* SAGIT */
 +#endif /* _SWEET_SURFACE_H */
 diff --git a/iokit/KernelConfigTables.cpp b/iokit/KernelConfigTables.cpp
-index 2b14eda..0c9a74a 100644
+index 2b14eda..150d459 100644
 --- a/iokit/KernelConfigTables.cpp
 +++ b/iokit/KernelConfigTables.cpp
-@@ -34,6 +34,40 @@
+@@ -34,6 +34,70 @@
  
  const char * gIOKernelConfigTables =
      "("
@@ -29852,6 +29852,36 @@ index 2b14eda..0c9a74a 100644
 +    "     'IOMatchCategory' = IOCoreSurfaceRoot;"
 +    "   },"
 +#endif
++    "   {"
++    /*
++     * IOStorageFamily used to bring this match in from its kext Info.plist.
++     * The family is compiled into the kernel now (no kext, no plist), so the
++     * personality that makes IOBlockStorageDriver claim an
++     * IOBlockStorageDevice has to live here -- without it a published device
++     * never gets started and no media appears above it.
++     */
++    "     'IOClass'         = IOBlockStorageDriver;"
++    "     'IOProviderClass' = IOBlockStorageDevice;"
++    "     'IOPropertyMatch' = { 'device-type' = 'Generic'; };"
++    "   },"
++    /*
++     * Partition schemes and the BSD client, same story: these live in the kext
++     * plist upstream.  Without the GUID scheme the disk yields no partition
++     * media, and without the BSD client no /dev node ever appears.
++     */
++    "   {"
++    "     'IOClass'         = IOGUIDPartitionScheme;"
++    "     'IOProviderClass' = IOMedia;"
++    "     'IOMatchCategory' = IOStorage;"
++    "     'IOPropertyMatch' = { 'Whole' = Yes; };"
++    "     'IOProbeScore'    = 4000:32;"
++    "   },"
++    "   {"
++    "     'IOClass'         = IOMediaBSDClient;"
++    "     'IOProviderClass' = IOMedia;"
++    "     'IOMatchCategory' = IOMediaBSDClient;"
++    "     'IOProbeScore'    = 30000:32;"
++    "   },"
      "   {"
      "     'IOClass'         = IOPanicPlatform;"
      "     'IOProviderClass' = IOPlatformExpertDevice;"
