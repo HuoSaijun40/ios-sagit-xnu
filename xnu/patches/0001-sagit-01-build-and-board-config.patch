@@ -868,7 +868,7 @@ index 78315a2..3562c0a 100644
  #else /* TARGET_OS_IPHONE && !TARGET_OS_SIMULATOR */
  #define APPLE_KEXT_VTABLE_PADDING   1
 diff --git a/makedefs/MakeInc.def b/makedefs/MakeInc.def
-index 79933cc..23bcfad 100644
+index 79933cc..4d53c91 100644
 --- a/makedefs/MakeInc.def
 +++ b/makedefs/MakeInc.def
 @@ -29,7 +29,7 @@ SUPPORTED_ARM64_MACHINE_CONFIGS = NONE
@@ -890,7 +890,7 @@ index 79933cc..23bcfad 100644
 +# all of those, which produced 2253 LDADD/LDEOR/... instructions and an
 +# "Undefined kernel instruction" panic on the phone. -mcpu=generic+crypto pins
 +# the feature set to exactly what the SoC has.
-+MACHINE_FLAGS_ARM64_SAGIT = -DARM64_BOARD_CONFIG_SAGIT                -mcpu=generic+crypto
++MACHINE_FLAGS_ARM64_SAGIT = -DARM64_BOARD_CONFIG_SAGIT                -mcpu=generic+crypto                             -DSAGIT_STORAGE_NO_PM=1
  
  
  #
