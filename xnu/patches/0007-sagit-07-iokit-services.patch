@@ -26815,10 +26815,10 @@ index d74c063..84086c0 100644
  	}
 diff --git a/iokit/Kernel/arm/SagitUFSStorage.cpp b/iokit/Kernel/arm/SagitUFSStorage.cpp
 new file mode 100644
-index 0000000..78e0fef
+index 0000000..8d629c7
 --- /dev/null
 +++ b/iokit/Kernel/arm/SagitUFSStorage.cpp
-@@ -0,0 +1,828 @@
+@@ -0,0 +1,848 @@
 +/*
 + * IOKit block storage for the internal UFS LUN (sagit).
 + *
@@ -26912,6 +26912,11 @@ index 0000000..78e0fef
 +static unsigned sagit_st_guid_media;
 +static unsigned sagit_st_apfs_media;
 +static unsigned sagit_st_other_media;   /* content present but neither */
++/* Media whose "Content Hint" is the APFS partition type GUID.  That is the
++ * property com.apple.filesystems.apfs matches on -- its personality wants
++ * Content Hint = 7C3457EF-0000-11AA-AA11-00306543ECAC, not Content =
++ * Apple_APFS, which appears nowhere in the prelinked kernelcache. */
++static unsigned sagit_st_apfs_hint;
 +static unsigned sagit_st_named_media;   /* nodes whose Content was non-null */
 +static unsigned sagit_st_depth4_media;  /* partitions: children of the scheme */
 +
@@ -26951,7 +26956,7 @@ index 0000000..78e0fef
 +	snprintf(line, sizeof(line),
 +	    " [ST start=%d dev=%d drv=%u sch=%u blk=%u raw=%u mbr=%04x gpt=%08x"
 +	    " g4k=%08x pt0=%08x sectors=%llu media=%u depth=%u"
-+	    " nc=%u p4=%u gp=%u ap=%u ot=%u]",
++	    " nc=%u p4=%u gp=%u ap=%u ot=%u ah=%u]",
 +	    sagit_st_started, sagit_storage_device != NULL ? 1 : 0,
 +	    sagit_st_driver_state, sagit_st_scheme_state,
 +	    sagit_st_block_size,
@@ -26959,7 +26964,8 @@ index 0000000..78e0fef
 +	    sagit_st_gpt4k_sig, sagit_st_part0_type,
 +	    sagit_st_sectors, sagit_st_media_count, sagit_st_depth_max,
 +	    sagit_st_named_media, sagit_st_depth4_media,
-+	    sagit_st_guid_media, sagit_st_apfs_media, sagit_st_other_media);
++	    sagit_st_guid_media, sagit_st_apfs_media, sagit_st_other_media,
++	    sagit_st_apfs_hint);
 +	return line;
 +}
 +
@@ -27612,6 +27618,20 @@ index 0000000..78e0fef
 +				sagit_st_guid_media++;
 +			} else {
 +				sagit_st_other_media++;
++			}
++		}
++		{
++			OSString *hint = OSDynamicCast(OSString,
++			    child->getProperty("Content Hint"));
++
++			if (hint != NULL) {
++				const char *h = hint->getCStringNoCopy();
++
++				if (h != NULL && h[0] == '7' && h[1] == 'C' &&
++				    h[2] == '3' && h[3] == '4' && h[4] == '5' &&
++				    h[5] == '7' && h[6] == 'E' && h[7] == 'F') {
++					sagit_st_apfs_hint++;
++				}
 +			}
 +		}
 +		if ((unsigned)depth > sagit_st_depth_max) {
