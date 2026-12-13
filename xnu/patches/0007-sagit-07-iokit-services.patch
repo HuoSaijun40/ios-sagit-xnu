@@ -26815,10 +26815,10 @@ index d74c063..84086c0 100644
  	}
 diff --git a/iokit/Kernel/arm/SagitUFSStorage.cpp b/iokit/Kernel/arm/SagitUFSStorage.cpp
 new file mode 100644
-index 0000000..b47b37c
+index 0000000..1fc73be
 --- /dev/null
 +++ b/iokit/Kernel/arm/SagitUFSStorage.cpp
-@@ -0,0 +1,546 @@
+@@ -0,0 +1,559 @@
 +/*
 + * IOKit block storage for the internal UFS LUN (sagit).
 + *
@@ -27292,6 +27292,19 @@ index 0000000..b47b37c
 +		printf("SAGIT ST: attach failed\n");
 +		device->release();
 +		return ENXIO;
++	}
++	/*
++	 * Start it by hand.  Publishing from bsd_init means the platform expert
++	 * finished starting long ago, so nothing walks down the tree any more to
++	 * start this service -- which is exactly what [ST start=0 dev=1 media=0]
++	 * reported.  IOBlockStorageDriver only claims a started device, so without
++	 * this the media tree stays empty and every filesystem gets ENOENT.
++	 */
++	if (device->start(platform)) {
++		sagit_st_log_append("ST publish: device started\n");
++	} else {
++		printf("SAGIT ST: device start failed\n");
++		sagit_st_log_append("ST publish: device start FAILED\n");
 +	}
 +	device->registerService();
 +	sagit_storage_device = device;
