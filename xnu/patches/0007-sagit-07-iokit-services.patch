@@ -26815,10 +26815,10 @@ index d74c063..84086c0 100644
  	}
 diff --git a/iokit/Kernel/arm/SagitUFSStorage.cpp b/iokit/Kernel/arm/SagitUFSStorage.cpp
 new file mode 100644
-index 0000000..be6f8df
+index 0000000..86aefe5
 --- /dev/null
 +++ b/iokit/Kernel/arm/SagitUFSStorage.cpp
-@@ -0,0 +1,709 @@
+@@ -0,0 +1,744 @@
 +/*
 + * IOKit block storage for the internal UFS LUN (sagit).
 + *
@@ -26899,6 +26899,12 @@ index 0000000..be6f8df
 +static unsigned sagit_st_driver_state;
 +/* 0 = not tried, 1 = published, 2 = no GPT, 3 = start false, 4 = init/attach failed */
 +static unsigned sagit_st_scheme_state;
++/* Raw evidence, straight off the disk, so the panic string says whether the
++ * data is wrong or only the path that reads it: MBR signature at 510 and the
++ * GPT header signature at 512.  Expected: 55aa and 20494645 ("EFI " LE). */
++static unsigned sagit_st_mbr_sig;
++static unsigned sagit_st_gpt_sig;
++static unsigned sagit_st_raw_status;
 +
 +static SagitUFSBlockDevice *sagit_storage_device;
 +
@@ -26934,9 +26940,11 @@ index 0000000..be6f8df
 +	static char line[192];
 +
 +	snprintf(line, sizeof(line),
-+	    " [ST start=%d dev=%d drv=%u sch=%u sectors=%llu media=%u depth=%u]",
++	    " [ST start=%d dev=%d drv=%u sch=%u raw=%u mbr=%04x gpt=%08x"
++	    " sectors=%llu media=%u depth=%u]",
 +	    sagit_st_started, sagit_storage_device != NULL ? 1 : 0,
 +	    sagit_st_driver_state, sagit_st_scheme_state,
++	    sagit_st_raw_status, sagit_st_mbr_sig, sagit_st_gpt_sig,
 +	    sagit_st_sectors, sagit_st_media_count, sagit_st_depth_max);
 +	return line;
 +}
@@ -27273,6 +27281,32 @@ index 0000000..be6f8df
 + * instantiated by hand for the same reason.  So walk down from the device to
 + * the first IOMedia and hand it to the partition scheme directly.
 + */
++/*
++ * Read the two sectors the GPT scan depends on, through the raw driver, and
++ * keep the signatures.  If these are right and sch is still 2, the bytes on
++ * disk are fine and the IOKit read path is what fails; if they are wrong, the
++ * UFS read itself is returning something else.
++ */
++static void
++sagit_storage_sample_boot_sector(void)
++{
++	uint8_t *bounce = sagit_storage_bounce;
++	int status;
++
++	status = sagit_ufs_lun_read(0, bounce, 1024);
++	sagit_st_raw_status = (unsigned)status;
++	if (status != 0) {
++		sagit_st_mbr_sig = 0xdead;
++		sagit_st_gpt_sig = 0xdeadbeef;
++		return;
++	}
++	sagit_st_mbr_sig = (unsigned)bounce[510] | ((unsigned)bounce[511] << 8);
++	sagit_st_gpt_sig = (unsigned)bounce[512] |
++	    ((unsigned)bounce[513] << 8) |
++	    ((unsigned)bounce[514] << 16) |
++	    ((unsigned)bounce[515] << 24);
++}
++
 +static IOMedia *
 +sagit_storage_find_media(IOService *service, int depth)
 +{
@@ -27457,6 +27491,7 @@ index 0000000..be6f8df
 +	 * whole-disk IOMedia (depth 2), no Apple_APFS media ever appears, and
 +	 * apfs can only answer ENOENT.
 +	 */
++	sagit_storage_sample_boot_sector();
 +	sagit_storage_start_scheme(sagit_storage_find_media(device, 1));
 +	return 0;
 +}
