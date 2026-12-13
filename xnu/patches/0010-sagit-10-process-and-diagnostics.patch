@@ -123,7 +123,7 @@ index c64e636..8766f1b 100644
  			break;
  		case 3:
 diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
-index 4df41ba..e6640e6 100644
+index 4df41ba..e9a70da 100644
 --- a/bsd/kern/bsd_init.c
 +++ b/bsd/kern/bsd_init.c
 @@ -148,6 +148,17 @@
@@ -426,7 +426,7 @@ index 4df41ba..e6640e6 100644
  
  		bsd_init_kprintf("vfs_mountroot\n");
 -		if (0 == (err = vfs_mountroot())) {
-+#if defined(SAGIT) && defined(SAGIT_UFS_STORAGE)
++#if defined(SAGIT)
 +		/*
 +		 * Report how far the IOKit storage stack got before asking any
 +		 * filesystem to own /: with rd=uuid the root device comes from the
