@@ -26815,10 +26815,10 @@ index d74c063..84086c0 100644
  	}
 diff --git a/iokit/Kernel/arm/SagitUFSStorage.cpp b/iokit/Kernel/arm/SagitUFSStorage.cpp
 new file mode 100644
-index 0000000..a73d792
+index 0000000..78e0fef
 --- /dev/null
 +++ b/iokit/Kernel/arm/SagitUFSStorage.cpp
-@@ -0,0 +1,788 @@
+@@ -0,0 +1,828 @@
 +/*
 + * IOKit block storage for the internal UFS LUN (sagit).
 + *
@@ -26905,11 +26905,15 @@ index 0000000..a73d792
 +static unsigned sagit_st_mbr_sig;
 +static unsigned sagit_st_gpt_sig;
 +static unsigned sagit_st_gpt4k_sig;
++static unsigned sagit_st_part0_type;
 +static unsigned sagit_st_raw_status;
 +static unsigned sagit_st_block_size;
 +/* Media by Content, which is what actually decides whether apfs can attach. */
 +static unsigned sagit_st_guid_media;
 +static unsigned sagit_st_apfs_media;
++static unsigned sagit_st_other_media;   /* content present but neither */
++static unsigned sagit_st_named_media;   /* nodes whose Content was non-null */
++static unsigned sagit_st_depth4_media;  /* partitions: children of the scheme */
 +
 +static SagitUFSBlockDevice *sagit_storage_device;
 +
@@ -26942,18 +26946,20 @@ index 0000000..a73d792
 +extern "C" const char *
 +sagit_storage_summary(void)
 +{
-+	static char line[192];
++	static char line[256];
 +
 +	snprintf(line, sizeof(line),
 +	    " [ST start=%d dev=%d drv=%u sch=%u blk=%u raw=%u mbr=%04x gpt=%08x"
-+	    " g4k=%08x sectors=%llu media=%u depth=%u gp=%u ap=%u]",
++	    " g4k=%08x pt0=%08x sectors=%llu media=%u depth=%u"
++	    " nc=%u p4=%u gp=%u ap=%u ot=%u]",
 +	    sagit_st_started, sagit_storage_device != NULL ? 1 : 0,
 +	    sagit_st_driver_state, sagit_st_scheme_state,
 +	    sagit_st_block_size,
 +	    sagit_st_raw_status, sagit_st_mbr_sig, sagit_st_gpt_sig,
-+	    sagit_st_gpt4k_sig,
++	    sagit_st_gpt4k_sig, sagit_st_part0_type,
 +	    sagit_st_sectors, sagit_st_media_count, sagit_st_depth_max,
-+	    sagit_st_guid_media, sagit_st_apfs_media);
++	    sagit_st_named_media, sagit_st_depth4_media,
++	    sagit_st_guid_media, sagit_st_apfs_media, sagit_st_other_media);
 +	return line;
 +}
 +
@@ -27336,6 +27342,24 @@ index 0000000..a73d792
 +	} else {
 +		sagit_st_gpt4k_sig = (unsigned)status;
 +	}
++
++	/*
++	 * First partition's type GUID, straight from the entry array.  On a 4K
++	 * disk the header is at 4096 and the entries follow at 8192.  The first
++	 * three GUID fields are stored little-endian, so Apple_APFS
++	 * (7C3457EF-...-00306543ECAC) starts with bytes EF 57 34 7C and reads back
++	 * as 7c3457ef.  This says whether the partition is APFS on disk without
++	 * depending on IOKit having named it.
++	 */
++	status = sagit_ufs_lun_read(8192, bounce, 16);
++	if (status == 0) {
++		sagit_st_part0_type = (unsigned)bounce[0] |
++		    ((unsigned)bounce[1] << 8) |
++		    ((unsigned)bounce[2] << 16) |
++		    ((unsigned)bounce[3] << 24);
++	} else {
++		sagit_st_part0_type = (unsigned)status;
++	}
 +}
 +
 +static IOMedia *
@@ -27567,11 +27591,27 @@ index 0000000..a73d792
 +		    child->getMetaClass()->getClassName(),
 +		    name ? name->getCStringNoCopy() : "-");
 +		sagit_st_media_count++;
++		if (depth == 4) {
++			sagit_st_depth4_media++;
++		}
 +		if (name != NULL) {
-+			if (name->isEqualTo("GUID_partition_scheme")) {
-+				sagit_st_guid_media++;
-+			} else if (name->isEqualTo("Apple_APFS")) {
++			/*
++			 * Compare by hand.  isEqualTo() has several overloads and a
++			 * silent wrong pick would read as "no such content" rather than
++			 * as a compiler error -- which is indistinguishable from the
++			 * answer we are looking for.
++			 */
++			const char *c = name->getCStringNoCopy();
++
++			sagit_st_named_media++;
++			if (c != NULL && c[0] == 'A' && c[1] == 'p' && c[2] == 'p' &&
++			    c[3] == 'l' && c[4] == 'e') {
 +				sagit_st_apfs_media++;
++			} else if (c != NULL && c[0] == 'G' && c[1] == 'U' &&
++			    c[2] == 'I' && c[3] == 'D') {
++				sagit_st_guid_media++;
++			} else {
++				sagit_st_other_media++;
 +			}
 +		}
 +		if ((unsigned)depth > sagit_st_depth_max) {
