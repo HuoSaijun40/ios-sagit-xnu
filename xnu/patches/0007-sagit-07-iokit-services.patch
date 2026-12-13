@@ -26815,10 +26815,10 @@ index d74c063..84086c0 100644
  	}
 diff --git a/iokit/Kernel/arm/SagitUFSStorage.cpp b/iokit/Kernel/arm/SagitUFSStorage.cpp
 new file mode 100644
-index 0000000..1fc73be
+index 0000000..a102bcc
 --- /dev/null
 +++ b/iokit/Kernel/arm/SagitUFSStorage.cpp
-@@ -0,0 +1,559 @@
+@@ -0,0 +1,610 @@
 +/*
 + * IOKit block storage for the internal UFS LUN (sagit).
 + *
@@ -26853,6 +26853,7 @@ index 0000000..1fc73be
 +#include <IOKit/IOService.h>
 +#include <IOKit/IOKitKeys.h>
 +#include <IOKit/storage/IOBlockStorageDevice.h>
++#include <IOKit/storage/IOBlockStorageDriver.h>
 +/*
 + * No IOStorage*Characteristics.h here: those two headers include
 + * <TargetConditionals.h>, which the kernel build does not have (xnu guards
@@ -26892,6 +26893,8 @@ index 0000000..1fc73be
 +static int sagit_st_started;
 +static unsigned sagit_st_media_count;
 +static unsigned sagit_st_depth_max;
++/* 0 = not tried, 1 = started, 2 = start() false, 3 = attach() false, 4 = init() false */
++static unsigned sagit_st_driver_state;
 +
 +static SagitUFSBlockDevice *sagit_storage_device;
 +
@@ -26926,8 +26929,10 @@ index 0000000..1fc73be
 +{
 +	static char line[192];
 +
-+	snprintf(line, sizeof(line), " [ST start=%d dev=%d sectors=%llu media=%u depth=%u]",
++	snprintf(line, sizeof(line),
++	    " [ST start=%d dev=%d drv=%u sectors=%llu media=%u depth=%u]",
 +	    sagit_st_started, sagit_storage_device != NULL ? 1 : 0,
++	    sagit_st_driver_state,
 +	    sagit_st_sectors, sagit_st_media_count, sagit_st_depth_max);
 +	return line;
 +}
@@ -27308,6 +27313,52 @@ index 0000000..1fc73be
 +	}
 +	device->registerService();
 +	sagit_storage_device = device;
++
++	/*
++	 * The IOBlockStorageDriver personality is in gIOKernelConfigTables, but
++	 * matching a service that was registered long after the boot-time walk is
++	 * not something this port has ever confirmed.  Media has stayed at zero
++	 * two rounds running, and media==0 cannot tell "no driver was created"
++	 * from "a driver attached and then failed to start".  So instantiate it
++	 * here, where each return value can be recorded and printed in the panic
++	 * string.  If matching did create one already, the child iterator below
++	 * sees it and this block is skipped.
++	 */
++	{
++		OSIterator *kids = device->getChildIterator(gIOServicePlane);
++		bool haveChild = false;
++
++		if (kids != NULL) {
++			haveChild = kids->getNextObject() != NULL;
++			kids->release();
++		}
++		if (haveChild) {
++			sagit_st_log_append("ST publish: driver matched by itself\n");
++		} else {
++			IOBlockStorageDriver *driver = new IOBlockStorageDriver;
++
++			if (driver == NULL) {
++				sagit_st_driver_state = 4;
++				sagit_st_log_append("ST publish: no memory for driver\n");
++			} else if (!driver->init()) {
++				sagit_st_driver_state = 4;
++				sagit_st_log_append("ST publish: driver init failed\n");
++				driver->release();
++			} else if (!driver->attach(device)) {
++				sagit_st_driver_state = 3;
++				sagit_st_log_append("ST publish: driver attach failed\n");
++				driver->release();
++			} else if (!driver->start(device)) {
++				sagit_st_driver_state = 2;
++				sagit_st_log_append("ST publish: driver start failed\n");
++				driver->detach(device);
++				driver->release();
++			} else {
++				sagit_st_driver_state = 1;
++				sagit_st_log_append("ST publish: driver started\n");
++			}
++		}
++	}
 +	return 0;
 +}
 +
