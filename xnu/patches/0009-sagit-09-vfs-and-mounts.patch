@@ -451,7 +451,7 @@ index d047621..f3e1dac 100644
  	if (dq->dq_id == 0) {
  		dq->dq_flags &= ~DQ_MOD;
 diff --git a/bsd/vfs/vfs_subr.c b/bsd/vfs/vfs_subr.c
-index f64d8c6..d24c75c 100644
+index f64d8c6..bd7b4cb 100644
 --- a/bsd/vfs/vfs_subr.c
 +++ b/bsd/vfs/vfs_subr.c
 @@ -149,6 +149,9 @@
@@ -693,7 +693,7 @@ index f64d8c6..d24c75c 100644
  			KDBG_RELEASE(DBG_MOUNTROOT | DBG_FUNC_END, 0, 3);
  			return 0;
  		}
-@@ -1394,6 +1560,29 @@ fail:
+@@ -1394,6 +1560,19 @@ fail:
  			printf("%s_mountroot failed: %d\n", vfsp->vfc_name, error);
  		}
  	}
@@ -704,17 +704,7 @@ index f64d8c6..d24c75c 100644
 +
 +		PE_parse_boot_argn("sagitstop", &stop, sizeof(stop));
 +		if (stop == 6) {
-+			/*
-+			 * The storage transcript goes through printf first, then the
-+			 * one-line digest rides in the panic string itself -- that is the
-+			 * part a photo of the panic screen always captures.
-+			 */
-+			extern void sagit_storage_panic_report(void);
-+			extern const char *sagit_storage_summary(void);
-+			const char *st_summary = sagit_storage_summary();
-+
-+			sagit_storage_panic_report();
-+			panic("SAGIT FS[6]: none mounted /:%s%s", tried, st_summary);
++			panic("SAGIT FS[6]: none mounted /:%s", tried);
 +		}
 +	}
 +#endif
@@ -723,7 +713,7 @@ index f64d8c6..d24c75c 100644
  	KDBG_RELEASE(DBG_MOUNTROOT | DBG_FUNC_END, error ? error : ENODEV, 4);
  	return ENODEV;
  }
-@@ -1944,6 +2133,25 @@ vfs_getvfs(fsid_t *fsid)
+@@ -1944,6 +2123,25 @@ vfs_getvfs(fsid_t *fsid)
  	return mount_list_lookupby_fsid(fsid, 0, 0);
  }
  
@@ -749,7 +739,7 @@ index f64d8c6..d24c75c 100644
  static struct mount *
  vfs_getvfs_locked(fsid_t *fsid)
  {
-@@ -10995,7 +11203,7 @@ rmdir_remove_orphaned_appleDouble(vnode_t vp, vfs_context_t ctx, int * restart_f
+@@ -10995,7 +11193,7 @@ rmdir_remove_orphaned_appleDouble(vnode_t vp, vfs_context_t ctx, int * restart_f
  	uio_t auio = NULL;
  	int eofflag, siz = UIO_BUFF_SIZE, alloc_size = 0, nentries = 0;
  	int open_flag = 0, full_erase_flag = 0;
