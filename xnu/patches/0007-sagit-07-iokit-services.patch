@@ -26815,10 +26815,10 @@ index d74c063..84086c0 100644
  	}
 diff --git a/iokit/Kernel/arm/SagitUFSStorage.cpp b/iokit/Kernel/arm/SagitUFSStorage.cpp
 new file mode 100644
-index 0000000..a102bcc
+index 0000000..be6f8df
 --- /dev/null
 +++ b/iokit/Kernel/arm/SagitUFSStorage.cpp
-@@ -0,0 +1,610 @@
+@@ -0,0 +1,709 @@
 +/*
 + * IOKit block storage for the internal UFS LUN (sagit).
 + *
@@ -26854,6 +26854,8 @@ index 0000000..a102bcc
 +#include <IOKit/IOKitKeys.h>
 +#include <IOKit/storage/IOBlockStorageDevice.h>
 +#include <IOKit/storage/IOBlockStorageDriver.h>
++#include <IOKit/storage/IOGUIDPartitionScheme.h>
++#include <IOKit/storage/IOMedia.h>
 +/*
 + * No IOStorage*Characteristics.h here: those two headers include
 + * <TargetConditionals.h>, which the kernel build does not have (xnu guards
@@ -26895,6 +26897,8 @@ index 0000000..a102bcc
 +static unsigned sagit_st_depth_max;
 +/* 0 = not tried, 1 = started, 2 = start() false, 3 = attach() false, 4 = init() false */
 +static unsigned sagit_st_driver_state;
++/* 0 = not tried, 1 = published, 2 = no GPT, 3 = start false, 4 = init/attach failed */
++static unsigned sagit_st_scheme_state;
 +
 +static SagitUFSBlockDevice *sagit_storage_device;
 +
@@ -26930,9 +26934,9 @@ index 0000000..a102bcc
 +	static char line[192];
 +
 +	snprintf(line, sizeof(line),
-+	    " [ST start=%d dev=%d drv=%u sectors=%llu media=%u depth=%u]",
++	    " [ST start=%d dev=%d drv=%u sch=%u sectors=%llu media=%u depth=%u]",
 +	    sagit_st_started, sagit_storage_device != NULL ? 1 : 0,
-+	    sagit_st_driver_state,
++	    sagit_st_driver_state, sagit_st_scheme_state,
 +	    sagit_st_sectors, sagit_st_media_count, sagit_st_depth_max);
 +	return line;
 +}
@@ -27263,6 +27267,95 @@ index 0000000..a102bcc
 +	return sagit_storage_start(sagit_storage_platform);
 +}
 +
++/*
++ * The driver does not expose its media object, and the scheme personality does
++ * not match a media that appeared this late either -- the driver had to be
++ * instantiated by hand for the same reason.  So walk down from the device to
++ * the first IOMedia and hand it to the partition scheme directly.
++ */
++static IOMedia *
++sagit_storage_find_media(IOService *service, int depth)
++{
++	OSIterator *iterator;
++	OSObject *object;
++
++	if (service == NULL || depth > 3) {
++		return NULL;
++	}
++	iterator = service->getChildIterator(gIOServicePlane);
++	if (iterator == NULL) {
++		return NULL;
++	}
++	while ((object = iterator->getNextObject()) != NULL) {
++		IOService *child = OSDynamicCast(IOService, object);
++		IOMedia *media;
++
++		if (child == NULL) {
++			continue;
++		}
++		media = OSDynamicCast(IOMedia, child);
++		if (media != NULL) {
++			iterator->release();
++			return media;
++		}
++		media = sagit_storage_find_media(child, depth + 1);
++		if (media != NULL) {
++			iterator->release();
++			return media;
++		}
++	}
++	iterator->release();
++	return NULL;
++}
++
++/*
++ * Parse the GPT ourselves: probe() is what scans the media and fills the
++ * partition list, start() only publishes what probe() found.  Matching does
++ * both for a media that appeared at boot; nothing does it for ours.
++ */
++static void
++sagit_storage_start_scheme(IOMedia *media)
++{
++	IOGUIDPartitionScheme *scheme;
++	SInt32 score = 0;
++
++	if (media == NULL) {
++		sagit_st_scheme_state = 4;
++		sagit_st_log_append("ST scheme: no media to scan\n");
++		return;
++	}
++	scheme = new IOGUIDPartitionScheme;
++	if (scheme == NULL) {
++		sagit_st_scheme_state = 4;
++		sagit_st_log_append("ST scheme: no memory\n");
++		return;
++	}
++	if (!scheme->init()) {
++		sagit_st_scheme_state = 4;
++		sagit_st_log_append("ST scheme: init failed\n");
++		scheme->release();
++		return;
++	}
++	if (!scheme->attach(media)) {
++		sagit_st_scheme_state = 4;
++		sagit_st_log_append("ST scheme: attach failed\n");
++		scheme->release();
++		return;
++	}
++	if (scheme->probe(media, &score) == NULL) {
++		sagit_st_scheme_state = 2;
++		sagit_st_log_append("ST scheme: no GPT (score %d)\n", (int)score);
++		return;
++	}
++	if (!scheme->start(media)) {
++		sagit_st_scheme_state = 3;
++		sagit_st_log_append("ST scheme: start failed\n");
++		return;
++	}
++	sagit_st_scheme_state = 1;
++	sagit_st_log_append("ST scheme: published (score %d)\n", (int)score);
++}
++
 +extern "C" int
 +sagit_storage_start(IOService *platform)
 +{
@@ -27359,6 +27452,12 @@ index 0000000..a102bcc
 +			}
 +		}
 +	}
++	/*
++	 * Now parse the partition map.  Without this the tree stops at the
++	 * whole-disk IOMedia (depth 2), no Apple_APFS media ever appears, and
++	 * apfs can only answer ENOENT.
++	 */
++	sagit_storage_start_scheme(sagit_storage_find_media(device, 1));
 +	return 0;
 +}
 +
