@@ -26815,10 +26815,10 @@ index d74c063..84086c0 100644
  	}
 diff --git a/iokit/Kernel/arm/SagitUFSStorage.cpp b/iokit/Kernel/arm/SagitUFSStorage.cpp
 new file mode 100644
-index 0000000..18fa4f5
+index 0000000..eb892f8
 --- /dev/null
 +++ b/iokit/Kernel/arm/SagitUFSStorage.cpp
-@@ -0,0 +1,1008 @@
+@@ -0,0 +1,1027 @@
 +/*
 + * IOKit block storage for the internal UFS LUN (sagit).
 + *
@@ -27522,12 +27522,31 @@ index 0000000..18fa4f5
 +				break;
 +			}
 +		}
-+		if (!match) {
-+			continue;
-+		}
 +		start = sagit_gpt_u64(entry + 32);
 +		end   = sagit_gpt_u64(entry + 40);
 +		if (end <= start) {
++			continue;
++		}
++		if (!match) {
++			/*
++			 * A partition can hold an APFS container without being marked as
++			 * one.  Writing the image into an existing partition (userdata,
++			 * say) leaves the GPT entry with its old type, and no partition
++			 * table surgery is needed if the container is recognised by its
++			 * own magic instead.  APFS puts NXSB at offset 32 of the first
++			 * block, so this also proves the entry really is a container and
++			 * not just something claiming to be.
++			 */
++			uint8_t probe[64];
++
++			if (sagit_ufs_lun_read(start * 4096, probe, sizeof(probe)) == 0 &&
++			    probe[32] == 'N' && probe[33] == 'X' &&
++			    probe[34] == 'S' && probe[35] == 'B') {
++				match = true;
++				sagit_st_apfs_stage = 6;	/* found by magic, not by type */
++			}
++		}
++		if (!match) {
 +			continue;
 +		}
 +		base = start * 4096;
