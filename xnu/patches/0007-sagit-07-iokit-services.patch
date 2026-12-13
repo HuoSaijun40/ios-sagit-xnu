@@ -29731,10 +29731,10 @@ index 0000000..83ddb66
 +#endif /* SAGIT */
 +#endif /* _SWEET_SURFACE_H */
 diff --git a/iokit/KernelConfigTables.cpp b/iokit/KernelConfigTables.cpp
-index 2b14eda..f9fa985 100644
+index 2b14eda..0c9a74a 100644
 --- a/iokit/KernelConfigTables.cpp
 +++ b/iokit/KernelConfigTables.cpp
-@@ -34,6 +34,54 @@
+@@ -34,6 +34,40 @@
  
  const char * gIOKernelConfigTables =
      "("
@@ -29770,20 +29770,6 @@ index 2b14eda..f9fa985 100644
 +    "     'IOClass'         = IOCoreSurfaceRoot;"
 +    "     'IOProviderClass' = IOResources;"
 +    "     'IOMatchCategory' = IOCoreSurfaceRoot;"
-+    "   },"
-+    /*
-+     * IOStorageFamily used to bring these matches in from its kext Info.plist.
-+     * The family is compiled into the kernel now (no kext, no plist), so the
-+     * personalities that make IOBlockStorageDriver claim an
-+     * IOBlockStorageDevice -- and that turn media into /dev nodes -- have to
-+     * live here.  v267 registers only the driver match while we bisect which
-+     * one the boot panic comes from.
-+     */
-+    "   {"
-+    "     'IOClass'         = IOBlockStorageDriver;"
-+    "     'IOProviderClass' = IOBlockStorageDevice;"
-+    "     'IOPropertyMatch' = { 'device-type' = 'Generic'; };"
-+    "     'IOProbeScore'    = 10000:32;"
 +    "   },"
 +#endif
      "   {"
