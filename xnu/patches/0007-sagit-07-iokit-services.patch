@@ -26815,10 +26815,10 @@ index d74c063..84086c0 100644
  	}
 diff --git a/iokit/Kernel/arm/SagitUFSStorage.cpp b/iokit/Kernel/arm/SagitUFSStorage.cpp
 new file mode 100644
-index 0000000..11891e7
+index 0000000..3c03b2b
 --- /dev/null
 +++ b/iokit/Kernel/arm/SagitUFSStorage.cpp
-@@ -0,0 +1,1056 @@
+@@ -0,0 +1,1054 @@
 +/*
 + * IOKit block storage for the internal UFS LUN (sagit).
 + *
@@ -27579,7 +27579,6 @@ index 0000000..11891e7
 +		}
 +		partition->registerService();
 +		{
-+			extern OSPtr<IOCatalogue> gIOCatalogue;
 +			SInt32 generation = 0;
 +			OSPtr<OSOrderedSet> matches =
 +			    gIOCatalogue->findDrivers(partition, &generation);
@@ -27748,7 +27747,6 @@ index 0000000..11891e7
 +		sagit_storage_start_scheme(whole);
 +		sagit_storage_publish_apfs(whole);
 +		if (whole != NULL) {
-+			extern OSPtr<IOCatalogue> gIOCatalogue;
 +			SInt32 generation = 0;
 +			OSPtr<OSOrderedSet> matches =
 +			    gIOCatalogue->findDrivers(whole, &generation);
