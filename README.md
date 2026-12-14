@@ -1,203 +1,211 @@
-# ios-sweet
+# ios-sagit-xnu
 
-**Apple's iOS 16 running on a Redmi Note 10 Pro.**
+**Apple's iOS 16 kernel on a Xiaomi Mi 6.**
 
-This project ports Apple's open-source XNU kernel (xnu-8796, the iOS 16 generation) to the Xiaomi Redmi Note 10 Pro (`sweet`, Qualcomm SM7150 / Snapdragon 732G). On top of it runs the **unmodified iOS 16.7.16 (20H392) userland of the iPhone X**: launchd, the system daemons, backboardd, SpringBoard and the stock apps.
+This project ports Apple's open-source XNU kernel (`xnu-8796.141.3`, the iOS 16
+generation) to the Xiaomi Mi 6 (`sagit`, Qualcomm MSM8998 / Snapdragon 835),
+with the goal of running the **iPhone X userland** on top of it.
 
-As of **2026-10-18** the phone boots to the **iOS home screen**. You can unlock it, open Settings, pull down Control Center and the notification center, and use the touchscreen and the hardware buttons. Rendering runs entirely on the CPU; there is no GPU driver.
+As of **2026-12-14** the kernel boots, brings up its own UFS driver, parses the
+Android GPT and publishes the disk as IOKit media. The iOS root filesystem is an
+APFS container inside the existing `userdata` partition; the container is
+written and detected, but `apfs` does not attach to it yet, so **no iOS userland
+runs so far**.
 
-> Experimental bring-up, not a usable phone OS. Many things are missing or stubbed (see below), and Apple's security model is mostly switched off. It installs into the `userdata` partition and so **erases Android's user data**.
+> Experimental bring-up, not a usable phone OS. It installs into `userdata` and
+> so **erases Android's user data**. Bootloaders, recovery, modem, persist and
+> their calibration data are never touched.
 
 ## What works
 
 | Area | State |
 | --- | --- |
-| Boot | Stock Xiaomi bootloader → `fastboot boot` of our shim → XNU. Nothing is flashed to the boot partitions |
-| CPU | 6 of the 8 cores (the six Cortex-A55s) via PSCI, 16K pages, GICv3 interrupts, timers |
-| Memory | About 3.95 GiB of the upper DDR bank |
-| Storage | Own UFS host driver; the iOS root is a journaled HFS+ volume in `userdata`, read/write |
-| iOS userland | Real iPhone X 16.7.16 root filesystem and shared cache; launchd and the system daemons run |
-| Display | Kernel IOSurface + IOMobileFramebuffer (`AppleCLCD`) services; CoreAnimation renders in software; frames are copied into the bootloader's framebuffer. Presented to iOS as an iPhone X panel (1125×2436) |
-| GUI | backboardd, SpringBoard, lock screen, home screen, Control Center, notification center, Settings |
-| Touch | Goodix GT9896 over I²C (GENI), rail enabled through RPMh, delivered as HID digitizer events |
-| Buttons | Power, volume up/down (PMIC through SPMI) as HID consumer keys; lock/wake works |
-| Battery | IOPMPowerSource service (static 100 %, charging icon; real fuel-gauge readout prepared) |
-| Device identity | iPhone X (`iPhone10,3` / `D22AP`): no Home button, gesture UI |
-| Activation | Native "Hactivation" path of mobileactivationd, chosen through device-tree security status. No Apple servers involved |
+| Boot | Stock Xiaomi bootloader → `fastboot boot` of our shim → XNU. Nothing is written to the boot partitions |
+| Console | Kernel framebuffer console; panics are drawn to the panel and also kept in the panic string |
+| CPU | SMP bring-up in progress (`cpus=2` in the current image) |
+| Memory | The clean upper DDR bank only: `0x100000000` + `0xbd8c0000`, 2.962 GiB |
+| Storage | Own UFS host driver, **4 KiB native blocks**, MBR + GPT parsed, 18 partition media published (`IOMedia` / `IOGUIDPartitionScheme`) |
+| APFS | 6.9 GiB container built from the iOS 16.5 (20F66) `FileSystem` DMG, written at the start of `userdata`, recognised by its `NXSB` magic |
+| iOS userland | Not yet — `apfs` never attaches to the container media (see below) |
 
 ## What does not work (yet)
 
-- **Navigation:** you cannot leave an app (the home gesture and AssistiveTouch Home do nothing yet).
-- **No Wi-Fi, Bluetooth, cellular, audio, camera, sensors, GPS or SEP / Face ID.** Daemons for them start and fail or keep relaunching.
-- **No GPU.** Everything is drawn by the CPU at roughly 20–30 fps. The two Cortex-A76 cores are not used yet.
-- **Few apps.** The image has only what is on the system volume. There is no App Store, no Apple ID, and some Settings pages are empty.
-- **Slow boot:** about 4 minutes on the Apple logo.
-- **Security is off:** permissive code signing (AMFI) and sandbox policies, a stub AppleKeyStore, no data protection. Do not put anything personal on it.
+- **The APFS root does not mount.** The container media is published with the
+  correct `Content Hint`, but the `apfs` kext's personality never claims it.
+  See `NOTES.md` for what has been ruled out.
+- **No Wi-Fi, Bluetooth, cellular, audio, camera, sensors, GPS or SEP.**
+- **No GPU.** Bring-up is CPU-only.
+- **Nothing above the kernel runs**: no `launchd`, no `backboardd`, no SpringBoard.
 
 ## How it boots
 
 ```
 ABL (stock Xiaomi bootloader, unlocked)
-  -> fastboot boot shim-boot.img              (temporary; nothing is flashed to boot)
-     -> shim: own MMU setup, reads the live FDT, loads the payload from the ramdisk
+  -> fastboot boot shim-boot-4k-vNNN.img        (temporary; nothing is flashed)
+     -> shim: own MMU setup, reads the live FDT, loads the payload
         -> XNU Mach-O + generated Apple Device Tree (ADT) + boot-args
-           -> XNU -> UFS driver -> HFS+ root in the userdata partition
-              -> dyld + shared cache -> launchd -> daemons -> backboardd + SpringBoard
+           -> XNU -> UFS driver (4 KiB LBA) -> GPT -> partition media
+              -> APFS container in userdata -> apfs -> launchd  (this step is the open one)
 ```
 
-There is no serial port (the debug UART is wired as SPI on this board). The kernel draws its console into the framebuffer that ABL leaves at `0x9c000000`, and keeps a persistent 4 MiB log ring at the end of `userdata`. You read that log from OrangeFox recovery with `tools/sweet-log-pull.sh`, so you don't have to film the screen.
+The kernel image is a 21,078,016-byte Android boot image whose kernel segment is
+gzip (`1f 8b`) at offset 0, the same shape as the stock one, so ABL accepts it.
 
-## How to do it yourself
+## How to build it
 
-You need a Redmi Note 10 Pro (`sweet`, global or Indian variant, SM7150) with an **unlocked bootloader**, a Linux PC, and a GitHub account for the kernel build. This is the exact path used for the screenshots above; other variants or firmware may need changes. **Everything on `userdata` is lost.** Bootloaders, recovery, modem and persist partitions are never touched.
-
-### 0. Back up the phone
-
-Boot OrangeFox (or any recovery with adb root) temporarily and pull at least `persist`, `modemst1`, `modemst2`, `fsg`, `fsc` and `boot`, `dtbo`, `vbmeta`. They contain per-device calibration data. Keep them off git; `.gitignore` already excludes `backup/`, `dtb/` and `recovery/`.
-
-The shim needs the stock DTB. Unpack your phone's stock `boot.img`:
-
-```sh
-python3 tools/unpack_bootv2.py backup/boot.img dtb/boot_unpacked   # -> dtb/boot_unpacked/dtb
-```
+You need a Mi 6 (`sagit`) with an **unlocked bootloader**, plus a GitHub account
+for the kernel build (public repos get free macOS minutes).
 
 ### 1. Build the kernel
 
-The kernel builds on GitHub's macOS runners with [blacktop/darwin-xnu-build](https://github.com/blacktop/darwin-xnu-build). The workflow fetches xnu-8796, applies `xnu/patches/` in order, and also stages the pinned open-source libpthread, HFS and BearSSL sources it needs. Fork the repo (public repos get free macOS minutes) and run:
+`.github/workflows/xnu.yml` fetches `xnu-8796.141.3` with
+[blacktop/darwin-xnu-build](https://github.com/blacktop/darwin-xnu-build) on a
+macOS 13.5 runner, applies `xnu/patches/` in order, and stages the pinned
+open-source libpthread, HFS and BearSSL sources it needs.
 
 ```sh
-gh workflow run xnu.yml -R YOU/ios-sweet
-gh run download RUN_ID -R YOU/ios-sweet -n xnu-kernel -D xnu/out
+gh workflow run xnu.yml -R YOU/ios-sagit-xnu
+gh run download RUN_ID -R YOU/ios-sagit-xnu -n xnu-kernel -D xnu/out
 ```
 
-To check a patch locally before spending a CI run, `tools/xnu-cc.py` replays the compile commands of a previous CI log for single files.
+`pgrep`-free local checks: `tools/xnu-cc.py` replays single compile commands
+from a previous CI log, which catches most mistakes without spending a CI run.
 
-### 2. Build the iOS root image
+### 2. Build the iOS root (APFS)
 
-Download the iPhone X (iPhone10,3) iOS 16.7.16 (20H392) IPSW from Apple. Then, on Linux, with `apfs-fuse`, `hfsprogs` and sudo:
+The container is built on Linux from the iPhone X iOS 16.5 (20F66) IPSW with the
+patched `apfs-image` tool (`go-apfs-v2` v0.18.0 plus six patches, `apfsprogs`
+plus one):
 
 ```sh
-# OS, SystemOS and AppOS disk images from the IPSW (see BuildManifest.plist for their names)
-tools/mkiosroot.sh OS.dmg SystemOS.dmg AppOS.dmg ios16-root.img 16G
-sudo fsck.hfsplus -fy ios16-root.img
-sudo mount -t hfsplus -o loop,force ios16-root.img /mnt/iosroot
-sudo python3 tools/sweet-root-tweaks.py /mnt/iosroot
-sudo umount /mnt/iosroot
-img2simg ios16-root.img ios16-root.simg
+ipsw extract --dmg fs -o fs/ iPhone10,3,iPhone10,6_16.5_20F66_Restore.ipsw
+apfs-image -source fs/*/096-04088-077.dmg -output ios.apfs -data-free-mib 2048
 ```
 
-`mkiosroot.sh` copies the OS volume and both cryptexes into one case-sensitive journaled HFS+ volume. It adds the dyld cache links, the plain system keybag and the log directories the daemons expect. `sweet-root-tweaks.py` applies the bring-up changes: it skips Setup, seeds the activation state, removes the baseband daemon, disables the watchdogs that kill slow apps and the crash-looping media paths, and so on. The script's header explains each change.
+The result is 7,416,578,048 bytes with these identities, which the boot-args and
+`fstab` have to agree with:
 
-The device tree builder copies `/product` from the real iPhone X device tree, which MobileGestalt needs. Extract it once, without downloading the whole IPSW:
+| Item | UUID |
+| --- | --- |
+| Container | `260DC3BB-2020-4D69-B43A-EC8BD1ED6F70` |
+| System volume (`/`) | `23520FCD-1166-4006-8FB5-CCBF273A27FB` |
+| Data volume (`/private/var`) | `82F64DA2-12E8-4FD9-8525-42D11D24F044` |
+
+### 3. Flash the root and boot
 
 ```sh
-python3 tools/remotezip.py IPSW_URL DeviceTree.d22ap.im4p research/ipsw-x/dt
-ipsw img4 im4p extract research/ipsw-x/dt/Firmware/all_flash/DeviceTree.d22ap.im4p -o research/ipsw-x/d22ap.adt
+fastboot flash userdata ios.apfs     # 6.9 GiB; erases Android user data
+fastboot boot shim-boot-4k-vNNN.img
 ```
 
-### 3. Build the boot image
+The current image's boot-args:
 
-Needs `aarch64-linux-gnu-gcc` and `mkbootimg`.
-
-```sh
-python3 tools/mkadt.py shim/out/sweet.adt --highmem
-python3 tools/mkpayload.py xnu/out/kernel.development.sweet shim/out/sweet.adt shim/out/payload.bin \
-    --cmdline 'debug=0xc serial=3 cpus=6 keepsyms=1 -enable_kprintf_spam -noprogress rd=ufsroot0 unentitled_ios_sim_launch=1 ignition_level=1 wdt_test=no_user_checkin ufsrw=1 rootrw=1 launchd_unsecure_cache=1 wdt=-1 sweetfb_noconsole=1 sweetfb_hz=30'
-shim/build.sh ../shim/out/payload.bin      # -> shim/out/shim-boot.img
 ```
-
-What the less obvious boot-args do:
+debug=0xc serial=3 cpus=2 keepsyms=1 -noprogress wdt=-1
+rd=uuid boot-uuid=23520FCD-1166-4006-8FB5-CCBF273A27FB
+sagit_touch=1 ignition_force_dylib_root=livefs launchd_unsecure_cache=1
+sagitrootfs=apfs
+```
 
 | Boot-arg | Effect |
 | --- | --- |
-| `rd=ufsroot0 ufsrw=1 rootrw=1` | Root on the `userdata` partition, writable |
-| `cpus=6` | Start the six A55 cores; `cpus=1` is the safe fallback |
-| `launchd_unsecure_cache=1` | launchd accepts its job cache without AMFI |
-| `wdt=-1 wdt_test=no_user_checkin` | No hardware watchdog |
-| `sweetfb_noconsole=1` | Stop drawing kernel text over the GUI. It still goes to the persistent log; panics are drawn |
-| `sweetfb_hz=30` | Panel refresh rate of the CPU copy |
-| `sweettouch=0`, `sweetkeys=0` | Disable the touch or button driver |
+| `rd=uuid boot-uuid=…` | Root by APFS volume UUID, instead of a device name |
+| `sagitrootfs=apfs` | Ask for the APFS root rather than HFS |
+| `cpus=2` | Core count; `cpus=1` is the safe fallback |
+| `sagit_touch=1` | One-shot I2C touch probe; every path ends in `panic()`, by design |
+| `sagit_sm=N` | Storage diagnostics: run IOKit matching on 1 = whole-disk media, 2 = APFS media, 3 = the whole tree (see `NOTES.md`) |
 
-### 4. Flash the root and boot
+### 4. Read the result
 
-```sh
-fastboot -S 512M flash userdata ios16-root.simg   # ~7 minutes; do not unplug
-# Xiaomi's fastboot often hangs after a large flash: re-enter fastboot with Power + Volume down
-fastboot boot shim/out/shim-boot.img
+There is no serial port on this board. The panic string is the channel: the
+storage stack reports itself as a single `[ST …]` line inside the `SAGIT FS[6]`
+panic, e.g.
+
+```
+[ST start=1 dev=1 drv=1 sch=1 blk=4096 mbr=aa55 g4k=20494645
+ pt0=0fc63daf pt1=… pt2=… pg=5 tl=2 ec=128 es=128
+ p2=1 am=10680 mt=6 mw=6 ac=0 hc=0 sm=0 sc=0 media=22 depth=4]
 ```
 
-The first boot takes about 4–5 minutes on the Apple logo, then the lock screen appears. Swipe up to unlock. To get back to fastboot, hold Power + Volume down.
+One photo of that screen is the whole test report.
 
-### 5. Read the kernel log
+## Storage in one page
 
-```sh
-fastboot boot recovery/recovery.img        # OrangeFox, temporary
-tools/sweet-log-pull.sh logs/boot.txt      # 4 MiB console ring from the end of userdata
-adb reboot bootloader
-```
+- The UFS LUN reports **4096-byte logical blocks**, so the MBR and the GPT
+  header sit at 4096, not 512; the partition entries at 8192.
+- The disk is still the stock Android GPT: 18 partitions, the first one of type
+  `0FC63DAF-8483-4772-8E79-3D69D8477DE4` (Linux filesystem data). There is no
+  `ios-apfs` partition and no GPT modification — the APFS container simply sits
+  at the start of `userdata`.
+- APFS is recognised by its own magic (`NXSB` at offset 32 of the partition)
+  rather than by GPT type, so an unmodified partition table is enough.
+- The container media is published with
+  `Content Hint = 7C3457EF-0000-11AA-AA11-00306543ECAC`, the property
+  `com.apple.filesystems.apfs` matches on.
 
-The log contains crash reports with backtraces (`CRASH name ...`), IOKit traces of backboardd and SpringBoard, and the drivers' `SWEET ...` lines. `tools/sweet-crash.py` symbolicates them against the shared cache.
-
-### QEMU
-
-`tools/qemu-sweet.py` boots the same kernel on QEMU `virt` with a test RAM-disk root. It is useful for kernel-only changes; see `NOTES.md`.
+Details and the open problem: [`NOTES.md`](NOTES.md), [`docs/STORAGE.md`](docs/STORAGE.md).
 
 ## Repository layout
 
 | Path | What |
 | --- | --- |
-| `shim/` | Bare-metal boot shim (C + asm) packed as an Android boot.img v2 |
-| `xnu/patches/` | The XNU patch series (applied in order by CI), plus staging scripts for libpthread, HFS and BearSSL |
+| `shim/` | Bare-metal boot shim (C + asm) packed as an Android boot image |
+| `xnu/patches/` | The XNU patch series, applied in order by CI |
 | `.github/workflows/xnu.yml` | Kernel CI build |
-| `tools/mkadt.py` | Generates the Apple Device Tree from sweet's MMIO layout and the iPhone X identity |
+| `tools/mkadt.py`, `mkadt_sagit.py` | Generate the Apple Device Tree from the live `sagit` FDT |
 | `tools/mkpayload.py` | Packs kernel + ADT + boot-args into the shim payload |
-| `tools/mkiosroot.sh` | Builds the HFS+ iOS root from the IPSW images |
-| `tools/sweet-root-tweaks.py` | Bring-up changes to the root (Setup skip, activation, daemons) |
-| `tools/sweet-log-pull.sh`, `sweet-log.py` | Read the persistent kernel log from recovery |
-| `tools/sweet-crash.py` | Symbolicate console crash reports |
-| `tools/xnu-cc.py` | Local single-file compile check from a CI log |
-| `tools/qemu-sweet.py` | QEMU test boots with framebuffer text decoding |
-| `tools/adt.py`, `remotezip.py`, `unpack_bootv2.py`, `sparsediff.py` | Helpers |
-| `NOTES.md` | Detailed engineering log: every boot, crash and decision, plus hardware facts |
+| `tools/unpack_bootv2.py` | Inspects an Android boot image |
+| `tools/adt.py`, `remotezip.py`, `sparsediff.py` | Helpers |
+| `docs/STORAGE.md` | The UFS → GPT → APFS path and how it is diagnosed |
+| `NOTES.md` | Engineering log: what is proven, what is ruled out, what is next |
 
-Not in git: partition backups, live device trees, recovery images, Apple firmware and root images, and downloaded or generated build trees. They contain device serials and calibration data, or Apple's copyrighted files.
+Not in git: partition backups, live device trees, recovery images, Apple
+firmware and root images, and generated build trees.
 
 ## Kernel patches
 
 | # | What |
 | --- | --- |
-| 0001–0009 | Toolchain compatibility, SWEET machine config, non-PAC arm64, stubs for Apple-internal pieces |
-| 0010–0018 | Early framebuffer console, physmap fix, PRNG without corecrypto, device-tree platform expert, timer PPI, boot CPU driver |
-| 0019–0020 | Apple open-source libpthread kernel provider; BearSSL AES |
-| 0021–0027 | RAM-disk root, mockfs, SHA-256, minimal AMFI, Apple open-source HFS+, MD5 |
-| 0028–0034 | UFS host driver and root device, read/write root, DMA above 4 GiB |
-| 0035–0045 | Entitlements, bindfs, AppleKeyStore stub, IOWatchdog, console crash reports |
-| 0046 | IOSurface (IOCoreSurfaceRoot) and IOMobileFramebuffer (AppleCLCD) services |
-| 0047–0055 | Diagnostics: persistent log, /dev/null tee, IOKit trace, heap strings and user stack sampler on crash; permissive Sandbox policy; HFS rename-swap; AppleKeyStore selectors |
-| 0056–0057 | Throttled panel copy; no external identity resolver |
-| 0058 | HID event services. Apple's IOHIDFamily-1915.140.3 user client and event queue, matching the iOS 16.7 userland |
-| 0059 | iPhone X identity (`hw.product` / `hw.target` from the device tree) |
-| 0060 | Power and volume keys over SPMI; touch over GENI I²C |
-| 0061 | Present the display as 1125×2436 |
-| 0062 | RPMh regulator vote for the touch rail; battery power source |
-| 0063 | GENI FIFO packing fix and the Goodix GT9896 protocol |
-| 0064 | Grant PRIV_WORK_INTERVAL (UIKit's CoreAnimation work interval) |
-| 0065 | SMP: secondary A55 cores via PSCI CPU_ON |
-| 0066–0067 | Fault-region crash info; console mute |
-| 0068 | IOSurface lookup semantics for already-mapped surfaces |
-| 0069 | Batched persistent-log flushes |
+| 0001 | Build and board configuration, `SAGIT` machine config |
+| 0002 | Early boot and VM |
+| 0003 | CPU and scheduler |
+| 0004 | Crypto and PRNG |
+| 0005 | UFS host driver and filesystems |
+| 0006 | Touch and power |
+| 0007 | IOKit services: IOStorageFamily in-kernel, storage diagnostics |
+| 0008 | Code signing and key store |
+| 0009 | VFS and mounts |
+| 0010 | Process handling and diagnostics |
+| 0011 | libpthread and network |
 
 ## Key hardware facts
 
-- RAM: payloads use the upper bank, `0x100000000` + `0xfcc00000` (about 3.95 GiB), above Qualcomm's protected carve-outs.
-- GICv3 with security extensions: the timer goes through Group 1 IRQ (virtual timer INTID 19), not FIQ as on Apple silicon.
-- PSCI through `smc`, 19.2 MHz timer, ARMv8.2 without pointer authentication. MPIDR uses Aff1 for the core number.
-- Panel: 1080×2400 DSC video mode, continuous splash from ABL, no refresh kick needed.
-- Touch: Goodix GT9896 at I²C `0x5d` on QUP SE7 (`0xa84000`), powered by PM6150L LDO11 through RPMh.
-- Buttons: power and volume down on the PM6150 PON block, volume up on PM6150L GPIO2 (SPMI SID 4).
+Measured from the live FDT that ABL hands to the kernel, not from the DTBs in
+the boot image (those are MTP reference boards; `grep sagit` finds nothing).
 
-More in [`NOTES.md`](NOTES.md).
+- RAM: 6 GiB installed. Only the upper bank goes to XNU —
+  `0x100000000` + `0xbd8c0000` = 2.962 GiB — because the lower 3 GiB contains
+  265 MiB of Qualcomm carve-outs that are still live (modem, ADSP, splash).
+- Framebuffer: `0x9d400000`, 36 MiB (`splash_region`; the node is *named*
+  `@9d600000` but `reg` wins).
+- Panel: JDI FHD incell `qcom,mdss_dsi_jdi_fhd_r63452_cmd`, DSI **command** mode,
+  single DSI, `config2` timings, 1080×1920, 60 fps.
+- Touch: Synaptics DSX at I²C `0x20` on `i2c@c179000`, IRQ GPIO 125, reset GPIO
+  89, `vdd` = PM8998 L6.
+- GICv3: GICD `0x17a00000`, GICR `0x17b00000`, ITS `0x17a20000`; virtual timer
+  PPI 3 → INTID 19.
+- UFS: host `0x01da4000` (0x2500, IRQ 265), PHY `0x01da7000`.
+- DSI0 controller `0x0c994000`; USB3 `0x0a800000` (dwc3).
+- CPUs: Aff0 0–3 = A53, Aff0 0x100–0x103 = A73.
+- Bootloader state: `verifiedbootstate=orange` (unlocked).
 
 ## Credits
 
-Built on Apple's open-source releases (xnu, IOHIDFamily, libpthread, hfs), [BearSSL](https://bearssl.org), [blacktop/darwin-xnu-build](https://github.com/blacktop/darwin-xnu-build), [ipsw](https://github.com/blacktop/ipsw), Qualcomm/Xiaomi's published Linux kernel sources for the hardware details, and [OrangeFox Recovery](https://orangefox.download). iOS itself is Apple's and is not distributed here.
+Built on Apple's open-source releases (xnu, IOStorageFamily, IOHIDFamily,
+libpthread, hfs), [BearSSL](https://bearssl.org),
+[blacktop/darwin-xnu-build](https://github.com/blacktop/darwin-xnu-build),
+[ipsw](https://github.com/blacktop/ipsw),
+[go-apfs-v2](https://github.com/deploymenttheory/go-apfs-v2) and
+[apfsprogs](https://github.com/linux-apfs/apfsprogs), and Qualcomm/Xiaomi's
+published kernel sources for the hardware details. iOS itself is Apple's and is
+not distributed here.
