@@ -26815,10 +26815,10 @@ index d74c063..84086c0 100644
  	}
 diff --git a/iokit/Kernel/arm/SagitUFSStorage.cpp b/iokit/Kernel/arm/SagitUFSStorage.cpp
 new file mode 100644
-index 0000000..3c03b2b
+index 0000000..3158bf1
 --- /dev/null
 +++ b/iokit/Kernel/arm/SagitUFSStorage.cpp
-@@ -0,0 +1,1054 @@
+@@ -0,0 +1,1155 @@
 +/*
 + * IOKit block storage for the internal UFS LUN (sagit).
 + *
@@ -26857,6 +26857,7 @@ index 0000000..3c03b2b
 +#include <IOKit/storage/IOGUIDPartitionScheme.h>
 +#include <IOKit/storage/IOMedia.h>
 +#include <IOKit/IOCatalogue.h>
++#include <libkern/c++/OSMetaClass.h>
 +/*
 + * No IOStorage*Characteristics.h here: those two headers include
 + * <TargetConditionals.h>, which the kernel build does not have (xnu guards
@@ -26943,6 +26944,16 @@ index 0000000..3c03b2b
 + * or attached" (>0 with no new node). */
 +static unsigned sagit_st_apfs_matches;
 +static unsigned sagit_st_whole_matches;
++/* Is the apfs container class registered at all?  Bit 0 AppleAPFSContainerScheme,
++ * bit 1 AppleAPFSMedia, bit 2 AppleAPFSVolume.  If these are zero the kext code
++ * is linked into the kernelcache but its classes were never constructed, and no
++ * amount of personality editing can make matching succeed. */
++static unsigned sagit_st_apfs_classes;
++/* Read back the Content Hint we just put on the media.  Four chars, so "7C34"
++ * shows as 34335237 when stored little-endian. */
++static unsigned sagit_st_apfs_hint_word;
++/* Services visited by the synchronous matching sweep. */
++static unsigned sagit_st_matched_nodes;
 +static unsigned sagit_st_named_media;   /* nodes whose Content was non-null */
 +static unsigned sagit_st_depth4_media;  /* partitions: children of the scheme */
 +
@@ -26982,7 +26993,7 @@ index 0000000..3c03b2b
 +	snprintf(line, sizeof(line),
 +	    " [ST start=%d dev=%d drv=%u sch=%u blk=%u mbr=%04x g4k=%08x"
 +	    " pt0=%08x pt1=%08x pt2=%08x pg=%u tl=%u ec=%u es=%u p2=%u am=%u"
-+	    " mt=%u mw=%u media=%u depth=%u]",
++	    " mt=%u mw=%u ac=%u hc=%08x sm=%u media=%u depth=%u]",
 +	    sagit_st_started, sagit_storage_device != NULL ? 1 : 0,
 +	    sagit_st_driver_state, sagit_st_scheme_state,
 +	    sagit_st_block_size,
@@ -26992,6 +27003,8 @@ index 0000000..3c03b2b
 +	    sagit_st_gpt_entries, sagit_st_gpt_entsz,
 +	    sagit_st_apfs_published, sagit_st_apfs_base_mb,
 +	    sagit_st_apfs_matches, sagit_st_whole_matches,
++	    sagit_st_apfs_classes, sagit_st_apfs_hint_word,
++	    sagit_st_matched_nodes,
 +	    sagit_st_media_count, sagit_st_depth_max);
 +	return line;
 +}
@@ -27484,6 +27497,51 @@ index 0000000..3c03b2b
 + * Attached to the whole-disk media, so its base is the partition's absolute
 + * byte offset -- the same relationship the scheme builds.
 + */
++/*
++ * Force matching to run now.
++ *
++ * IOService::startMatching() branches on sync:
++ *
++ *     sync = (options & kIOServiceSynchronous) || provider already synchronous;
++ *     if (!sync) _IOServiceJob::startJob(this, kMatchNubJob, options);
++ *     else       doServiceMatch(options);
++ *
++ * registerService() is called with options = 0 everywhere, and this port has no
++ * IOKit job thread, so the match job is queued and never executed -- which is
++ * why no driver, no BSD client, and no apfs has ever attached, and why
++ * IOBlockStorageDriver had to be created by hand.  Asking each service to match
++ * synchronously executes the same path inline instead of queueing it.
++ */
++static void
++sagit_storage_match_now(IOService *service, int depth)
++{
++	OSIterator *iterator;
++	OSObject *object;
++
++	if (service == NULL || depth > 5) {
++		return;
++	}
++	/*
++	 * Post-order: descend first, and only match this service after its child
++	 * iterator is released.  Matching can attach new children, and doing that
++	 * while iterating the same child set is a good way to walk freed objects.
++	 */
++	iterator = service->getChildIterator(gIOServicePlane);
++	if (iterator != NULL) {
++		while ((object = iterator->getNextObject()) != NULL) {
++			IOService *child = OSDynamicCast(IOService, object);
++
++			if (child != NULL) {
++				sagit_storage_match_now(child, depth + 1);
++			}
++		}
++		iterator->release();
++	}
++
++	service->startMatching(kIOServiceSynchronous);
++	sagit_st_matched_nodes++;
++}
++
 +static void
 +sagit_storage_publish_apfs(IOMedia *whole)
 +{
@@ -27577,7 +27635,45 @@ index 0000000..3c03b2b
 +			partition->release();
 +			continue;
 +		}
-+		partition->registerService();
++		partition->registerService(kIOServiceSynchronous);
++		{
++			/*
++			 * Read the hint back from the media rather than trusting that
++			 * init() stored it: three earlier probes (ah/he/h7) all came back
++			 * empty, which is consistent with the property never landing.
++			 */
++			OSString *hint = OSDynamicCast(OSString,
++			    partition->getProperty(kIOMediaContentHintKey));
++
++			if (hint != NULL) {
++				const char *h = hint->getCStringNoCopy();
++
++				if (h != NULL) {
++					sagit_st_apfs_hint_word =
++					    (unsigned)(uint8_t)h[0] |
++					    ((unsigned)(uint8_t)h[1] << 8) |
++					    ((unsigned)(uint8_t)h[2] << 16) |
++					    ((unsigned)(uint8_t)h[3] << 24);
++				}
++			}
++		}
++		{
++			static const char *names[] = {
++				"AppleAPFSContainerScheme",
++				"AppleAPFSMedia",
++				"AppleAPFSVolume"
++			};
++
++			for (unsigned b = 0; b < 3; b++) {
++				const OSSymbol *sym = OSSymbol::withCStringNoCopy(names[b]);
++
++				if (sym != NULL &&
++				    OSMetaClass::getMetaClassWithName(sym) != NULL) {
++					sagit_st_apfs_classes |= (1u << b);
++				}
++				OSSafeReleaseNULL(sym);
++			}
++		}
 +		{
 +			SInt32 generation = 0;
 +			OSPtr<OSOrderedSet> matches =
@@ -27746,6 +27842,11 @@ index 0000000..3c03b2b
 +		sagit_storage_sample_boot_sector();
 +		sagit_storage_start_scheme(whole);
 +		sagit_storage_publish_apfs(whole);
++		/*
++		 * Everything above registered asynchronously; run the matches now so
++		 * the media tree is complete before bsd_init asks for a root.
++		 */
++		sagit_storage_match_now(device, 0);
 +		if (whole != NULL) {
 +			SInt32 generation = 0;
 +			OSPtr<OSOrderedSet> matches =
