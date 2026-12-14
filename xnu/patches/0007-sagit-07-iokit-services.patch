@@ -26815,10 +26815,10 @@ index d74c063..84086c0 100644
  	}
 diff --git a/iokit/Kernel/arm/SagitUFSStorage.cpp b/iokit/Kernel/arm/SagitUFSStorage.cpp
 new file mode 100644
-index 0000000..1624798
+index 0000000..759d85e
 --- /dev/null
 +++ b/iokit/Kernel/arm/SagitUFSStorage.cpp
-@@ -0,0 +1,1175 @@
+@@ -0,0 +1,1198 @@
 +/*
 + * IOKit block storage for the internal UFS LUN (sagit).
 + *
@@ -27641,8 +27641,24 @@ index 0000000..1624798
 +			partition->release();
 +			continue;
 +		}
-+		partition->registerService(kIOServiceSynchronous);
-+		{
++		/*
++		 * Plain registerService(), which queues a match job that is never
++		 * executed here.  kIOServiceSynchronous was a mistake: it runs
++		 * doServiceMatch() on this media during publish, and every path that
++		 * has ever entered the matching machinery on this port -- v281's
++		 * waitForMatchingService(), v284's sweep, and v285 which still carried
++		 * this flag -- died with the same wild PC.  Matching stays behind
++		 * sagit_sm= so one boot can name the culprit.
++		 */
++		partition->registerService();
++		/*
++		 * Both probes below are opt-in (sagit_ac=1).  A plain boot has to be
++		 * exactly what v283 was: that boot reached vfs_mountroot and printed
++		 * the summary, and it is the only baseline that has been trusted.
++		 */
++		int want_ac = 0;
++		PE_parse_boot_argn("sagit_ac", &want_ac, sizeof(want_ac));
++		if (want_ac) {
 +			/*
 +			 * Read the hint back from the media rather than trusting that
 +			 * init() stored it: three earlier probes (ah/he/h7) all came back
@@ -27662,22 +27678,29 @@ index 0000000..1624798
 +					    ((unsigned)(uint8_t)h[3] << 24);
 +				}
 +			}
-+		}
-+		{
-+			static const char *names[] = {
-+				"AppleAPFSContainerScheme",
-+				"AppleAPFSMedia",
-+				"AppleAPFSVolume"
-+			};
 +
-+			for (unsigned b = 0; b < 3; b++) {
-+				const OSSymbol *sym = OSSymbol::withCStringNoCopy(names[b]);
++			/*
++			 * Are the apfs classes constructed at all?  Name lookup walks the
++			 * metaclass registry, which is a different subsystem from matching;
++			 * if this probe alone kills a boot, that is its own finding.
++			 */
++			{
++				static const char *names[] = {
++					"AppleAPFSContainerScheme",
++					"AppleAPFSMedia",
++					"AppleAPFSVolume"
++				};
 +
-+				if (sym != NULL &&
-+				    OSMetaClass::getMetaClassWithName(sym) != NULL) {
-+					sagit_st_apfs_classes |= (1u << b);
++				for (unsigned b = 0; b < 3; b++) {
++					const OSSymbol *sym =
++					    OSSymbol::withCStringNoCopy(names[b]);
++
++					if (sym != NULL &&
++					    OSMetaClass::getMetaClassWithName(sym) != NULL) {
++						sagit_st_apfs_classes |= (1u << b);
++					}
++					OSSafeReleaseNULL(sym);
 +				}
-+				OSSafeReleaseNULL(sym);
 +			}
 +		}
 +		{
