@@ -26815,7 +26815,7 @@ index d74c063..84086c0 100644
  	}
 diff --git a/iokit/Kernel/arm/SagitUFSStorage.cpp b/iokit/Kernel/arm/SagitUFSStorage.cpp
 new file mode 100644
-index 0000000..e73baca
+index 0000000..1624798
 --- /dev/null
 +++ b/iokit/Kernel/arm/SagitUFSStorage.cpp
 @@ -0,0 +1,1175 @@
@@ -26958,7 +26958,7 @@ index 0000000..e73baca
 + * for on the command line: 0 none, 1 the whole-disk media, 2 the APFS media,
 + * 3 the full sweep.  Default 0: matching has already proved able to reach a
 + * wild pointer, so it is opt-in until we know which node does it. */
-+static IOMedia * sagit_st_apfs_media;
++static IOMedia * sagit_st_apfs_container;
 +static unsigned sagit_st_match_scope;
 +static unsigned sagit_st_named_media;   /* nodes whose Content was non-null */
 +static unsigned sagit_st_depth4_media;  /* partitions: children of the scheme */
@@ -27687,7 +27687,7 @@ index 0000000..e73baca
 +
 +			sagit_st_apfs_matches = matches ? matches->getCount() : 0;
 +		}
-+		sagit_st_apfs_media = partition;
++		sagit_st_apfs_container = partition;
 +		sagit_st_apfs_published = 1;
 +		sagit_st_apfs_stage = 5;
 +		sagit_st_apfs_base_mb  = (unsigned)(base >> 20);
@@ -27862,8 +27862,8 @@ index 0000000..e73baca
 +		sagit_st_match_scope = (unsigned)scope;
 +		if (scope == 1 && whole != NULL) {
 +			sagit_storage_match_now(whole, 5);
-+		} else if (scope == 2 && sagit_st_apfs_media != NULL) {
-+			sagit_storage_match_now(sagit_st_apfs_media, 5);
++		} else if (scope == 2 && sagit_st_apfs_container != NULL) {
++			sagit_storage_match_now(sagit_st_apfs_container, 5);
 +		} else if (scope >= 3) {
 +			sagit_storage_match_now(device, 0);
 +		}
