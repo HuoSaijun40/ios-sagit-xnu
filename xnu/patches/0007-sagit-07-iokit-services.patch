@@ -26815,10 +26815,10 @@ index d74c063..84086c0 100644
  	}
 diff --git a/iokit/Kernel/arm/SagitUFSStorage.cpp b/iokit/Kernel/arm/SagitUFSStorage.cpp
 new file mode 100644
-index 0000000..3158bf1
+index 0000000..e73baca
 --- /dev/null
 +++ b/iokit/Kernel/arm/SagitUFSStorage.cpp
-@@ -0,0 +1,1155 @@
+@@ -0,0 +1,1175 @@
 +/*
 + * IOKit block storage for the internal UFS LUN (sagit).
 + *
@@ -26954,6 +26954,12 @@ index 0000000..3158bf1
 +static unsigned sagit_st_apfs_hint_word;
 +/* Services visited by the synchronous matching sweep. */
 +static unsigned sagit_st_matched_nodes;
++/* The media we published for the APFS container, and the match scope asked
++ * for on the command line: 0 none, 1 the whole-disk media, 2 the APFS media,
++ * 3 the full sweep.  Default 0: matching has already proved able to reach a
++ * wild pointer, so it is opt-in until we know which node does it. */
++static IOMedia * sagit_st_apfs_media;
++static unsigned sagit_st_match_scope;
 +static unsigned sagit_st_named_media;   /* nodes whose Content was non-null */
 +static unsigned sagit_st_depth4_media;  /* partitions: children of the scheme */
 +
@@ -26993,7 +26999,7 @@ index 0000000..3158bf1
 +	snprintf(line, sizeof(line),
 +	    " [ST start=%d dev=%d drv=%u sch=%u blk=%u mbr=%04x g4k=%08x"
 +	    " pt0=%08x pt1=%08x pt2=%08x pg=%u tl=%u ec=%u es=%u p2=%u am=%u"
-+	    " mt=%u mw=%u ac=%u hc=%08x sm=%u media=%u depth=%u]",
++	    " mt=%u mw=%u ac=%u hc=%08x sm=%u sc=%u media=%u depth=%u]",
 +	    sagit_st_started, sagit_storage_device != NULL ? 1 : 0,
 +	    sagit_st_driver_state, sagit_st_scheme_state,
 +	    sagit_st_block_size,
@@ -27004,7 +27010,7 @@ index 0000000..3158bf1
 +	    sagit_st_apfs_published, sagit_st_apfs_base_mb,
 +	    sagit_st_apfs_matches, sagit_st_whole_matches,
 +	    sagit_st_apfs_classes, sagit_st_apfs_hint_word,
-+	    sagit_st_matched_nodes,
++	    sagit_st_matched_nodes, sagit_st_match_scope,
 +	    sagit_st_media_count, sagit_st_depth_max);
 +	return line;
 +}
@@ -27681,6 +27687,7 @@ index 0000000..3158bf1
 +
 +			sagit_st_apfs_matches = matches ? matches->getCount() : 0;
 +		}
++		sagit_st_apfs_media = partition;
 +		sagit_st_apfs_published = 1;
 +		sagit_st_apfs_stage = 5;
 +		sagit_st_apfs_base_mb  = (unsigned)(base >> 20);
@@ -27839,14 +27846,27 @@ index 0000000..3158bf1
 +	{
 +		IOMedia *whole = sagit_storage_find_media(device, 1);
 +
++		int scope = 0;
++
 +		sagit_storage_sample_boot_sector();
 +		sagit_storage_start_scheme(whole);
 +		sagit_storage_publish_apfs(whole);
++
 +		/*
-+		 * Everything above registered asynchronously; run the matches now so
-+		 * the media tree is complete before bsd_init asks for a root.
++		 * Matching used to run unconditionally here and killed the boot with a
++		 * jump to a wild PC.  Make it opt-in per node so a single boot can say
++		 * which of them is responsible, and so the plain boot still reaches
++		 * vfs_mountroot and reports the summary.
 +		 */
-+		sagit_storage_match_now(device, 0);
++		PE_parse_boot_argn("sagit_sm", &scope, sizeof(scope));
++		sagit_st_match_scope = (unsigned)scope;
++		if (scope == 1 && whole != NULL) {
++			sagit_storage_match_now(whole, 5);
++		} else if (scope == 2 && sagit_st_apfs_media != NULL) {
++			sagit_storage_match_now(sagit_st_apfs_media, 5);
++		} else if (scope >= 3) {
++			sagit_storage_match_now(device, 0);
++		}
 +		if (whole != NULL) {
 +			SInt32 generation = 0;
 +			OSPtr<OSOrderedSet> matches =
