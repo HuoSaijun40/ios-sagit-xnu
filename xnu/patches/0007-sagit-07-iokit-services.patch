@@ -26910,10 +26910,10 @@ index d74c063..84086c0 100644
  	}
 diff --git a/iokit/Kernel/arm/SagitUFSStorage.cpp b/iokit/Kernel/arm/SagitUFSStorage.cpp
 new file mode 100644
-index 0000000..2d66fce
+index 0000000..7f0a3cf
 --- /dev/null
 +++ b/iokit/Kernel/arm/SagitUFSStorage.cpp
-@@ -0,0 +1,1251 @@
+@@ -0,0 +1,1394 @@
 +/*
 + * IOKit block storage for the internal UFS LUN (sagit).
 + *
@@ -26953,6 +26953,7 @@ index 0000000..2d66fce
 +#include <IOKit/storage/IOMedia.h>
 +#include <IOKit/IOCatalogue.h>
 +#include <libkern/c++/OSMetaClass.h>
++#include <libkern/c++/OSCollectionIterator.h>
 +/*
 + * No IOStorage*Characteristics.h here: those two headers include
 + * <TargetConditionals.h>, which the kernel build does not have (xnu guards
@@ -27645,6 +27646,148 @@ index 0000000..2d66fce
 +	}
 +}
 +
++/*
++ * scope==2 used to call doServiceMatch() on the APFS media.  That reaches its
++ * last checkpoint (stage 14) and then never returns cleanly: v288c / vm15 die
++ * with a wild PC at the epilogue.  So do the same job for the one candidate
++ * we want -- AppleAPFSContainerScheme -- by hand, the same way the storage
++ * driver and the partition scheme are already instantiated on this port.
++ *
++ * Mirrors probeCandidates() + startCandidate() for one dictionary:
++ *     allocClassWithName -> init(props) -> attach(media)
++ *     -> probe(media,&score) -> detach -> attach -> start
++ *
++ * Stage checkpoints (sagit_mstop):
++ *   19 findDrivers returned, candidate located
++ *   20 allocClassWithName + init done
++ *   21 attach done
++ *   22 probe + detach done
++ *   23 start returned
++ */
++static void
++sagit_storage_attach_apfs_scheme(IOMedia *media)
++{
++	const OSSymbol *kIOClass;
++	const OSSymbol *kIOMatchCategory;
++	OSOrderedSet *matches;
++	OSCollectionIterator *it;
++	OSObject *obj;
++	OSDictionary *person = NULL;
++	OSString *cls = NULL;
++	OSSymbol *sym;
++	SInt32 gen = 0;
++	SInt32 score = 0;
++	IOService *inst;
++	IOService *newInst;
++
++	if (media == NULL) {
++		return;
++	}
++	kIOClass = OSSymbol::withCStringNoCopy("IOClass");
++	if (kIOClass == NULL) {
++		return;
++	}
++
++	matches = gIOCatalogue->findDrivers(media, &gen);
++	if (matches == NULL) {
++		return;
++	}
++	it = OSCollectionIterator::withCollection(matches);
++	if (it == NULL) {
++		matches->release();
++		return;
++	}
++	while ((obj = it->getNextObject()) != NULL) {
++		OSDictionary *dict = OSDynamicCast(OSDictionary, obj);
++
++		if (dict == NULL) {
++			continue;
++		}
++		cls = OSDynamicCast(OSString, dict->getObject(kIOClass));
++		if (cls != NULL && cls->getCStringNoCopy() != NULL &&
++		    strcmp(cls->getCStringNoCopy(),
++		    "AppleAPFSContainerScheme") == 0) {
++			person = dict;
++			person->retain();
++			cls = OSDynamicCast(OSString,
++			    person->getObject(kIOClass));
++			break;
++		}
++	}
++	it->release();
++	matches->release();
++	sagit_ufs_stage(19);
++
++	if (person == NULL) {
++		return;
++	}
++
++	sym = OSDynamicCast(OSSymbol, person->getObject(kIOClass));
++	if (sym == NULL && cls != NULL) {
++		sym = OSSymbol::withCStringNoCopy(cls->getCStringNoCopy());
++	}
++	if (sym == NULL) {
++		person->release();
++		return;
++	}
++
++	inst = (IOService *) OSMetaClass::allocClassWithName(sym);
++	if (inst == NULL) {
++		person->release();
++		return;
++	}
++	if (!inst->init(person)) {
++		inst->release();
++		person->release();
++		return;
++	}
++	sagit_ufs_stage(20);
++
++	kIOMatchCategory = OSSymbol::withCStringNoCopy("IOMatchCategory");
++	if (kIOMatchCategory != NULL) {
++		OSSymbol *cat = OSDynamicCast(OSSymbol,
++		    person->getObject(kIOMatchCategory));
++
++		if (cat != NULL) {
++			inst->setProperty(kIOMatchCategory, cat);
++		}
++	}
++
++	if (!inst->attach(media)) {
++		inst->release();
++		person->release();
++		return;
++	}
++	sagit_ufs_stage(21);
++
++	newInst = inst->probe(media, &score);
++	inst->detach(media);
++	sagit_ufs_stage(22);
++
++	if (newInst == NULL) {
++		inst->release();
++		person->release();
++		return;
++	}
++	if (!newInst->attach(media)) {
++		if (newInst != inst) {
++			inst->release();
++		}
++		person->release();
++		return;
++	}
++	if (newInst->start(media)) {
++		printf("SAGIT ST: apfs scheme started\n");
++	} else {
++		printf("SAGIT ST: apfs scheme start failed\n");
++	}
++	sagit_ufs_stage(23);
++	if (newInst != inst) {
++		inst->release();
++	}
++	person->release();
++}
++
 +static void
 +sagit_storage_match_now(IOService *service, int depth)
 +{
@@ -28032,7 +28175,7 @@ index 0000000..2d66fce
 +		if (scope == 1 && whole != NULL) {
 +			sagit_storage_match_now(whole, 5);
 +		} else if (scope == 2 && sagit_st_apfs_container != NULL) {
-+			sagit_storage_match_now(sagit_st_apfs_container, 5);
++			sagit_storage_attach_apfs_scheme(sagit_st_apfs_container);
 +		} else if (scope >= 3) {
 +			sagit_storage_match_now(device, 0);
 +		}
