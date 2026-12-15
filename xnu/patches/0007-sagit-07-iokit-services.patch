@@ -26696,7 +26696,7 @@ index 7a32a23..17a08ed 100644
  		}
  
 diff --git a/iokit/Kernel/IOService.cpp b/iokit/Kernel/IOService.cpp
-index d244294..d50b64b 100644
+index d244294..70b6454 100644
 --- a/iokit/Kernel/IOService.cpp
 +++ b/iokit/Kernel/IOService.cpp
 @@ -5116,6 +5116,12 @@ IOService::publishHiddenMediaApplier(const OSObject * entry, void * context)
@@ -26808,7 +26808,7 @@ index d244294..d50b64b 100644
  			} else {
  				matches->release();
  			}
-@@ -5326,6 +5376,7 @@ IOService::doServiceMatch( IOOptionBits options )
+@@ -5326,9 +5376,12 @@ IOService::doServiceMatch( IOOptionBits options )
  		}
  	}
  
@@ -26816,7 +26816,31 @@ index d244294..d50b64b 100644
  	__state[1] &= ~kIOServiceConfigRunning;
  	unlockForArbitration();
  
-@@ -6520,6 +6571,7 @@ IOService::waitForService( OSDictionary * matching,
++	sagit_match_stage(10);
++
+ 	if (resourceKeys) {
+ 		resourceKeys->release();
+ 	}
+@@ -5336,12 +5389,18 @@ IOService::doServiceMatch( IOOptionBits options )
+ 	invokeNotifiers(&notifiers[0]);
+ 	invokeNotifiers(&notifiers[1]);
+ 
++	sagit_match_stage(11);
++
+ 	lockForArbitration();
+ 	__state[1] &= ~kIOServiceConfigState;
+ 	scheduleTerminatePhase2();
+ 
++	sagit_match_stage(12);
++
+ 	_adjustBusy( -1 );
++	sagit_match_stage(13);
+ 	unlockForArbitration();
++	sagit_match_stage(14);
+ }
+ 
+ UInt32
+@@ -6520,6 +6579,7 @@ IOService::waitForService( OSDictionary * matching,
  {
  	IOService * result;
  	uint64_t    timeoutNS;
@@ -26824,7 +26848,7 @@ index d244294..d50b64b 100644
  
  	if (timeout) {
  		timeoutNS = timeout->tv_sec;
-@@ -6529,8 +6581,36 @@ IOService::waitForService( OSDictionary * matching,
+@@ -6529,8 +6589,36 @@ IOService::waitForService( OSDictionary * matching,
  		timeoutNS = UINT64_MAX;
  	}
  
@@ -26886,10 +26910,10 @@ index d74c063..84086c0 100644
  	}
 diff --git a/iokit/Kernel/arm/SagitUFSStorage.cpp b/iokit/Kernel/arm/SagitUFSStorage.cpp
 new file mode 100644
-index 0000000..652195b
+index 0000000..4f04abe
 --- /dev/null
 +++ b/iokit/Kernel/arm/SagitUFSStorage.cpp
-@@ -0,0 +1,1214 @@
+@@ -0,0 +1,1232 @@
 +/*
 + * IOKit block storage for the internal UFS LUN (sagit).
 + *
@@ -27589,6 +27613,21 @@ index 0000000..652195b
 + * IOBlockStorageDriver had to be created by hand.  Asking each service to match
 + * synchronously executes the same path inline instead of queueing it.
 + */
++/*
++ * The same checkpoint mechanism as in IOService.cpp (sagit_match_stage), for
++ * the part of the walk that is our code: after doServiceMatch() returns and
++ * after the scope block.  Shares the sagit_mstop boot-arg.
++ */
++static void
++sagit_ufs_stage(int stage)
++{
++	int stop = 0;
++
++	if (PE_parse_boot_argn("sagit_mstop", &stop, sizeof(stop)) && stop == stage) {
++		panic("SAGIT MATCH stage %d reached", stage);
++	}
++}
++
 +static void
 +sagit_storage_match_now(IOService *service, int depth)
 +{
@@ -27632,6 +27671,7 @@ index 0000000..652195b
 +	 * XNU_KERNEL_PRIVATE public, so it is reachable from here.
 +	 */
 +	service->doServiceMatch(kIOServiceSynchronous);
++	sagit_ufs_stage(15);
 +	sagit_st_matched_nodes++;
 +}
 +
@@ -27977,6 +28017,7 @@ index 0000000..652195b
 +		} else if (scope >= 3) {
 +			sagit_storage_match_now(device, 0);
 +		}
++		sagit_ufs_stage(16);
 +		if (whole != NULL) {
 +			SInt32 generation = 0;
 +			OSPtr<OSOrderedSet> matches =
@@ -27985,6 +28026,7 @@ index 0000000..652195b
 +			sagit_st_whole_matches = matches ? matches->getCount() : 0;
 +		}
 +	}
++	sagit_ufs_stage(17);
 +	return 0;
 +}
 +
