@@ -26696,7 +26696,7 @@ index 7a32a23..17a08ed 100644
  		}
  
 diff --git a/iokit/Kernel/IOService.cpp b/iokit/Kernel/IOService.cpp
-index d244294..9b995b4 100644
+index d244294..d50b64b 100644
 --- a/iokit/Kernel/IOService.cpp
 +++ b/iokit/Kernel/IOService.cpp
 @@ -5116,6 +5116,12 @@ IOService::publishHiddenMediaApplier(const OSObject * entry, void * context)
@@ -26745,11 +26745,10 @@ index d244294..9b995b4 100644
  	FindRootMediaContext ctx = { .services = NULL, .parent = parent };
  
  	if (wasHiding) {
-@@ -5227,6 +5251,24 @@ IOService::canTerminateForReplacement(IOService * client)
+@@ -5227,6 +5251,23 @@ IOService::canTerminateForReplacement(IOService * client)
  	return true;
  }
  
-+void
 +/*
 + * SAGIT: checkpoint for locating a crash inside doServiceMatch().
 + *
@@ -26770,7 +26769,7 @@ index d244294..9b995b4 100644
  void
  IOService::doServiceMatch( IOOptionBits options )
  {
-@@ -5240,6 +5282,8 @@ IOService::doServiceMatch( IOOptionBits options )
+@@ -5240,6 +5281,8 @@ IOService::doServiceMatch( IOOptionBits options )
  	bool                didRegister;
  	OSArray *           notifiers[2] = {NULL};
  
@@ -26779,7 +26778,7 @@ index d244294..9b995b4 100644
  //    job->nub->deliverNotification( gIOPublishNotification,
  //                              kIOServiceRegisteredState, 0xffffffff );
  
-@@ -5247,6 +5291,7 @@ IOService::doServiceMatch( IOOptionBits options )
+@@ -5247,6 +5290,7 @@ IOService::doServiceMatch( IOOptionBits options )
  		matches = gIOCatalogue->findDrivers( this, &catalogGeneration );
  		// the matches list should always be created by findDrivers()
  		if (matches) {
@@ -26787,7 +26786,7 @@ index d244294..9b995b4 100644
  			lockForArbitration();
  			if (0 == (__state[0] & kIOServiceFirstPublishState)) {
  				getMetaClass()->addInstance(this);
-@@ -5286,15 +5331,21 @@ IOService::doServiceMatch( IOOptionBits options )
+@@ -5286,15 +5330,21 @@ IOService::doServiceMatch( IOOptionBits options )
  
  			UNLOCKNOTIFY();
  			unlockForArbitration();
@@ -26809,7 +26808,7 @@ index d244294..9b995b4 100644
  			} else {
  				matches->release();
  			}
-@@ -5326,6 +5377,7 @@ IOService::doServiceMatch( IOOptionBits options )
+@@ -5326,6 +5376,7 @@ IOService::doServiceMatch( IOOptionBits options )
  		}
  	}
  
@@ -26817,7 +26816,7 @@ index d244294..9b995b4 100644
  	__state[1] &= ~kIOServiceConfigRunning;
  	unlockForArbitration();
  
-@@ -6520,6 +6572,7 @@ IOService::waitForService( OSDictionary * matching,
+@@ -6520,6 +6571,7 @@ IOService::waitForService( OSDictionary * matching,
  {
  	IOService * result;
  	uint64_t    timeoutNS;
@@ -26825,7 +26824,7 @@ index d244294..9b995b4 100644
  
  	if (timeout) {
  		timeoutNS = timeout->tv_sec;
-@@ -6529,8 +6582,36 @@ IOService::waitForService( OSDictionary * matching,
+@@ -6529,8 +6581,36 @@ IOService::waitForService( OSDictionary * matching,
  		timeoutNS = UINT64_MAX;
  	}
  
