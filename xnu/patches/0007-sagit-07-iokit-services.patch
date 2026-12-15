@@ -26815,10 +26815,10 @@ index d74c063..84086c0 100644
  	}
 diff --git a/iokit/Kernel/arm/SagitUFSStorage.cpp b/iokit/Kernel/arm/SagitUFSStorage.cpp
 new file mode 100644
-index 0000000..759d85e
+index 0000000..652195b
 --- /dev/null
 +++ b/iokit/Kernel/arm/SagitUFSStorage.cpp
-@@ -0,0 +1,1198 @@
+@@ -0,0 +1,1214 @@
 +/*
 + * IOKit block storage for the internal UFS LUN (sagit).
 + *
@@ -27544,7 +27544,23 @@ index 0000000..759d85e
 +		iterator->release();
 +	}
 +
-+	service->startMatching(kIOServiceSynchronous);
++	/*
++	 * doServiceMatch() directly, not startMatching().
++	 *
++	 * startMatching() computes
++	 *     needConfig = 0 == (__state[1] & (NeedConfigState | ConfigRunning))
++	 * and returns with nothing done when that is false.  registerService()
++	 * calls startMatching(0) at its end, which sets NeedConfigState and
++	 * queues the match job that never runs here -- so by the time this is
++	 * called the flag is stuck on and startMatching() is a no-op.  That is
++	 * why v287c reported sm=1 with media still 22.
++	 *
++	 * doServiceMatch() is the function startMatching() would have called:
++	 * it clears NeedConfigState, sets ConfigState|ConfigRunning and runs
++	 * findDrivers() -> probeCandidates().  It lives under
++	 * XNU_KERNEL_PRIVATE public, so it is reachable from here.
++	 */
++	service->doServiceMatch(kIOServiceSynchronous);
 +	sagit_st_matched_nodes++;
 +}
 +
@@ -30514,10 +30530,10 @@ index 0000000..83ddb66
 +#endif /* SAGIT */
 +#endif /* _SWEET_SURFACE_H */
 diff --git a/iokit/KernelConfigTables.cpp b/iokit/KernelConfigTables.cpp
-index 2b14eda..150d459 100644
+index 2b14eda..5758154 100644
 --- a/iokit/KernelConfigTables.cpp
 +++ b/iokit/KernelConfigTables.cpp
-@@ -34,6 +34,70 @@
+@@ -34,6 +34,85 @@
  
  const char * gIOKernelConfigTables =
      "("
@@ -30584,6 +30600,21 @@ index 2b14eda..150d459 100644
 +    "     'IOProviderClass' = IOMedia;"
 +    "     'IOMatchCategory' = IOMediaBSDClient;"
 +    "     'IOProbeScore'    = 30000:32;"
++    "   },"
++    /*
++     * The apfs container scheme.  Apple's apfs.kext Info.plist (seen in the
++     * 16.5 kernelcache) has AppleAPFSContainerScheme with
++     * IOPropertyMatch = Content Hint = 7C3457EF-... and IOMatchCategory
++     * IOStorage, IOProbeScore 2000.  Prelinked kext personalities never reach
++     * gIOCatalogue on this port, so even though the class exists (ac=7) it had
++     * no personality to match with.  Same fields, same numbers.
++     */
++    "   {"
++    "     'IOClass'         = AppleAPFSContainerScheme;"
++    "     'IOProviderClass' = IOMedia;"
++    "     'IOMatchCategory' = IOStorage;"
++    "     'IOPropertyMatch' = { 'Content Hint' = '7C3457EF-0000-11AA-AA11-00306543ECAC'; };"
++    "     'IOProbeScore'    = 2000:32;"
 +    "   },"
      "   {"
      "     'IOClass'         = IOPanicPlatform;"
