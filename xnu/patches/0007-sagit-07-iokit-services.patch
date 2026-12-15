@@ -26910,7 +26910,7 @@ index d74c063..84086c0 100644
  	}
 diff --git a/iokit/Kernel/arm/SagitUFSStorage.cpp b/iokit/Kernel/arm/SagitUFSStorage.cpp
 new file mode 100644
-index 0000000..7f0a3cf
+index 0000000..8adb0c6
 --- /dev/null
 +++ b/iokit/Kernel/arm/SagitUFSStorage.cpp
 @@ -0,0 +1,1394 @@
@@ -27674,7 +27674,7 @@ index 0000000..7f0a3cf
 +	OSObject *obj;
 +	OSDictionary *person = NULL;
 +	OSString *cls = NULL;
-+	OSSymbol *sym;
++	const OSSymbol *sym;
 +	SInt32 gen = 0;
 +	SInt32 score = 0;
 +	IOService *inst;
