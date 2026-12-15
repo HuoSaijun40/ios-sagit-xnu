@@ -26910,10 +26910,10 @@ index d74c063..84086c0 100644
  	}
 diff --git a/iokit/Kernel/arm/SagitUFSStorage.cpp b/iokit/Kernel/arm/SagitUFSStorage.cpp
 new file mode 100644
-index 0000000..4f04abe
+index 0000000..2d66fce
 --- /dev/null
 +++ b/iokit/Kernel/arm/SagitUFSStorage.cpp
-@@ -0,0 +1,1232 @@
+@@ -0,0 +1,1251 @@
 +/*
 + * IOKit block storage for the internal UFS LUN (sagit).
 + *
@@ -27618,12 +27618,29 @@ index 0000000..4f04abe
 + * the part of the walk that is our code: after doServiceMatch() returns and
 + * after the scope block.  Shares the sagit_mstop boot-arg.
 + */
++static int sagit_st_mstop;
++static int sagit_st_mstop_parsed;
++
++static void
++sagit_ufs_stage_parse(void)
++{
++	if (!sagit_st_mstop_parsed) {
++		sagit_st_mstop_parsed = 1;
++		PE_parse_boot_argn("sagit_mstop", &sagit_st_mstop,
++		    sizeof(sagit_st_mstop));
++	}
++}
++
 +static void
 +sagit_ufs_stage(int stage)
 +{
-+	int stop = 0;
-+
-+	if (PE_parse_boot_argn("sagit_mstop", &stop, sizeof(stop)) && stop == stage) {
++	/*
++	 * Compare against the value parsed at the top of sagit_storage_start(),
++	 * not a fresh PE_parse_boot_argn(): if the boot-args were damaged while
++	 * doServiceMatch() ran, re-parsing would silently fail and the checkpoint
++	 * would never fire.
++	 */
++	if (sagit_st_mstop == stage) {
 +		panic("SAGIT MATCH stage %d reached", stage);
 +	}
 +}
@@ -27907,6 +27924,8 @@ index 0000000..4f04abe
 +		printf("SAGIT ST: no platform to attach to\n");
 +		return EINVAL;
 +	}
++	sagit_ufs_stage_parse();
++	sagit_ufs_stage(18);
 +	error = sagit_ufs_lun_geometry(&blocks, &blockSize);
 +	if (error != 0) {
 +		printf("SAGIT ST: geometry failed %d\n", error);
