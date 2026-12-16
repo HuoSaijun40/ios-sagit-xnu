@@ -451,7 +451,7 @@ index d047621..f3e1dac 100644
  	if (dq->dq_id == 0) {
  		dq->dq_flags &= ~DQ_MOD;
 diff --git a/bsd/vfs/vfs_subr.c b/bsd/vfs/vfs_subr.c
-index f64d8c6..d24c75c 100644
+index f64d8c6..993a890 100644
 --- a/bsd/vfs/vfs_subr.c
 +++ b/bsd/vfs/vfs_subr.c
 @@ -149,6 +149,9 @@
@@ -749,7 +749,27 @@ index f64d8c6..d24c75c 100644
  static struct mount *
  vfs_getvfs_locked(fsid_t *fsid)
  {
-@@ -10995,7 +11203,7 @@ rmdir_remove_orphaned_appleDouble(vnode_t vp, vfs_context_t ctx, int * restart_f
+@@ -2102,6 +2310,9 @@ bdevvp(dev_t dev, vnode_t *vpp)
+ 		*vpp = NULLVP;
+ 		return ENODEV;
+ 	}
++#if defined(SAGIT)
++	printf("SAGIT BDEVVP: dev=%x enter\n", (unsigned)dev);
++#endif
+ 
+ 	context.vc_thread = current_thread();
+ 	context.vc_ucred = FSCRED;
+@@ -2154,6 +2365,9 @@ bdevvp(dev_t dev, vnode_t *vpp)
+ 		return error;
+ 	}
+ 	*vpp = nvp;
++#if defined(SAGIT)
++	printf("SAGIT BDEVVP: dev=%x ok vp=%p\n", (unsigned)dev, (void *)nvp);
++#endif
+ 
+ 	return 0;
+ }
+@@ -10995,7 +11209,7 @@ rmdir_remove_orphaned_appleDouble(vnode_t vp, vfs_context_t ctx, int * restart_f
  	uio_t auio = NULL;
  	int eofflag, siz = UIO_BUFF_SIZE, alloc_size = 0, nentries = 0;
  	int open_flag = 0, full_erase_flag = 0;

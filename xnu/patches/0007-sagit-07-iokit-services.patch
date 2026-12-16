@@ -19460,10 +19460,10 @@ index 0000000..698555d
 +#endif /* !_IOMEDIA_H */
 diff --git a/iokit/IOStorageFamily/IOMediaBSDClient.cpp b/iokit/IOStorageFamily/IOMediaBSDClient.cpp
 new file mode 100644
-index 0000000..89b1255
+index 0000000..f90f4b2
 --- /dev/null
 +++ b/iokit/IOStorageFamily/IOMediaBSDClient.cpp
-@@ -0,0 +1,4155 @@
+@@ -0,0 +1,4167 @@
 +/*
 + * Copyright (c) 1998-2014 Apple Inc. All rights reserved.
 + *
@@ -19974,6 +19974,18 @@ index 0000000..89b1255
 +    //
 +    // Create bdevsw and cdevsw nodes for the given media object.
 +    //
++
++#if defined(SAGIT)
++    {
++        static unsigned sagit_cn_seq;
++
++        if (sagit_cn_seq < 24) {
++            sagit_cn_seq++;
++            IOLog("SAGIT CN %u: createNodes %s media=%p\n", sagit_cn_seq,
++                  media && media->getName() ? media->getName() : "<noname>", media);
++        }
++    }
++#endif
 +    // This method assumes that the table (and termination) lock is held.
 +    //
 +
@@ -26732,7 +26744,7 @@ index 7a32a23..17a08ed 100644
  		}
  
 diff --git a/iokit/Kernel/IOService.cpp b/iokit/Kernel/IOService.cpp
-index d244294..3b57af3 100644
+index d244294..9a66907 100644
 --- a/iokit/Kernel/IOService.cpp
 +++ b/iokit/Kernel/IOService.cpp
 @@ -5116,6 +5116,12 @@ IOService::publishHiddenMediaApplier(const OSObject * entry, void * context)
@@ -26899,7 +26911,65 @@ index d244294..3b57af3 100644
  }
  
  UInt32
-@@ -6520,6 +6602,7 @@ IOService::waitForService( OSDictionary * matching,
+@@ -5527,6 +5609,33 @@ IOService::waitQuietWithOptions( uint64_t timeout, IOOptionBits options )
+ 	bool     multipleEntries;
+ 	bool     dopanic = false;
+ 
++#if defined(SAGIT)
++	/*
++	 * 0260: no IOKit job thread on this port.  A service that went through
++	 * registerService()/startMatching() keeps its NeedConfig state (and the
++	 * kIOServiceBusyStateMask count that came with it) because the queued
++	 * match job never runs.  APFS's device lookup (0x617d4f0) calls
++	 * waitQuiet(UINT64_MAX) on the volume once copyMatchingService() returns
++	 * it: after "apfs: mountroot called!" that waitForState never wakes up,
++	 * which is where v298r parked.  Treat every service as quiet, the same
++	 * decision 0256 made inside _IOMediaWaitQuietOrInactive().
++	 */
++	{
++		static unsigned sagit_wq_seq;
++
++		if (sagit_wq_seq < 40) {
++			sagit_wq_seq++;
++			IOLog("SAGIT WQ %u: skip waitQuiet %s busy=%x timeout=%llx\n",
++			    sagit_wq_seq, getName() ? getName() : "<noname>",
++			    (uint32_t)(__state[1] & kIOServiceBusyStateMask),
++			    timeout);
++		}
++	}
++	(void)timeout;
++	(void)options;
++	return kIOReturnSuccess;
++#endif
++
+ #if KASAN
+ 	/*
+ 	 * On kasan kernels, everything takes longer, so double the number of
+@@ -6103,6 +6212,23 @@ IOService::copyMatchingService( OSDictionary * matching )
+ 	service = (IOService *) copyExistingServices( matching,
+ 	    kIOServiceMatchedState, kIONotifyOnce );
+ 
++#if defined(SAGIT)
++	/*
++	 * 0260: trace what APFS's lookups find.  The serial console is all a
++	 * photo of a hung boot shows, so print the class of each match.
++	 */
++	{
++		static unsigned sagit_cms_seq;
++
++		if (sagit_cms_seq < 40) {
++			sagit_cms_seq++;
++			IOLog("SAGIT CMS %u: %p %s\n", sagit_cms_seq,
++			    service, service != NULL ?
++			    service->getMetaClass()->getClassName() : "-");
++		}
++	}
++#endif
++
+ 	UNLOCKNOTIFY();
+ 
+ 	return service;
+@@ -6520,6 +6646,7 @@ IOService::waitForService( OSDictionary * matching,
  {
  	IOService * result;
  	uint64_t    timeoutNS;
@@ -26907,7 +26977,7 @@ index d244294..3b57af3 100644
  
  	if (timeout) {
  		timeoutNS = timeout->tv_sec;
-@@ -6529,8 +6612,36 @@ IOService::waitForService( OSDictionary * matching,
+@@ -6529,8 +6656,36 @@ IOService::waitForService( OSDictionary * matching,
  		timeoutNS = UINT64_MAX;
  	}
  
@@ -26969,10 +27039,10 @@ index d74c063..84086c0 100644
  	}
 diff --git a/iokit/Kernel/arm/SagitUFSStorage.cpp b/iokit/Kernel/arm/SagitUFSStorage.cpp
 new file mode 100644
-index 0000000..393e646
+index 0000000..1baaa9b
 --- /dev/null
 +++ b/iokit/Kernel/arm/SagitUFSStorage.cpp
-@@ -0,0 +1,2160 @@
+@@ -0,0 +1,2162 @@
 +/*
 + * IOKit block storage for the internal UFS LUN (sagit).
 + *
@@ -28559,6 +28629,8 @@ index 0000000..393e646
 +		vols[i]->sagitMarkMatched();
 +		sagit_storage_probe_media_lookup(vols[i], i * 2);
 +	}
++	/* 0260: also visible on the serial console, without needing a panic. */
++	printf("SAGIT LK: %x\n", sagit_st_lookup_result);
 +	if (am != NULL) {
 +		sagit_apfs_walk_note(am, 2);
 +	}
