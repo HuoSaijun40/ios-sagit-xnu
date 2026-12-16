@@ -31,25 +31,26 @@ index 3ded78c..833d08a 100644
  typedef struct IORPC IORPC;
  
 diff --git a/iokit/IOKit/IOService.h b/iokit/IOKit/IOService.h
-index dc0297d..fe7ffa0 100644
+index dc0297d..ee46ee8 100644
 --- a/iokit/IOKit/IOService.h
 +++ b/iokit/IOKit/IOService.h
-@@ -632,6 +632,20 @@ public:
+@@ -632,6 +632,21 @@ public:
  
  	bool isInactive( void ) const;
  
 +#if defined(SAGIT)
-+/* SAGIT: this port has no IOKit job thread.  The storage objects that
-+ * bsd_init builds by hand (sagit_sm=4) are init/attach/probe/start'ed
-+ * directly, never through doServiceMatch(), so __state[0] stays 0 -- the
-+ * matched bit never lands and IOService::copyMatchingService() (which
-+ * filters on kIOServiceMatchedState) cannot see them.  APFS container_rootmount
-+ * resolves its dev_t through copyMatchingService(IOMedia + BSD Major/Minor),
-+ * so without this bit the volume is invisible there and apfs mount returns
-+ * ENOENT (2).  Call after a successful manual start(). */
-+	void sagitMarkMatched( void ) {
-+		__state[0] |= (kIOServiceRegisteredState | kIOServiceMatchedState);
-+	}
++/* SAGIT 0257/0258: with no IOKit job thread, the services that bsd_init builds
++ * by hand (sagit_sm=4) never go through doServiceMatch().  That leaves out
++ * both things copyMatchingService() relies on:
++ *   - the instance is never inserted into its metaclass instance set
++ *     (applyToInstancesOfClassName() walks exactly that set), and
++ *   - __state[0] keeps no Registered/Matched bits (instanceMatch() filters on
++ *     kIOServiceMatchedState).
++ * APFS container_rootmount resolves the root volume's dev_t through
++ * copyMatchingService(IOMedia + BSD Major/Minor); without both, the volume is
++ * invisible there and apfs mount returns ENOENT (2).  Call after a successful
++ * manual start().  Idempotent.  Defined in IOService.cpp. */
++	void sagitMarkMatched( void );
 +#endif
 +
  /* Stack creation */
@@ -26731,7 +26732,7 @@ index 7a32a23..17a08ed 100644
  		}
  
 diff --git a/iokit/Kernel/IOService.cpp b/iokit/Kernel/IOService.cpp
-index d244294..70b6454 100644
+index d244294..3b57af3 100644
 --- a/iokit/Kernel/IOService.cpp
 +++ b/iokit/Kernel/IOService.cpp
 @@ -5116,6 +5116,12 @@ IOService::publishHiddenMediaApplier(const OSObject * entry, void * context)
@@ -26780,7 +26781,7 @@ index d244294..70b6454 100644
  	FindRootMediaContext ctx = { .services = NULL, .parent = parent };
  
  	if (wasHiding) {
-@@ -5227,6 +5251,23 @@ IOService::canTerminateForReplacement(IOService * client)
+@@ -5227,6 +5251,46 @@ IOService::canTerminateForReplacement(IOService * client)
  	return true;
  }
  
@@ -26801,10 +26802,33 @@ index d244294..70b6454 100644
 +	}
 +}
 +
++/*
++ * SAGIT 0257/0258: do the two pieces of doServiceMatch() that later lookups
++ * depend on, without running the matching itself (which needs the job thread
++ * this port lacks and has crashed at its epilogue before):
++ *   - insert the instance into its metaclass instance set, which is what
++ *     OSMetaClass::applyToInstancesOfClassName() (used by copyExistingServices /
++ *     copyMatchingService) enumerates.  addInstance() also links the set into
++ *     the superclass chain, so an AppleAPFSVolume instance shows up in the
++ *     "IOMedia" set.
++ *   - set Registered|Matched, which instanceMatch() filters on.
++ * Guarded by FirstPublishState, mirroring doServiceMatch(), so repeated calls
++ * are a no-op.
++ */
++void
++IOService::sagitMarkMatched( void )
++{
++	if (0 == (__state[0] & kIOServiceFirstPublishState)) {
++		getMetaClass()->addInstance(this);
++		__state[0] |= kIOServiceFirstPublishState;
++	}
++	__state[0] |= (kIOServiceRegisteredState | kIOServiceMatchedState);
++}
++
  void
  IOService::doServiceMatch( IOOptionBits options )
  {
-@@ -5240,6 +5281,8 @@ IOService::doServiceMatch( IOOptionBits options )
+@@ -5240,6 +5304,8 @@ IOService::doServiceMatch( IOOptionBits options )
  	bool                didRegister;
  	OSArray *           notifiers[2] = {NULL};
  
@@ -26813,7 +26837,7 @@ index d244294..70b6454 100644
  //    job->nub->deliverNotification( gIOPublishNotification,
  //                              kIOServiceRegisteredState, 0xffffffff );
  
-@@ -5247,6 +5290,7 @@ IOService::doServiceMatch( IOOptionBits options )
+@@ -5247,6 +5313,7 @@ IOService::doServiceMatch( IOOptionBits options )
  		matches = gIOCatalogue->findDrivers( this, &catalogGeneration );
  		// the matches list should always be created by findDrivers()
  		if (matches) {
@@ -26821,7 +26845,7 @@ index d244294..70b6454 100644
  			lockForArbitration();
  			if (0 == (__state[0] & kIOServiceFirstPublishState)) {
  				getMetaClass()->addInstance(this);
-@@ -5286,15 +5330,21 @@ IOService::doServiceMatch( IOOptionBits options )
+@@ -5286,15 +5353,21 @@ IOService::doServiceMatch( IOOptionBits options )
  
  			UNLOCKNOTIFY();
  			unlockForArbitration();
@@ -26843,7 +26867,7 @@ index d244294..70b6454 100644
  			} else {
  				matches->release();
  			}
-@@ -5326,9 +5376,12 @@ IOService::doServiceMatch( IOOptionBits options )
+@@ -5326,9 +5399,12 @@ IOService::doServiceMatch( IOOptionBits options )
  		}
  	}
  
@@ -26856,7 +26880,7 @@ index d244294..70b6454 100644
  	if (resourceKeys) {
  		resourceKeys->release();
  	}
-@@ -5336,12 +5389,18 @@ IOService::doServiceMatch( IOOptionBits options )
+@@ -5336,12 +5412,18 @@ IOService::doServiceMatch( IOOptionBits options )
  	invokeNotifiers(&notifiers[0]);
  	invokeNotifiers(&notifiers[1]);
  
@@ -26875,7 +26899,7 @@ index d244294..70b6454 100644
  }
  
  UInt32
-@@ -6520,6 +6579,7 @@ IOService::waitForService( OSDictionary * matching,
+@@ -6520,6 +6602,7 @@ IOService::waitForService( OSDictionary * matching,
  {
  	IOService * result;
  	uint64_t    timeoutNS;
@@ -26883,7 +26907,7 @@ index d244294..70b6454 100644
  
  	if (timeout) {
  		timeoutNS = timeout->tv_sec;
-@@ -6529,8 +6589,36 @@ IOService::waitForService( OSDictionary * matching,
+@@ -6529,8 +6612,36 @@ IOService::waitForService( OSDictionary * matching,
  		timeoutNS = UINT64_MAX;
  	}
  
@@ -26945,10 +26969,10 @@ index d74c063..84086c0 100644
  	}
 diff --git a/iokit/Kernel/arm/SagitUFSStorage.cpp b/iokit/Kernel/arm/SagitUFSStorage.cpp
 new file mode 100644
-index 0000000..cff8c23
+index 0000000..55efa5f
 --- /dev/null
 +++ b/iokit/Kernel/arm/SagitUFSStorage.cpp
-@@ -0,0 +1,2087 @@
+@@ -0,0 +1,2160 @@
 +/*
 + * IOKit block storage for the internal UFS LUN (sagit).
 + *
@@ -27101,6 +27125,13 @@ index 0000000..cff8c23
 +static unsigned sagit_st_match_scope;
 +static unsigned sagit_st_named_media;   /* nodes whose Content was non-null */
 +static unsigned sagit_st_depth4_media;  /* partitions: children of the scheme */
++/* 0258: result of reproducing APFS container_rootmount's lookup here:
++ * copyMatchingService(IOMedia + IOPropertyMatch{BSD Major, BSD Minor}).
++ * 2 bits per volume: 0 not found, 1 found (not AppleAPFSVolume), 3 found and
++ * AppleAPFSVolume; 4 = volume has no BSD Major/Minor. Printed as lk= in the
++ * [ST ...] summary so one photo says whether the instance-set/state fix made
++ * the volume visible to copyMatchingService(). */
++static unsigned sagit_st_lookup_result;
 +
 +static SagitUFSBlockDevice *sagit_storage_device;
 +
@@ -27406,7 +27437,7 @@ index 0000000..cff8c23
 +	    " [ST start=%d dev=%d drv=%u sch=%u blk=%u mbr=%04x g4k=%08x"
 +	    " pt0=%08x pt1=%08x pt2=%08x pg=%u tl=%u ec=%u es=%u p2=%u am=%u"
 +	    " mt=%u mw=%u ac=%u hc=%08x sm=%u sc=%u media=%u depth=%u"
-+	    " ap=%u/%d/%u]%s",
++	    " ap=%u/%d/%u lk=%x]%s",
 +	    sagit_st_started, sagit_storage_device != NULL ? 1 : 0,
 +	    sagit_st_driver_state, sagit_st_scheme_state,
 +	    sagit_st_block_size,
@@ -27420,7 +27451,8 @@ index 0000000..cff8c23
 +	    sagit_st_matched_nodes, sagit_st_match_scope,
 +	    sagit_st_media_count, sagit_st_depth_max,
 +	    sagit_st_apfs_probe_state, (int)sagit_st_apfs_probe_score,
-+	    sagit_st_apfs_started, sagit_st_apfs_note);
++	    sagit_st_apfs_started, sagit_st_lookup_result,
++	    sagit_st_apfs_note);
 +	return line;
 +}
 +
@@ -28385,6 +28417,70 @@ index 0000000..cff8c23
 +}
 +
 +/*
++ * 0258: reproduce APFS container_rootmount's volume lookup from this side:
++ * IOService::serviceMatching("IOMedia") + IOPropertyMatch{BSD Major, BSD Minor}
++ * -> IOService::copyMatchingService().  Results are packed into
++ * sagit_st_lookup_result (2 bits per volume, plus 4 for missing BSD props) and
++ * shown as lk= in the panic summary.  Needs copyMatchingService to see the
++ * volume: the instance must be in its metaclass instance set (addInstance) and
++ * carry kIOServiceMatchedState -- both done by sagitMarkMatched().
++ */
++static void
++sagit_storage_probe_media_lookup(IOMedia *volume, unsigned shift)
++{
++	OSDictionary *matching;
++	OSDictionary *props;
++	OSNumber *maj;
++	OSNumber *min;
++	OSNumber *n;
++	IOService *found;
++	unsigned res = 0;
++
++	if (volume == NULL || shift > 6) {
++		return;
++	}
++	maj = OSDynamicCast(OSNumber, volume->getProperty("BSD Major"));
++	min = OSDynamicCast(OSNumber, volume->getProperty("BSD Minor"));
++	if (maj == NULL || min == NULL) {
++		sagit_st_lookup_result |= (4u << shift);
++		return;
++	}
++	matching = IOService::serviceMatching("IOMedia");
++	props = OSDictionary::withCapacity(2);
++	if (matching == NULL || props == NULL) {
++		if (matching != NULL) {
++			matching->release();
++		}
++		if (props != NULL) {
++			props->release();
++		}
++		return;
++	}
++	n = OSNumber::withNumber(maj->unsigned32BitValue(), 32);
++	if (n != NULL) {
++		props->setObject("BSD Major", n);
++		n->release();
++	}
++	n = OSNumber::withNumber(min->unsigned32BitValue(), 32);
++	if (n != NULL) {
++		props->setObject("BSD Minor", n);
++		n->release();
++	}
++	matching->setObject("IOPropertyMatch", props);
++	props->release();
++	found = IOService::copyMatchingService(matching);
++	if (found != NULL) {
++		res = 1;
++		if (found->metaCast("AppleAPFSVolume") != NULL) {
++			res |= 2;
++		}
++		found->release();
++	}
++	matching->release();
++	sagit_st_lookup_result |= (res << shift);
++}
++
++/*
 + * 0255: after AppleAPFSContainerScheme is up and has published its
 + * AppleAPFSMedia, match AppleAPFSContainer against that media (it reads the
 + * container and publishes AppleAPFSVolume children), then give the container
@@ -28461,6 +28557,7 @@ index 0000000..cff8c23
 +		 * doServiceMatch(), so give it the matched-state bit.
 +		 */
 +		vols[i]->sagitMarkMatched();
++		sagit_storage_probe_media_lookup(vols[i], i * 2);
 +	}
 +	if (am != NULL) {
 +		sagit_apfs_walk_note(am, 2);
