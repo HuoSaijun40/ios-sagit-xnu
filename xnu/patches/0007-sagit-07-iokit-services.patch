@@ -30,6 +30,31 @@ index 3ded78c..833d08a 100644
  };
  typedef struct IORPC IORPC;
  
+diff --git a/iokit/IOKit/IOService.h b/iokit/IOKit/IOService.h
+index dc0297d..fe7ffa0 100644
+--- a/iokit/IOKit/IOService.h
++++ b/iokit/IOKit/IOService.h
+@@ -632,6 +632,20 @@ public:
+ 
+ 	bool isInactive( void ) const;
+ 
++#if defined(SAGIT)
++/* SAGIT: this port has no IOKit job thread.  The storage objects that
++ * bsd_init builds by hand (sagit_sm=4) are init/attach/probe/start'ed
++ * directly, never through doServiceMatch(), so __state[0] stays 0 -- the
++ * matched bit never lands and IOService::copyMatchingService() (which
++ * filters on kIOServiceMatchedState) cannot see them.  APFS container_rootmount
++ * resolves its dev_t through copyMatchingService(IOMedia + BSD Major/Minor),
++ * so without this bit the volume is invisible there and apfs mount returns
++ * ENOENT (2).  Call after a successful manual start(). */
++	void sagitMarkMatched( void ) {
++		__state[0] |= (kIOServiceRegisteredState | kIOServiceMatchedState);
++	}
++#endif
++
+ /* Stack creation */
+ 
+ /*! @function registerService
 diff --git a/iokit/IOKit/storage/IOAppleLabelScheme.h b/iokit/IOKit/storage/IOAppleLabelScheme.h
 new file mode 100644
 index 0000000..3eb950f
@@ -26920,10 +26945,10 @@ index d74c063..84086c0 100644
  	}
 diff --git a/iokit/Kernel/arm/SagitUFSStorage.cpp b/iokit/Kernel/arm/SagitUFSStorage.cpp
 new file mode 100644
-index 0000000..46ce565
+index 0000000..cff8c23
 --- /dev/null
 +++ b/iokit/Kernel/arm/SagitUFSStorage.cpp
-@@ -0,0 +1,2059 @@
+@@ -0,0 +1,2087 @@
 +/*
 + * IOKit block storage for the internal UFS LUN (sagit).
 + *
@@ -28073,6 +28098,13 @@ index 0000000..46ce565
 +	}
 +	if (newInst->start(media)) {
 +		sagit_st_apfs_started = 1;
++		/*
++		 * 0257: there is no job thread to run doServiceMatch(), so the
++		 * matched-state bit never lands.  copyMatchingService() filters on
++		 * it; without it APFS container_rootmount cannot resolve the
++		 * volume's dev_t and apfs mount returns ENOENT (2).
++		 */
++		newInst->sagitMarkMatched();
 +		printf("SAGIT ST: apfs scheme started\n");
 +	} else {
 +		sagit_st_apfs_started = 2;
@@ -28308,6 +28340,7 @@ index 0000000..46ce565
 +	}
 +	if (newInst->start(media)) {
 +		st |= 0x10;
++		newInst->sagitMarkMatched();
 +		if (newInst != inst) {
 +			inst->release();
 +		}
@@ -28382,6 +28415,12 @@ index 0000000..46ce565
 +		sagit_apfs_note_append(" [ap2:no am]");
 +		return;
 +	}
++	/*
++	 * 0257: the container scheme was started by hand, so its AppleAPFSMedia
++	 * child never went through doServiceMatch() either.  Mark it matched so
++	 * copyMatchingService() can see it.
++	 */
++	am->sagitMarkMatched();
 +	sagit_apfs_note_append(" [am st=%x]", (unsigned)am->getState());
 +
 +	score = 0;
@@ -28415,6 +28454,13 @@ index 0000000..46ce565
 +		    "AppleAPFSVolumeBSDClient", &score, &st);
 +		sagit_apfs_note_append(" [vb%u=%u/%d/%u]", i, st,
 +		    (int)score, svc != NULL ? 1 : 0);
++		/*
++		 * 0257: this volume media is what APFS container_rootmount finds
++		 * through IOService::copyMatchingService(IOMedia + BSD Major/Minor).
++		 * It was published by AppleAPFSContainer::start(), not by
++		 * doServiceMatch(), so give it the matched-state bit.
++		 */
++		vols[i]->sagitMarkMatched();
 +	}
 +	if (am != NULL) {
 +		sagit_apfs_walk_note(am, 2);
@@ -28578,6 +28624,7 @@ index 0000000..46ce565
 +		 * sagit_sm= so one boot can name the culprit.
 +		 */
 +		partition->registerService();
++		partition->sagitMarkMatched();
 +		/*
 +		 * Both probes below are opt-in (sagit_ac=1).  A plain boot has to be
 +		 * exactly what v283 was: that boot reached vfs_mountroot and printed
@@ -28712,6 +28759,7 @@ index 0000000..46ce565
 +	if (newScheme != scheme) {
 +		scheme->release();
 +	}
++	newScheme->sagitMarkMatched();
 +	sagit_st_scheme_state = 1;
 +	sagit_st_log_append("ST scheme: published (score %d)\n", (int)score);
 +}
@@ -28761,6 +28809,7 @@ index 0000000..46ce565
 +	 * this the media tree stays empty and every filesystem gets ENOENT.
 +	 */
 +	if (device->start(platform)) {
++		device->sagitMarkMatched();
 +		sagit_st_log_append("ST publish: device started\n");
 +	} else {
 +		printf("SAGIT ST: device start failed\n");
@@ -28810,6 +28859,7 @@ index 0000000..46ce565
 +				driver->release();
 +			} else {
 +				sagit_st_driver_state = 1;
++				driver->sagitMarkMatched();
 +				sagit_st_log_append("ST publish: driver started\n");
 +			}
 +		}
@@ -28824,6 +28874,9 @@ index 0000000..46ce565
 +
 +		int scope = 0;
 +
++		if (whole != NULL) {
++			whole->sagitMarkMatched();
++		}
 +		sagit_storage_sample_boot_sector();
 +		sagit_storage_start_scheme(whole);
 +		sagit_storage_publish_apfs(whole);
