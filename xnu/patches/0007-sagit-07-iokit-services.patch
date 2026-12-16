@@ -26969,7 +26969,7 @@ index d74c063..84086c0 100644
  	}
 diff --git a/iokit/Kernel/arm/SagitUFSStorage.cpp b/iokit/Kernel/arm/SagitUFSStorage.cpp
 new file mode 100644
-index 0000000..55efa5f
+index 0000000..393e646
 --- /dev/null
 +++ b/iokit/Kernel/arm/SagitUFSStorage.cpp
 @@ -0,0 +1,2160 @@
@@ -28426,7 +28426,7 @@ index 0000000..55efa5f
 + * carry kIOServiceMatchedState -- both done by sagitMarkMatched().
 + */
 +static void
-+sagit_storage_probe_media_lookup(IOMedia *volume, unsigned shift)
++sagit_storage_probe_media_lookup(IOService *volume, unsigned shift)
 +{
 +	OSDictionary *matching;
 +	OSDictionary *props;
