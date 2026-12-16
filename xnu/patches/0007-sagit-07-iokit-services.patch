@@ -26744,7 +26744,7 @@ index 7a32a23..17a08ed 100644
  		}
  
 diff --git a/iokit/Kernel/IOService.cpp b/iokit/Kernel/IOService.cpp
-index d244294..9a66907 100644
+index 8559a66..26c1f9e 100644
 --- a/iokit/Kernel/IOService.cpp
 +++ b/iokit/Kernel/IOService.cpp
 @@ -5116,6 +5116,12 @@ IOService::publishHiddenMediaApplier(const OSObject * entry, void * context)
@@ -26911,10 +26911,10 @@ index d244294..9a66907 100644
  }
  
  UInt32
-@@ -5527,6 +5609,33 @@ IOService::waitQuietWithOptions( uint64_t timeout, IOOptionBits options )
- 	bool     multipleEntries;
- 	bool     dopanic = false;
- 
+@@ -5514,6 +5596,33 @@ IOService::waitForState( UInt32 mask, UInt32 value,
+ IOReturn
+ IOService::waitQuietWithOptions( uint64_t timeout, IOOptionBits options )
+ {
 +#if defined(SAGIT)
 +	/*
 +	 * 0260: no IOKit job thread on this port.  A service that went through
@@ -26942,10 +26942,10 @@ index d244294..9a66907 100644
 +	return kIOReturnSuccess;
 +#endif
 +
- #if KASAN
- 	/*
- 	 * On kasan kernels, everything takes longer, so double the number of
-@@ -6103,6 +6212,23 @@ IOService::copyMatchingService( OSDictionary * matching )
+ 	IOReturn ret;
+ 	uint32_t loops, timeoutExtensions;
+ 	char *   busyEntriesString = NULL;
+@@ -6124,6 +6233,23 @@ IOService::copyMatchingService( OSDictionary * matching )
  	service = (IOService *) copyExistingServices( matching,
  	    kIOServiceMatchedState, kIONotifyOnce );
  
@@ -26969,7 +26969,7 @@ index d244294..9a66907 100644
  	UNLOCKNOTIFY();
  
  	return service;
-@@ -6520,6 +6646,7 @@ IOService::waitForService( OSDictionary * matching,
+@@ -6541,6 +6667,7 @@ IOService::waitForService( OSDictionary * matching,
  {
  	IOService * result;
  	uint64_t    timeoutNS;
@@ -26977,7 +26977,7 @@ index d244294..9a66907 100644
  
  	if (timeout) {
  		timeoutNS = timeout->tv_sec;
-@@ -6529,8 +6656,36 @@ IOService::waitForService( OSDictionary * matching,
+@@ -6550,8 +6677,36 @@ IOService::waitForService( OSDictionary * matching,
  		timeoutNS = UINT64_MAX;
  	}
  
