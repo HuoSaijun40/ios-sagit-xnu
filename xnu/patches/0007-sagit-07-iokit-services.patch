@@ -26910,7 +26910,7 @@ index d74c063..84086c0 100644
  	}
 diff --git a/iokit/Kernel/arm/SagitUFSStorage.cpp b/iokit/Kernel/arm/SagitUFSStorage.cpp
 new file mode 100644
-index 0000000..11c456d
+index 0000000..d075077
 --- /dev/null
 +++ b/iokit/Kernel/arm/SagitUFSStorage.cpp
 @@ -0,0 +1,1694 @@
@@ -27253,7 +27253,7 @@ index 0000000..11c456d
 +	if (uuid == NULL || dev_out == NULL || sagit_storage_device == NULL) {
 +		return 0;
 +	}
-+	media = sagit_find_media_uuid(sagit_storage_device, uuid, 0);
++	media = sagit_find_media_uuid(reinterpret_cast<IOService *>(sagit_storage_device), uuid, 0);
 +	if (media == NULL) {
 +		sagit_apfs_note_append(" [root:no UUID media %s]", uuid);
 +		return 0;
