@@ -26910,10 +26910,10 @@ index d74c063..84086c0 100644
  	}
 diff --git a/iokit/Kernel/arm/SagitUFSStorage.cpp b/iokit/Kernel/arm/SagitUFSStorage.cpp
 new file mode 100644
-index 0000000..8adb0c6
+index 0000000..11c456d
 --- /dev/null
 +++ b/iokit/Kernel/arm/SagitUFSStorage.cpp
-@@ -0,0 +1,1394 @@
+@@ -0,0 +1,1694 @@
 +/*
 + * IOKit block storage for the internal UFS LUN (sagit).
 + *
@@ -26950,6 +26950,7 @@ index 0000000..8adb0c6
 +#include <IOKit/storage/IOBlockStorageDevice.h>
 +#include <IOKit/storage/IOBlockStorageDriver.h>
 +#include <IOKit/storage/IOGUIDPartitionScheme.h>
++#include <IOKit/storage/IOMediaBSDClient.h>
 +#include <IOKit/storage/IOMedia.h>
 +#include <IOKit/IOCatalogue.h>
 +#include <libkern/c++/OSMetaClass.h>
@@ -27055,6 +27056,12 @@ index 0000000..8adb0c6
 + * 3 the full sweep.  Default 0: matching has already proved able to reach a
 + * wild pointer, so it is opt-in until we know which node does it. */
 +static IOMedia * sagit_st_apfs_container;
++/* 0253: APFS attach diagnostics, printed in the FS[6] summary line. */
++static unsigned sagit_st_apfs_probe_state; /* 1 NULL, 2 same inst, 3 other inst */
++static SInt32 sagit_st_apfs_probe_score;
++static unsigned sagit_st_apfs_started; /* 1 start() true, 2 start() false */
++static char sagit_st_apfs_note[1024];
++static size_t sagit_st_apfs_note_used;
 +static unsigned sagit_st_match_scope;
 +static unsigned sagit_st_named_media;   /* nodes whose Content was non-null */
 +static unsigned sagit_st_depth4_media;  /* partitions: children of the scheme */
@@ -27082,6 +27089,219 @@ index 0000000..8adb0c6
 +	}
 +}
 +
++static void
++sagit_apfs_note_append(const char *fmt, ...)
++{
++	va_list ap;
++	int n;
++
++	if (sagit_st_apfs_note_used >= sizeof(sagit_st_apfs_note) - 1) {
++		return;
++	}
++	va_start(ap, fmt);
++	n = vsnprintf(sagit_st_apfs_note + sagit_st_apfs_note_used,
++	    sizeof(sagit_st_apfs_note) - sagit_st_apfs_note_used, fmt, ap);
++	va_end(ap);
++	if (n > 0) {
++		sagit_st_apfs_note_used += (size_t)n;
++		if (sagit_st_apfs_note_used > sizeof(sagit_st_apfs_note) - 1) {
++			sagit_st_apfs_note_used = sizeof(sagit_st_apfs_note) - 1;
++		}
++	}
++}
++
++/* Record what the manual APFS attach actually left in the registry tree. */
++static void
++sagit_apfs_walk_note(IOService *service, int depth)
++{
++	OSIterator *it;
++	OSObject *obj;
++
++	if (service == NULL || depth > 5) {
++		return;
++	}
++	it = service->getChildIterator(gIOServicePlane);
++	if (it == NULL) {
++		return;
++	}
++	while ((obj = it->getNextObject()) != NULL) {
++		IOService *child = OSDynamicCast(IOService, obj);
++		const OSMetaClass *mc;
++		const char *cn = "?";
++		OSObject *uo;
++		OSString *u;
++		OSString *c;
++		OSString *b;
++		OSString *l;
++
++		if (child == NULL) {
++			continue;
++		}
++		mc = child->getMetaClass();
++		if (mc != NULL && mc->getClassName() != NULL) {
++			cn = mc->getClassName();
++		}
++		c = OSDynamicCast(OSString, child->getProperty("Content"));
++		l = OSDynamicCast(OSString, child->getProperty("Location"));
++		b = OSDynamicCast(OSString, child->getProperty("BSD Name"));
++		uo = child->getProperty("UUID");
++		u = OSDynamicCast(OSString, uo);
++		sagit_apfs_note_append(" [d%d %s", depth, cn);
++		if (c != NULL && c->getCStringNoCopy() != NULL) {
++			sagit_apfs_note_append(" C=%s", c->getCStringNoCopy());
++		}
++		if (l != NULL && l->getCStringNoCopy() != NULL) {
++			sagit_apfs_note_append(" L=%s", l->getCStringNoCopy());
++		}
++		if (uo != NULL) {
++			sagit_apfs_note_append(" U=%s",
++			    (u != NULL && u->getCStringNoCopy() != NULL) ?
++			    u->getCStringNoCopy() : "<nonstr>");
++		}
++		if (b != NULL && b->getCStringNoCopy() != NULL) {
++			sagit_apfs_note_append(" B=%s", b->getCStringNoCopy());
++		}
++		sagit_apfs_note_append("]");
++		sagit_apfs_walk_note(child, depth + 1);
++	}
++	it->release();
++}
++
++static char
++sagit_uuid_upper(char c)
++{
++	return (c >= 'a' && c <= 'z') ? (char)(c - 'a' + 'A') : c;
++}
++
++static bool
++sagit_uuid_eq(const char *a, const char *b)
++{
++	if (a == NULL || b == NULL) {
++		return false;
++	}
++	while (*a != '\0' || *b != '\0') {
++		while (*a == '-') {
++			a++;
++		}
++		while (*b == '-') {
++			b++;
++		}
++		if (sagit_uuid_upper(*a) != sagit_uuid_upper(*b)) {
++			return false;
++		}
++		if (*a == '\0') {
++			break;
++		}
++		a++;
++		b++;
++	}
++	return true;
++}
++
++static IOMedia *
++sagit_find_media_uuid(IOService *service, const char *uuid, int depth)
++{
++	OSIterator *it;
++	OSObject *obj;
++
++	if (service == NULL || depth > 6) {
++		return NULL;
++	}
++	it = service->getChildIterator(gIOServicePlane);
++	if (it == NULL) {
++		return NULL;
++	}
++	while ((obj = it->getNextObject()) != NULL) {
++		IOService *child = OSDynamicCast(IOService, obj);
++		IOMedia *m = OSDynamicCast(IOMedia, child);
++
++		if (m != NULL) {
++			OSString *u = OSDynamicCast(OSString,
++			    m->getProperty("UUID"));
++
++			if (u != NULL && u->getCStringNoCopy() != NULL &&
++			    sagit_uuid_eq(u->getCStringNoCopy(), uuid)) {
++				it->release();
++				return m;
++			}
++		}
++		if (child != NULL) {
++			IOMedia *found = sagit_find_media_uuid(child, uuid,
++			    depth + 1);
++
++			if (found != NULL) {
++				it->release();
++				return found;
++			}
++		}
++	}
++	it->release();
++	return NULL;
++}
++
++/* Opt-in (sagit_root=1): turn the IOMedia matching boot-uuid into a dev_t. */
++extern "C" int
++sagit_storage_attach_root(const char *uuid, dev_t *dev_out, char *name,
++    size_t name_len)
++{
++	IOMedia *media;
++	OSNumber *maj;
++	OSNumber *min;
++	OSString *bn;
++	dev_t dev;
++
++	if (uuid == NULL || dev_out == NULL || sagit_storage_device == NULL) {
++		return 0;
++	}
++	media = sagit_find_media_uuid(sagit_storage_device, uuid, 0);
++	if (media == NULL) {
++		sagit_apfs_note_append(" [root:no UUID media %s]", uuid);
++		return 0;
++	}
++	maj = OSDynamicCast(OSNumber, media->getProperty("BSD Major"));
++	min = OSDynamicCast(OSNumber, media->getProperty("BSD Minor"));
++	if (maj == NULL || min == NULL) {
++		IOMediaBSDClient *client = new IOMediaBSDClient;
++
++		if (client == NULL) {
++			return 0;
++		}
++		if (!client->init()) {
++			client->release();
++			return 0;
++		}
++		if (!client->attach(media)) {
++			client->release();
++			return 0;
++		}
++		if (!client->start(media)) {
++			client->detach(media);
++			client->release();
++			return 0;
++		}
++		maj = OSDynamicCast(OSNumber, media->getProperty("BSD Major"));
++		min = OSDynamicCast(OSNumber, media->getProperty("BSD Minor"));
++	}
++	if (maj == NULL || min == NULL) {
++		sagit_apfs_note_append(" [root:matched UUID but no BSD major/minor]");
++		return 0;
++	}
++	dev = makedev(maj->unsigned32BitValue(), min->unsigned32BitValue());
++	bn = OSDynamicCast(OSString, media->getProperty("BSD Name"));
++	if (name != NULL && name_len > 0) {
++		if (bn != NULL && bn->getCStringNoCopy() != NULL) {
++			strlcpy(name, bn->getCStringNoCopy(), name_len);
++		} else {
++			name[0] = '\0';
++		}
++	}
++	*dev_out = dev;
++	sagit_apfs_note_append(" [root:dev=%d/%d %s]", major(dev), minor(dev),
++	    (bn != NULL && bn->getCStringNoCopy() != NULL) ?
++	    bn->getCStringNoCopy() : "-");
++	return 1;
++}
++
 +/*
 + * One line for the panic string itself: the summary is what a single photo is
 + * guaranteed to capture, so keep it short and put the numbers that decide
@@ -27090,12 +27310,13 @@ index 0000000..8adb0c6
 +extern "C" const char *
 +sagit_storage_summary(void)
 +{
-+	static char line[384];
++	static char line[1536];
 +
 +	snprintf(line, sizeof(line),
 +	    " [ST start=%d dev=%d drv=%u sch=%u blk=%u mbr=%04x g4k=%08x"
 +	    " pt0=%08x pt1=%08x pt2=%08x pg=%u tl=%u ec=%u es=%u p2=%u am=%u"
-+	    " mt=%u mw=%u ac=%u hc=%08x sm=%u sc=%u media=%u depth=%u]",
++	    " mt=%u mw=%u ac=%u hc=%08x sm=%u sc=%u media=%u depth=%u"
++	    " ap=%u/%d/%u]%s",
 +	    sagit_st_started, sagit_storage_device != NULL ? 1 : 0,
 +	    sagit_st_driver_state, sagit_st_scheme_state,
 +	    sagit_st_block_size,
@@ -27107,7 +27328,9 @@ index 0000000..8adb0c6
 +	    sagit_st_apfs_matches, sagit_st_whole_matches,
 +	    sagit_st_apfs_classes, sagit_st_apfs_hint_word,
 +	    sagit_st_matched_nodes, sagit_st_match_scope,
-+	    sagit_st_media_count, sagit_st_depth_max);
++	    sagit_st_media_count, sagit_st_depth_max,
++	    sagit_st_apfs_probe_state, (int)sagit_st_apfs_probe_score,
++	    sagit_st_apfs_started, sagit_st_apfs_note);
 +	return line;
 +}
 +
@@ -27667,18 +27890,19 @@ index 0000000..8adb0c6
 +static void
 +sagit_storage_attach_apfs_scheme(IOMedia *media)
 +{
-+	const OSSymbol *kIOClass;
-+	const OSSymbol *kIOMatchCategory;
-+	OSOrderedSet *matches;
-+	OSCollectionIterator *it;
++	const OSSymbol *kIOClass = NULL;
++	const OSSymbol *kIOMatchCategory = NULL;
++	OSOrderedSet *matches = NULL;
++	OSCollectionIterator *it = NULL;
 +	OSObject *obj;
 +	OSDictionary *person = NULL;
 +	OSString *cls = NULL;
-+	const OSSymbol *sym;
++	const OSSymbol *sym = NULL;
++	bool ownSym = false;
 +	SInt32 gen = 0;
 +	SInt32 score = 0;
-+	IOService *inst;
-+	IOService *newInst;
++	IOService *inst = NULL;
++	IOService *newInst = NULL;
 +
 +	if (media == NULL) {
 +		return;
@@ -27690,12 +27914,11 @@ index 0000000..8adb0c6
 +
 +	matches = gIOCatalogue->findDrivers(media, &gen);
 +	if (matches == NULL) {
-+		return;
++		goto out;
 +	}
 +	it = OSCollectionIterator::withCollection(matches);
 +	if (it == NULL) {
-+		matches->release();
-+		return;
++		goto out;
 +	}
 +	while ((obj = it->getNextObject()) != NULL) {
 +		OSDictionary *dict = OSDynamicCast(OSDictionary, obj);
@@ -27715,77 +27938,116 @@ index 0000000..8adb0c6
 +		}
 +	}
 +	it->release();
++	it = NULL;
 +	matches->release();
++	matches = NULL;
 +	sagit_ufs_stage(19);
 +
 +	if (person == NULL) {
-+		return;
++		goto out;
 +	}
 +
 +	sym = OSDynamicCast(OSSymbol, person->getObject(kIOClass));
 +	if (sym == NULL && cls != NULL) {
 +		sym = OSSymbol::withCStringNoCopy(cls->getCStringNoCopy());
++		ownSym = (sym != NULL);
 +	}
 +	if (sym == NULL) {
-+		person->release();
-+		return;
++		goto out;
 +	}
 +
 +	inst = (IOService *) OSMetaClass::allocClassWithName(sym);
 +	if (inst == NULL) {
-+		person->release();
-+		return;
++		goto out;
 +	}
 +	if (!inst->init(person)) {
 +		inst->release();
-+		person->release();
-+		return;
++		inst = NULL;
++		goto out;
 +	}
 +	sagit_ufs_stage(20);
 +
 +	kIOMatchCategory = OSSymbol::withCStringNoCopy("IOMatchCategory");
 +	if (kIOMatchCategory != NULL) {
-+		OSSymbol *cat = OSDynamicCast(OSSymbol,
++		const OSSymbol *cat = OSDynamicCast(OSSymbol,
 +		    person->getObject(kIOMatchCategory));
 +
++		if (cat == NULL) {
++			cat = gIODefaultMatchCategoryKey;
++		}
 +		if (cat != NULL) {
-+			inst->setProperty(kIOMatchCategory, cat);
++			inst->setProperty(kIOMatchCategory, (OSObject *)cat);
 +		}
 +	}
 +
 +	if (!inst->attach(media)) {
 +		inst->release();
-+		person->release();
-+		return;
++		inst = NULL;
++		goto out;
 +	}
 +	sagit_ufs_stage(21);
 +
 +	newInst = inst->probe(media, &score);
++	sagit_st_apfs_probe_score = score;
++	sagit_st_apfs_probe_state = (newInst == NULL) ? 1 :
++	    ((newInst == inst) ? 2 : 3);
 +	inst->detach(media);
 +	sagit_ufs_stage(22);
 +
 +	if (newInst == NULL) {
 +		inst->release();
-+		person->release();
-+		return;
++		inst = NULL;
++		goto out;
 +	}
 +	if (!newInst->attach(media)) {
 +		if (newInst != inst) {
 +			inst->release();
++			inst = NULL;
 +		}
-+		person->release();
-+		return;
++		goto out;
 +	}
 +	if (newInst->start(media)) {
++		sagit_st_apfs_started = 1;
 +		printf("SAGIT ST: apfs scheme started\n");
 +	} else {
++		sagit_st_apfs_started = 2;
 +		printf("SAGIT ST: apfs scheme start failed\n");
++		newInst->detach(media);
++		if (newInst != inst) {
++			inst->release();
++			inst = NULL;
++		}
++		goto out;
 +	}
 +	sagit_ufs_stage(23);
 +	if (newInst != inst) {
 +		inst->release();
++		inst = NULL;
 +	}
-+	person->release();
++	/* newInst (== inst on success) stays attached and started. */
++
++out:
++	if (media != NULL) {
++		sagit_apfs_walk_note(media, 1);
++	}
++	if (it != NULL) {
++		it->release();
++	}
++	if (matches != NULL) {
++		matches->release();
++	}
++	if (person != NULL) {
++		person->release();
++	}
++	if (ownSym) {
++		OSSafeReleaseNULL(sym);
++	}
++	if (kIOClass != NULL) {
++		OSSafeReleaseNULL(kIOClass);
++	}
++	if (kIOMatchCategory != NULL) {
++		OSSafeReleaseNULL(kIOMatchCategory);
++	}
 +}
 +
 +static void
@@ -27924,6 +28186,13 @@ index 0000000..8adb0c6
 +			partition->release();
 +			continue;
 +		}
++		{
++			char loc[12];
++			snprintf(loc, sizeof(loc), "%u", i + 1);
++			partition->setLocation(loc);
++		}
++		partition->setProperty("Base", base, 64);
++		partition->setProperty("Partition ID", i + 1, 32);
 +		if (!partition->attach(whole)) {
 +			partition->release();
 +			continue;
@@ -27992,10 +28261,13 @@ index 0000000..8adb0c6
 +		}
 +		{
 +			SInt32 generation = 0;
-+			OSPtr<OSOrderedSet> matches =
++			OSOrderedSet *matches =
 +			    gIOCatalogue->findDrivers(partition, &generation);
 +
 +			sagit_st_apfs_matches = matches ? matches->getCount() : 0;
++			if (matches != NULL) {
++				matches->release();
++			}
 +		}
 +		sagit_st_apfs_container = partition;
 +		sagit_st_apfs_published = 1;
@@ -28013,6 +28285,7 @@ index 0000000..8adb0c6
 +sagit_storage_start_scheme(IOMedia *media)
 +{
 +	IOGUIDPartitionScheme *scheme;
++	IOService *newScheme;
 +	SInt32 score = 0;
 +
 +	if (media == NULL) {
@@ -28038,15 +28311,35 @@ index 0000000..8adb0c6
 +		scheme->release();
 +		return;
 +	}
-+	if (scheme->probe(media, &score) == NULL) {
++	newScheme = scheme->probe(media, &score);
++	scheme->detach(media);
++	if (newScheme == NULL) {
 +		sagit_st_scheme_state = 2;
 +		sagit_st_log_append("ST scheme: no GPT (score %d)\n", (int)score);
++		scheme->release();
 +		return;
 +	}
-+	if (!scheme->start(media)) {
++	if (!newScheme->attach(media)) {
++		sagit_st_scheme_state = 3;
++		sagit_st_log_append("ST scheme: re-attach failed\n");
++		if (newScheme != scheme) {
++			newScheme->release();
++		}
++		scheme->release();
++		return;
++	}
++	if (!newScheme->start(media)) {
 +		sagit_st_scheme_state = 3;
 +		sagit_st_log_append("ST scheme: start failed\n");
++		newScheme->detach(media);
++		if (newScheme != scheme) {
++			newScheme->release();
++		}
++		scheme->release();
 +		return;
++	}
++	if (newScheme != scheme) {
++		scheme->release();
 +	}
 +	sagit_st_scheme_state = 1;
 +	sagit_st_log_append("ST scheme: published (score %d)\n", (int)score);
@@ -28182,10 +28475,13 @@ index 0000000..8adb0c6
 +		sagit_ufs_stage(16);
 +		if (whole != NULL) {
 +			SInt32 generation = 0;
-+			OSPtr<OSOrderedSet> matches =
++			OSOrderedSet *matches =
 +			    gIOCatalogue->findDrivers(whole, &generation);
 +
 +			sagit_st_whole_matches = matches ? matches->getCount() : 0;
++			if (matches != NULL) {
++				matches->release();
++			}
 +		}
 +	}
 +	sagit_ufs_stage(17);
@@ -28218,19 +28514,23 @@ index 0000000..8adb0c6
 +	while ((object = iterator->getNextObject()) != NULL) {
 +		IOService *child = OSDynamicCast(IOService, object);
 +		OSObject *content;
++		const OSMetaClass *meta;
++		const char *clsname;
++		const char *cstr;
 +
 +		if (child == NULL) {
 +			continue;
 +		}
 +		content = child->getProperty("Content");
 +		OSString *name = OSDynamicCast(OSString, content);
++		meta = child->getMetaClass();
++		clsname = (meta != NULL) ? meta->getClassName() : NULL;
++		cstr = (name != NULL) ? name->getCStringNoCopy() : NULL;
 +
 +		printf("SAGIT ST: [%d] %s content=%s\n", depth,
-+		    child->getMetaClass()->getClassName(),
-+		    name ? name->getCStringNoCopy() : "-");
++		    clsname ? clsname : "?", cstr ? cstr : "-");
 +		sagit_st_log_append("[%d] %s content=%s\n", depth,
-+		    child->getMetaClass()->getClassName(),
-+		    name ? name->getCStringNoCopy() : "-");
++		    clsname ? clsname : "?", cstr ? cstr : "-");
 +		sagit_st_media_count++;
 +		if (depth == 4) {
 +			sagit_st_depth4_media++;
