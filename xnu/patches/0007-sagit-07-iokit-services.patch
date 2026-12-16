@@ -19434,10 +19434,10 @@ index 0000000..698555d
 +#endif /* !_IOMEDIA_H */
 diff --git a/iokit/IOStorageFamily/IOMediaBSDClient.cpp b/iokit/IOStorageFamily/IOMediaBSDClient.cpp
 new file mode 100644
-index 0000000..8dd9897
+index 0000000..89b1255
 --- /dev/null
 +++ b/iokit/IOStorageFamily/IOMediaBSDClient.cpp
-@@ -0,0 +1,4145 @@
+@@ -0,0 +1,4155 @@
 +/*
 + * Copyright (c) 1998-2014 Apple Inc. All rights reserved.
 + *
@@ -20191,7 +20191,17 @@ index 0000000..8dd9897
 +#define IOMEDIAWAITQUIET_IN_SECONDS     ( 10*1000*1000*1000ULL )
 +static bool _IOMediaWaitQuietOrInactive( IOMedia * media )
 +{
-+
++#if defined(SAGIT)
++    /*
++     * There is no IOKit match job thread on this port: registerService()
++     * raises the NeedConfig busy count and queues a job that never runs, so
++     * a registered media stays busy forever.  Waiting for quiet here turns
++     * the first open of disk0s1 during vfs_mountroot into an endless 10 s
++     * waitQuiet loop after "SAGIT VTABLE".  Treat the media as quiet.
++     */
++    (void) media;
++    return true;
++#else
 +    bool quiet = false;
 +
 +    if ( media == NULL )
@@ -20222,7 +20232,7 @@ index 0000000..8dd9897
 +    // return TRUE if media is not busy
 +    //
 +    return quiet;
-+
++#endif /* SAGIT */
 +}
 +
 +UInt64 _IOMediaBSDClientGetThrottleMask(IOMedia * media)
