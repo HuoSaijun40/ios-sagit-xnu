@@ -19460,10 +19460,10 @@ index 0000000..698555d
 +#endif /* !_IOMEDIA_H */
 diff --git a/iokit/IOStorageFamily/IOMediaBSDClient.cpp b/iokit/IOStorageFamily/IOMediaBSDClient.cpp
 new file mode 100644
-index 0000000..f90f4b2
+index 0000000..67e6aaa
 --- /dev/null
 +++ b/iokit/IOStorageFamily/IOMediaBSDClient.cpp
-@@ -0,0 +1,4167 @@
+@@ -0,0 +1,4185 @@
 +/*
 + * Copyright (c) 1998-2014 Apple Inc. All rights reserved.
 + *
@@ -22699,6 +22699,24 @@ index 0000000..f90f4b2
 +        {
 +            if ( minor != NULL )
 +            {
++#if defined(SAGIT)
++                {
++                    static unsigned sagit_dkerr_logged;
++
++                    if (sagit_dkerr_logged < 32) {
++                        char sagit_dkerr_name[32];
++
++                        sagit_dkerr_name[0] = 0;
++                        proc_selfname(sagit_dkerr_name, sizeof(sagit_dkerr_name));
++                        sagit_dkerr_logged++;
++                        printf("SAGIT DKERR %u: %s status=0x%x pid=%d proc=%s async=%d\n",
++                            sagit_dkerr_logged, minor->name, (unsigned)status,
++                            proc_selfpid(),
++                            sagit_dkerr_name[0] ? sagit_dkerr_name : "?",
++                            (int)DKR_IS_ASYNCHRONOUS(dkr, dkrtype));
++                    }
++                }
++#endif
 +                IOLog("%s: %s.\n", minor->name, minor->media->stringFromReturn(status));
 +            }
 +            else
@@ -27039,10 +27057,10 @@ index d74c063..84086c0 100644
  	}
 diff --git a/iokit/Kernel/arm/SagitUFSStorage.cpp b/iokit/Kernel/arm/SagitUFSStorage.cpp
 new file mode 100644
-index 0000000..1baaa9b
+index 0000000..19d5b2f
 --- /dev/null
 +++ b/iokit/Kernel/arm/SagitUFSStorage.cpp
-@@ -0,0 +1,2162 @@
+@@ -0,0 +1,2170 @@
 +/*
 + * IOKit block storage for the internal UFS LUN (sagit).
 + *
@@ -27606,11 +27624,19 @@ index 0000000..1baaa9b
 +	setProperty(kIOMaximumBlockCountWriteKey, SAGIT_STORAGE_CHUNK / fDeviceBlockSize, 64);
 +	setProperty(kIOMaximumByteCountReadKey, SAGIT_STORAGE_CHUNK, 64);
 +	setProperty(kIOMaximumByteCountWriteKey, SAGIT_STORAGE_CHUNK, 64);
-+	setProperty(kIOMaximumSegmentCountReadKey, 1, 64);
-+	setProperty(kIOMaximumSegmentCountWriteKey, 1, 64);
++	/*
++	 * SAGIT: transfer() already bounces through sagit_storage_bounce, so the
++	 * driver has no DMA alignment or single-segment requirement.  Advertising
++	 * 1 segment / 4K alignment made IOBlockStorageDriver::breakUpRequest
++	 * return kIOReturnDMAError (breakSize 0) for any unaligned or fragmented
++	 * user buffer, which then spams "disk0: DMA failure." from
++	 * IOMediaBSDClient and breaks raw-device readers.
++	 */
++	setProperty(kIOMaximumSegmentCountReadKey, 64, 64);
++	setProperty(kIOMaximumSegmentCountWriteKey, 64, 64);
 +	setProperty(kIOMaximumSegmentByteCountReadKey, SAGIT_STORAGE_CHUNK, 64);
 +	setProperty(kIOMaximumSegmentByteCountWriteKey, SAGIT_STORAGE_CHUNK, 64);
-+	setProperty(kIOMinimumSegmentAlignmentByteCountKey, fDeviceBlockSize, 64);
++	setProperty(kIOMinimumSegmentAlignmentByteCountKey, 1, 64);
 +
 +	protocol = OSDictionary::withCapacity(2);
 +	medium = OSDictionary::withCapacity(1);
