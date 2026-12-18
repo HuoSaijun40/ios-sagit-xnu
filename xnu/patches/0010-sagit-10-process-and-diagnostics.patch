@@ -123,7 +123,7 @@ index c64e636..8766f1b 100644
  			break;
  		case 3:
 diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
-index 4df41ba..d4cdfa5 100644
+index 4df41ba..3b6c15b 100644
 --- a/bsd/kern/bsd_init.c
 +++ b/bsd/kern/bsd_init.c
 @@ -148,6 +148,17 @@
@@ -611,18 +611,40 @@ index 4df41ba..d4cdfa5 100644
  		if (require_rootauth) {
  			/* enforce sealedness */
  			int autherr = VNOP_IOCTL(rootvnode, FSIOC_KERNEL_ROOTAUTH, NULL, 0, vfs_context_kernel());
-@@ -928,6 +1293,10 @@ bsd_init(void)
+@@ -928,6 +1293,32 @@ bsd_init(void)
  	}
  
  
 +#if defined(SAGIT)
 +	printf("SAGIT BI 1/8: rootauth done, netboot=%d\n", netboot);
++	/*
++	 * SAGIT: mount the Data volume at /private/var before launchd
++	 * starts.  Without this the mount-phase-1 boot task
++	 * (/sbin/mount -P 1) exits 66 because mount_apfs cannot find
++	 * and mount the Data volume, and the kernel panics on the
++	 * RequireSuccess boot task.  kernel_mount(KERNEL_MOUNT_DATAVOL)
++	 * uses VFSIOC_MOUNT_BYROLE with VFS_DATA_ROLE (0x40) to locate
++	 * the Data volume on the same APFS container as the root.
++	 */
++	{
++		int dv_err;
++		vfs_context_t dv_ctx = vfs_context_kernel();
++		mount_t root_mp = mountlist.tqh_first;
++
++		printf("SAGIT DV: mounting Data volume at /private/var\n");
++		dv_err = kernel_mount("apfs", NULLVP, NULLVP, "/private/var",
++		    root_mp, 0, 0, KERNEL_MOUNT_DATAVOL, dv_ctx);
++		printf("SAGIT DV: kernel_mount Data volume -> %d\n", dv_err);
++		if (dv_err) {
++			printf("SAGIT DV: Data volume mount FAILED %d\n", dv_err);
++		}
++	}
 +#endif
 +
  #if CONFIG_NETBOOT
  	if (netboot) {
  		int err;
-@@ -969,16 +1338,25 @@ bsd_init(void)
+@@ -969,16 +1360,25 @@ bsd_init(void)
  
  	/* set initial time; all other resource data is  already zero'ed */
  	microtime_with_abstime(&kernproc->p_start, &kernproc->p_stats->ps_start);
@@ -648,7 +670,7 @@ index 4df41ba..d4cdfa5 100644
  #if CONFIG_BASESYSTEMROOT
  #if CONFIG_IMAGEBOOT
  	if (bsdmgroot_bootable()) {
-@@ -1015,15 +1393,28 @@ bsd_init(void)
+@@ -1015,15 +1415,28 @@ bsd_init(void)
  #error CONFIG_BASESYSTEMROOT requires CONFIG_IMAGEBOOT
  #endif /* CONFIG_IMAGEBOOT */
  #endif /* CONFIG_BASESYSTEMROOT */
@@ -677,7 +699,7 @@ index 4df41ba..d4cdfa5 100644
  
  	bsd_init_kprintf("calling mountroot_post_hook\n");
  
-@@ -1045,15 +1436,38 @@ bsd_init(void)
+@@ -1045,15 +1458,38 @@ bsd_init(void)
  	 */
  	machine_timeout_bsd_init();
  #endif /* DEVELOPMENT || DEBUG */
@@ -716,7 +738,7 @@ index 4df41ba..d4cdfa5 100644
  	process_name("init", p);
  
  	/* Set up exception-to-signal reflection */
-@@ -1064,6 +1478,7 @@ bsdinit_task(void)
+@@ -1064,6 +1500,7 @@ bsdinit_task(void)
  #endif
  
  	vm_init_before_launchd();
@@ -724,7 +746,7 @@ index 4df41ba..d4cdfa5 100644
  
  #if CONFIG_XNUPOST
  	int result = bsd_list_tests();
-@@ -1075,6 +1490,215 @@ bsdinit_task(void)
+@@ -1075,6 +1512,215 @@ bsdinit_task(void)
  
  	bsd_init_kprintf("bsd_do_post - done");
  
@@ -940,7 +962,7 @@ index 4df41ba..d4cdfa5 100644
  	load_init_program(p);
  	lock_trace = 1;
  }
-@@ -1145,14 +1769,17 @@ bsd_utaskbootstrap(void)
+@@ -1145,14 +1791,17 @@ bsd_utaskbootstrap(void)
  	thread_t thread;
  	struct uthread *ut;
  
@@ -958,7 +980,7 @@ index 4df41ba..d4cdfa5 100644
  #if __PROC_INTERNAL_DEBUG
  	if (initproc == PROC_NULL) {
  		panic("bsd_utaskbootstrap: initproc not set");
-@@ -1160,6 +1787,7 @@ bsd_utaskbootstrap(void)
+@@ -1160,6 +1809,7 @@ bsd_utaskbootstrap(void)
  #endif
  
  	zalloc_first_proc_made();
@@ -966,7 +988,7 @@ index 4df41ba..d4cdfa5 100644
  
  	/*
  	 * Since we aren't going back out the normal way to our parent,
-@@ -1167,14 +1795,49 @@ bsd_utaskbootstrap(void)
+@@ -1167,14 +1817,49 @@ bsd_utaskbootstrap(void)
  	 */
  	proc_signalend(initproc, 0);
  	proc_transend(initproc, 0);
@@ -1016,7 +1038,7 @@ index 4df41ba..d4cdfa5 100644
  }
  
  static void
-@@ -1566,3 +2229,348 @@ netboot_root(void)
+@@ -1566,3 +2251,348 @@ netboot_root(void)
  	return 0;
  }
  #endif
