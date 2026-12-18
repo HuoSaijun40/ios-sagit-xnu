@@ -768,19 +768,29 @@ index aad9f3b..272653d 100644
  	assert(result == KERN_SUCCESS);
  #else
 diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
-index 8e29586..3b963fa 100644
+index 8e29586..061dd0b 100644
 --- a/osfmk/kern/sched_prim.c
 +++ b/osfmk/kern/sched_prim.c
-@@ -1884,6 +1884,47 @@ thread_bind_internal(
+@@ -1884,6 +1884,61 @@ thread_bind_internal(
  	return prev;
  }
  
 +#if defined(SAGIT)
 +/*
-+ * SAGIT: process 1's main thread ends up TH_RUN but never dispatched, so pin
-+ * it to the boot processor while it is still waiting. thread_bind_internal()
-+ * asserts runq == PROCESSOR_NULL, which is only true before the wakeup; it is
-+ * also static to this file, hence the helper lives here.
++ * SAGIT: on a single-CPU bring-up process 1's main thread ends up TH_RUN but
++ * never dispatched, so pin it to the boot processor while it is still waiting.
++ *
++ * With a second processor registered that pin is what starves it: the boot
++ * thread is BASEPRI_VM (91) and the IOKit matching/config threads are
++ * BASEPRI_KERNEL (81), both above the user task's priority 31, so a thread
++ * bound to the boot CPU can sit on its runq while every higher-priority
++ * kernel thread keeps running there.  Leaving it unbound lets the scheduler
++ * place it on the other core (or after the boot thread blocks in
++ * processor_start() for the secondary), which is what makes boot reliable.
++ *
++ * thread_bind_internal() asserts runq == PROCESSOR_NULL, which is only true
++ * before the wakeup; it is also static to this file, hence the helper lives
++ * here.
 + */
 +void
 +sagit_thread_pin_to_boot(thread_t thread)
@@ -788,13 +798,15 @@ index 8e29586..3b963fa 100644
 +	processor_t prev = PROCESSOR_NULL;
 +	processor_t now = PROCESSOR_NULL;
 +	boolean_t bound = FALSE;
++	unsigned int ncpu;
 +	int pri = 0;
 +	spl_t spl;
 +
 +	spl = splsched();
 +	thread_lock(thread);
 +	pri = thread->sched_pri;
-+	if (thread->runq == PROCESSOR_NULL) {
++	ncpu = processor_count;
++	if (ncpu <= 1 && thread->runq == PROCESSOR_NULL) {
 +		prev = thread_bind_internal(thread, master_processor);
 +		now = thread->bound_processor;
 +		bound = TRUE;
@@ -807,7 +819,9 @@ index 8e29586..3b963fa 100644
 +	 * osfmk/console/serial_console.c console_io_allowed() panics, so the
 +	 * report is emitted after splx(), never inside the scheduling window.
 +	 */
-+	if (bound) {
++	if (ncpu > 1) {
++		printf("SAGIT PIN: %u cpus, left unbound, sched_pri %d\n", ncpu, pri);
++	} else if (bound) {
 +		printf("SAGIT PIN: bound to master %p (was %p), sched_pri %d\n",
 +		    (void *)now, (void *)prev, pri);
 +	} else {
