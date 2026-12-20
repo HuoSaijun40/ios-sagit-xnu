@@ -1448,10 +1448,113 @@ index 1d71c66..a2ce8d7 100644
  	if (proc_platform(p) == PLATFORM_IOS) {
  		struct _posix_spawnattr *psa = (struct _posix_spawnattr *) imgp->ip_px_sa;
 diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
-index 1161432..d2db273 100644
+index 1161432..f6b2659 100644
 --- a/bsd/kern/kern_exit.c
 +++ b/bsd/kern/kern_exit.c
-@@ -1474,6 +1474,49 @@ exit_with_reason(proc_t p, int rv, int *retval, boolean_t thread_can_terminate,
+@@ -1461,6 +1461,102 @@ exit1_internal(proc_t p, int rv, int *retval, boolean_t thread_can_terminate, bo
+ 	return exit_with_reason(p, rv, retval, thread_can_terminate, perf_notify, jetsam_flags, OS_REASON_NULL);
+ }
+ 
++#if defined(SAGIT)
++/*
++ * SAGIT: the last exits and the Sandbox state are repeated inside the panic
++ * string itself.  Anything printed before a critical-exit panic scrolls off
++ * the screen by the time the debugger text has settled; the "panic(cpu ...)"
++ * line stays at the top, so one photo shows which daemons just died (e.g.
++ * backboardd status 0x6) and whether libsystem_sandbox reached our policy
++ * and with which operation numbers.
++ */
++struct sagit_exit_rec {
++	char name[16];
++	int pid;
++	unsigned int status;
++};
++
++static struct sagit_exit_rec sagit_exit_ring[8];
++static unsigned int sagit_exit_ring_next;
++
++/* Daemons whose death/hang we care about: cumulative count and last status. */
++struct sagit_key_rec {
++	const char *name;
++	unsigned int count;
++	int pid;
++	unsigned int status;
++};
++static struct sagit_key_rec sagit_keys[] = {
++	{ "backboardd" },
++	{ "SpringBoard" },
++	{ "containermanagerd" },
++	{ "watchdogd" },
++};
++
++static void
++sagit_record_exit(proc_t p, int rv)
++{
++	struct sagit_exit_rec *r = &sagit_exit_ring[sagit_exit_ring_next++ & 7];
++	unsigned int i;
++
++	strlcpy(r->name, p->p_name, sizeof(r->name));
++	r->pid = proc_getpid(p);
++	r->status = (unsigned int)rv;
++	for (i = 0; i < sizeof(sagit_keys) / sizeof(sagit_keys[0]); i++) {
++		if (strcmp(p->p_name, sagit_keys[i].name) == 0) {
++			sagit_keys[i].count++;
++			sagit_keys[i].pid = r->pid;
++			sagit_keys[i].status = r->status;
++		}
++	}
++}
++
++static void
++sagit_status_format(char *buf, size_t buflen)
++{
++	extern uint64_t sagit_sandbox_seen;
++	extern uint64_t sagit_sandbox_calls;
++	extern int sagit_sandbox_registered;
++	extern char sagit_sandbox_last[24];
++	extern int sagit_sandbox_last_op;
++	extern int sagit_fb_state;
++	extern int sagit_fb_dt_displays;
++	extern int sagit_fb_nub;
++	extern int sagit_fb_opens;
++	extern int sagit_fb_sels;
++	extern int sagit_fb_dtstr;
++	unsigned int i, n, first;
++	size_t off = 0;
++
++	off += snprintf(buf + off, buflen - off,
++	    "SB reg=%d ops=0x%llx calls=%llu last=%s:%d FB st=%d dt=%d str=%d nub=%d o=%d s=%d",
++	    sagit_sandbox_registered, (unsigned long long)sagit_sandbox_seen,
++	    (unsigned long long)sagit_sandbox_calls,
++	    sagit_sandbox_last[0] ? sagit_sandbox_last : "-", sagit_sandbox_last_op,
++	    sagit_fb_state, sagit_fb_dt_displays, sagit_fb_dtstr, sagit_fb_nub,
++	    sagit_fb_opens, sagit_fb_sels);
++	n = sagit_exit_ring_next < 8 ? sagit_exit_ring_next : 8;
++	if (n > 5) {
++		n = 5;
++	}
++	first = sagit_exit_ring_next - n;
++	for (i = 0; i < n && off + 1 < buflen; i++) {
++		struct sagit_exit_rec *r = &sagit_exit_ring[(first + i) & 7];
++
++		off += snprintf(buf + off, buflen - off, " EX=%s:%d:0x%x",
++		    r->name, r->pid, r->status);
++	}
++	for (i = 0; i < sizeof(sagit_keys) / sizeof(sagit_keys[0]) && off + 1 < buflen; i++) {
++		if (sagit_keys[i].count == 0) {
++			continue;
++		}
++		off += snprintf(buf + off, buflen - off, " K=%s:%u:%d:0x%x",
++		    sagit_keys[i].name, sagit_keys[i].count, sagit_keys[i].pid,
++		    sagit_keys[i].status);
++	}
++}
++#endif /* SAGIT */
++
+ /*
+  * NOTE: exit_with_reason drops a reference on the passed exit_reason
+  */
+@@ -1474,6 +1570,50 @@ exit_with_reason(proc_t p, int rv, int *retval, boolean_t thread_can_terminate,
  	int error = 0;
  	bool proc_exiting = false;
  
@@ -1465,6 +1568,7 @@ index 1161432..d2db273 100644
 +	{
 +		static int sagit_exit_logged = 0;
 +
++		sagit_record_exit(p, rv);
 +		if (sagit_exit_logged < 40) {
 +			sagit_exit_logged++;
 +			printf("SAGIT EXIT: %s pid %d status 0x%x\n", p->p_name,
@@ -1501,7 +1605,7 @@ index 1161432..d2db273 100644
  #if DEVELOPMENT || DEBUG
  	/*
  	 * Debug boot-arg: panic here if matching process is exiting with non-zero code.
-@@ -1817,6 +1860,26 @@ proc_handle_critical_exit(proc_t p, int rv)
+@@ -1817,10 +1957,47 @@ proc_handle_critical_exit(proc_t p, int rv)
  		prefix_str = prefix_str_buf;
  	}
  
@@ -1528,6 +1632,35 @@ index 1161432..d2db273 100644
  	proc_crash_coredump(p);
  
  	sync(p, (void *)NULL, (int *)NULL);
+ 
++#if defined(SAGIT)
++	{
++		char sagit_status[512];
++
++		sagit_status_format(sagit_status, sizeof(sagit_status));
++		if (p->p_exit_reason == OS_REASON_NULL) {
++			panic_with_options(0, NULL, DEBUGGER_OPTION_INITPROC_PANIC, "%s -- no exit reason available -- (signal %d, exit status %d %s) | SAGIT %s",
++			    prefix_str, WTERMSIG(rv), WEXITSTATUS(rv), ((proc_getcsflags(p) & CS_KILLED) ? "CS_KILLED" : ""),
++			    sagit_status);
++		} else {
++			panic_with_options(0, NULL, DEBUGGER_OPTION_INITPROC_PANIC, "%s %s -- exit reason namespace %d subcode 0x%llx description: %." LAUNCHD_PANIC_REASON_STRING_MAXLEN "s | SAGIT %s",
++			    ((proc_getcsflags(p) & CS_KILLED) ? "CS_KILLED" : ""),
++			    prefix_str, p->p_exit_reason->osr_namespace, p->p_exit_reason->osr_code,
++			    exit_reason_desc ? exit_reason_desc : "none", sagit_status);
++		}
++	}
++#else /* SAGIT */
+ 	if (p->p_exit_reason == OS_REASON_NULL) {
+ 		panic_with_options(0, NULL, DEBUGGER_OPTION_INITPROC_PANIC, "%s -- no exit reason available -- (signal %d, exit status %d %s)",
+ 		    prefix_str, WTERMSIG(rv), WEXITSTATUS(rv), ((proc_getcsflags(p) & CS_KILLED) ? "CS_KILLED" : ""));
+@@ -1830,6 +2007,7 @@ proc_handle_critical_exit(proc_t p, int rv)
+ 		    prefix_str, p->p_exit_reason->osr_namespace, p->p_exit_reason->osr_code,
+ 		    exit_reason_desc ? exit_reason_desc : "none");
+ 	}
++#endif /* SAGIT */
+ }
+ 
+ void
 diff --git a/bsd/kern/kern_fork.c b/bsd/kern/kern_fork.c
 index 9629bbd..d52b847 100644
 --- a/bsd/kern/kern_fork.c
