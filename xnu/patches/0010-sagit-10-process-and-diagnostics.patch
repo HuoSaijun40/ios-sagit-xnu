@@ -1,8 +1,8 @@
 diff --git a/bsd/dev/mem.c b/bsd/dev/mem.c
-index c64e636..8766f1b 100644
+index c64e636..6fd3df9 100644
 --- a/bsd/dev/mem.c
 +++ b/bsd/dev/mem.c
-@@ -112,6 +112,105 @@ int mmwrite(dev_t dev, struct uio *uio);
+@@ -112,6 +112,135 @@ int mmwrite(dev_t dev, struct uio *uio);
  int mmioctl(dev_t dev, u_long cmd, caddr_t data, int flag, struct proc *p);
  int mmrw(dev_t dev, struct uio *uio, enum uio_rw rw);
  
@@ -20,6 +20,35 @@ index c64e636..8766f1b 100644
 +static int  sagit_null_on;
 +static int  sagit_null_ready;
 +static int  sagit_null_lines;
++/*
++ * 0270: the last bytes the watched processes threw at /dev/null, flattened
++ * (newlines -> spaces).  sagit_diag_dump() prints it as "SAGIT NULL: ..." on
++ * the frozen screen, so a daemon's dying words no longer scroll away.
++ */
++char sagit_null_tail[256];
++
++static void
++sagit_null_keep(const char *s, size_t n)
++{
++	size_t tl = strlen(sagit_null_tail);
++	size_t i;
++
++	for (i = 0; i < n; i++) {
++		char c = s[i];
++
++		if (c == '\n' || c == '\r' || c == '\t') {
++			c = ' ';
++		}
++		if (tl >= sizeof(sagit_null_tail) - 1) {
++			size_t drop = sizeof(sagit_null_tail) / 2;
++
++			memmove(sagit_null_tail, sagit_null_tail + drop, tl - drop);
++			tl -= drop;
++		}
++		sagit_null_tail[tl++] = c;
++		sagit_null_tail[tl] = 0;
++	}
++}
 +
 +static boolean_t
 +sagit_null_wanted(const char *name)
@@ -77,7 +106,7 @@ index c64e636..8766f1b 100644
 +		sagit_null_on = on;
 +		sagit_null_ready = 1;
 +	}
-+	if (!sagit_null_on || sagit_null_lines >= 200 ||
++	if (!sagit_null_on || sagit_null_lines >= 400 ||
 +	    uio->uio_rw != UIO_WRITE || uio_resid(uio) <= 0) {
 +		return FALSE;
 +	}
@@ -101,6 +130,7 @@ index c64e636..8766f1b 100644
 +	buf[n] = 0;
 +	sagit_null_lines++;
 +	printf("|%s| %s", name, buf);
++	sagit_null_keep(buf, n);
 +	return TRUE;
 +}
 +#endif
@@ -108,7 +138,7 @@ index c64e636..8766f1b 100644
  int
  mmread(dev_t dev, struct uio *uio)
  {
-@@ -217,7 +316,12 @@ mmrw(dev_t dev, struct uio *uio, enum uio_rw rw)
+@@ -217,7 +346,12 @@ mmrw(dev_t dev, struct uio *uio, enum uio_rw rw)
  				return 0;
  			}
  			c = uio_curriovlen(uio);
@@ -123,7 +153,7 @@ index c64e636..8766f1b 100644
  			break;
  		case 3:
 diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
-index 4df41ba..3b6c15b 100644
+index 4df41ba..707aa63 100644
 --- a/bsd/kern/bsd_init.c
 +++ b/bsd/kern/bsd_init.c
 @@ -148,6 +148,17 @@
@@ -1001,11 +1031,11 @@ index 4df41ba..3b6c15b 100644
  
  	ipc_task_enable(get_threadtask(thread));
 +	printf("SAGIT CL U7: ipc_task_enable done\n");
-+
+ 
 +#if defined(SAGIT)
 +	{
 +		extern void sagit_thread_pin_to_boot(thread_t);
- 
++
 +		sagit_thread_pin_to_boot(thread);
 +	}
 +#endif
@@ -1038,7 +1068,7 @@ index 4df41ba..3b6c15b 100644
  }
  
  static void
-@@ -1566,3 +2251,348 @@ netboot_root(void)
+@@ -1566,3 +2251,374 @@ netboot_root(void)
  	return 0;
  }
  #endif
@@ -1335,6 +1365,32 @@ index 4df41ba..3b6c15b 100644
 +	 * that tells root-mounted apart from data-volume-mounted.
 +	 */
 +	sagit_dump_mounts();
++	/*
++	 * 0270: what the aborting daemons left behind -- exit-reason texts,
++	 * the tail of their /dev/null writes, and the heap strings kept by
++	 * sagit_scan_heap() at SpringBoard's SIGABRT.  Printed here, before
++	 * the fd-table early return below, so a frozen screen shows them.
++	 * Strings are printed in reverse (tier A last) so the most useful
++	 * ones sit closest to the bottom of the screen.
++	 */
++	{
++		extern char sagit_scan_lines[28][116];
++		extern int sagit_scan_count;
++		extern char sagit_null_tail[256];
++		extern void sagit_diag_print_exits(void);
++		int si;
++		int sn = sagit_scan_count;
++
++		if (sn > 28) {
++			sn = 28;
++		}
++		sagit_diag_print_exits();
++		printf("SAGIT NULL: %s\n", sagit_null_tail);
++		for (si = sn - 1; si >= 0; si--) {
++			printf("SAGIT STR: %s\n", sagit_scan_lines[si]);
++		}
++		printf("SAGIT SCAN: %d strings\n", sn);
++	}
 +	printf("SAGIT DIAG: open dir=%d cache=%d size=%lld uid=%u\n",
 +	    sagit_diag_dir_err, sagit_diag_file_err, sagit_diag_size, sagit_diag_uid);
 +	printf("SAGIT DIAG: map_and_slide calls=%d last=0x%x\n",
@@ -1448,10 +1504,10 @@ index 1d71c66..a2ce8d7 100644
  	if (proc_platform(p) == PLATFORM_IOS) {
  		struct _posix_spawnattr *psa = (struct _posix_spawnattr *) imgp->ip_px_sa;
 diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
-index 1161432..f6b2659 100644
+index 1161432..fcd7a59 100644
 --- a/bsd/kern/kern_exit.c
 +++ b/bsd/kern/kern_exit.c
-@@ -1461,6 +1461,102 @@ exit1_internal(proc_t p, int rv, int *retval, boolean_t thread_can_terminate, bo
+@@ -1461,6 +1461,142 @@ exit1_internal(proc_t p, int rv, int *retval, boolean_t thread_can_terminate, bo
  	return exit_with_reason(p, rv, retval, thread_can_terminate, perf_notify, jetsam_flags, OS_REASON_NULL);
  }
  
@@ -1468,6 +1524,8 @@ index 1161432..f6b2659 100644
 +	char name[16];
 +	int pid;
 +	unsigned int status;
++	/* exit reason description (os_reason payload), flattened; empty = none */
++	char desc[40];
 +};
 +
 +static struct sagit_exit_rec sagit_exit_ring[8];
@@ -1488,19 +1546,57 @@ index 1161432..f6b2659 100644
 +};
 +
 +static void
-+sagit_record_exit(proc_t p, int rv)
++sagit_record_exit(proc_t p, int rv, os_reason_t reason)
 +{
 +	struct sagit_exit_rec *r = &sagit_exit_ring[sagit_exit_ring_next++ & 7];
 +	unsigned int i;
++	char *d;
 +
++	memset(r, 0, sizeof(*r));
 +	strlcpy(r->name, p->p_name, sizeof(r->name));
 +	r->pid = proc_getpid(p);
 +	r->status = (unsigned int)rv;
++	/*
++	 * abort_with_payload() carries a text description; plain abort() does
++	 * not.  Keep it for the diagnostic dump (the panic line has no room).
++	 */
++	d = exit_reason_get_string_desc(reason);
++	if (d != NULL) {
++		size_t k;
++
++		for (k = 0; k < sizeof(r->desc) - 1 && d[k] != 0; k++) {
++			char c = d[k];
++
++			if (c <= 0x20 || c >= 0x7f) {
++				c = '_';
++			}
++			r->desc[k] = c;
++		}
++		r->desc[k] = 0;
++	}
 +	for (i = 0; i < sizeof(sagit_keys) / sizeof(sagit_keys[0]); i++) {
 +		if (strcmp(p->p_name, sagit_keys[i].name) == 0) {
 +			sagit_keys[i].count++;
 +			sagit_keys[i].pid = r->pid;
 +			sagit_keys[i].status = r->status;
++		}
++	}
++}
++
++/* 0270: printed by sagit_diag_dump(); only entries that carried text. */
++void
++sagit_diag_print_exits(void)
++{
++	unsigned int i, n, first;
++
++	n = sagit_exit_ring_next < 8 ? sagit_exit_ring_next : 8;
++	first = sagit_exit_ring_next - n;
++	for (i = 0; i < n; i++) {
++		struct sagit_exit_rec *r = &sagit_exit_ring[(first + i) & 7];
++
++		if (r->desc[0] != 0) {
++			printf("SAGIT EXDESC: %s:%d:0x%x:%s\n", r->name, r->pid,
++			    r->status, r->desc);
 +		}
 +	}
 +}
@@ -1554,7 +1650,7 @@ index 1161432..f6b2659 100644
  /*
   * NOTE: exit_with_reason drops a reference on the passed exit_reason
   */
-@@ -1474,6 +1570,50 @@ exit_with_reason(proc_t p, int rv, int *retval, boolean_t thread_can_terminate,
+@@ -1474,6 +1610,62 @@ exit_with_reason(proc_t p, int rv, int *retval, boolean_t thread_can_terminate,
  	int error = 0;
  	bool proc_exiting = false;
  
@@ -1568,7 +1664,19 @@ index 1161432..f6b2659 100644
 +	{
 +		static int sagit_exit_logged = 0;
 +
-+		sagit_record_exit(p, rv);
++		sagit_record_exit(p, rv, exit_reason);
++		/*
++		 * 0270: an aborting process leaves no reason on the console --
++		 * its NSException / assertion text sits in the heap.  Scan it
++		 * while the dying process is still current (sagit_scan_heap
++		 * checks the boot-arg sagitscan name list) and let
++		 * sagit_diag_dump() print what it kept.
++		 */
++		if (WIFSIGNALED(rv) && WTERMSIG(rv) == SIGABRT) {
++			extern void sagit_scan_heap(const char *name);
++
++			sagit_scan_heap(p->p_name);
++		}
 +		if (sagit_exit_logged < 40) {
 +			sagit_exit_logged++;
 +			printf("SAGIT EXIT: %s pid %d status 0x%x\n", p->p_name,
@@ -1605,7 +1713,7 @@ index 1161432..f6b2659 100644
  #if DEVELOPMENT || DEBUG
  	/*
  	 * Debug boot-arg: panic here if matching process is exiting with non-zero code.
-@@ -1817,10 +1957,47 @@ proc_handle_critical_exit(proc_t p, int rv)
+@@ -1817,10 +2009,47 @@ proc_handle_critical_exit(proc_t p, int rv)
  		prefix_str = prefix_str_buf;
  	}
  
@@ -1653,7 +1761,7 @@ index 1161432..f6b2659 100644
  	if (p->p_exit_reason == OS_REASON_NULL) {
  		panic_with_options(0, NULL, DEBUGGER_OPTION_INITPROC_PANIC, "%s -- no exit reason available -- (signal %d, exit status %d %s)",
  		    prefix_str, WTERMSIG(rv), WEXITSTATUS(rv), ((proc_getcsflags(p) & CS_KILLED) ? "CS_KILLED" : ""));
-@@ -1830,6 +2007,7 @@ proc_handle_critical_exit(proc_t p, int rv)
+@@ -1830,6 +2059,7 @@ proc_handle_critical_exit(proc_t p, int rv)
  		    prefix_str, p->p_exit_reason->osr_namespace, p->p_exit_reason->osr_code,
  		    exit_reason_desc ? exit_reason_desc : "none");
  	}

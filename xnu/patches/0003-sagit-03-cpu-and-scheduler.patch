@@ -538,6 +538,222 @@ index 0a00656..643a778 100644
  #if defined(__x86_64__) && (DEVELOPMENT || DEBUG)
  	read_lbr();
  #endif
+diff --git a/osfmk/kern/exception.c b/osfmk/kern/exception.c
+index 809dafa..41e8e35 100644
+--- a/osfmk/kern/exception.c
++++ b/osfmk/kern/exception.c
+@@ -910,3 +910,211 @@ sys_perf_notify(thread_t thread, int pid)
+ 
+ 	return ret;
+ }
++
++#if defined(SAGIT)
++/*
++ * SAGIT 0270: printable-string scan of a dying process's heap.
++ *
++ * SpringBoard (and the daemons that die with status 6) abort by SIGABRT; the
++ * signal carries no text and the uncaught-exception / assertion reason only
++ * exists as a string in the heap.  exit_with_reason() calls this while the
++ * dying process is still current, for the names in boot-arg sagitscan
++ * (comma separated, default "SpringBoard").
++ *
++ * Runs of >= 24 printable characters with >= 2 spaces are classified: tier A
++ * (uncaught-exception / assertion text) is kept first, tier B (failed /
++ * invalid / missing / ...) fills the rest.  sagit_diag_dump() prints the
++ * kept lines on the frozen screen.
++ */
++#define SAGIT_SCAN_A_MAX 16
++#define SAGIT_SCAN_B_MAX 12
++#define SAGIT_SCAN_LEN   116
++
++char sagit_scan_lines[SAGIT_SCAN_A_MAX + SAGIT_SCAN_B_MAX][SAGIT_SCAN_LEN];
++int  sagit_scan_count;
++
++extern int copyin(const user_addr_t uaddr, void *kaddr, size_t len);
++
++static const char * const sagit_scan_a[] = {
++	"Terminating app", "uncaught exception", "Assertion failed",
++	"assertion failure", "NSInternalInconsistency", "NSInvalidArgument",
++	"NSUnknownKey", "reason:", "*** -[", "BSAssert", "Fatal error",
++	"fatal error", "abort_with_payload", "uncaught signal", NULL
++};
++
++static const char * const sagit_scan_b[] = {
++	"failed", "Failed", "FAILED", "unable", "Unable", "invalid",
++	"Invalid", "missing", "Missing", "denied", "Denied", "not supported",
++	"unsupported", "Unsupported", "cannot", "Cannot", "could not",
++	"Could not", "no such", "No such", "error", "Error", "ERROR",
++	"requires", "Requires", "nil", NULL
++};
++
++static boolean_t
++sagit_scan_has(const char *text, const char *key)
++{
++	size_t kl = strlen(key);
++	size_t tl = strlen(text);
++	size_t i;
++
++	if (kl == 0 || kl > tl) {
++		return FALSE;
++	}
++	for (i = 0; i + kl <= tl; i++) {
++		size_t j;
++
++		for (j = 0; j < kl; j++) {
++			if (text[i + j] != key[j]) {
++				break;
++			}
++		}
++		if (j == kl) {
++			return TRUE;
++		}
++	}
++	return FALSE;
++}
++
++static int
++sagit_scan_tier(const char *text)
++{
++	int i;
++
++	for (i = 0; sagit_scan_a[i] != NULL; i++) {
++		if (sagit_scan_has(text, sagit_scan_a[i])) {
++			return 1;
++		}
++	}
++	for (i = 0; sagit_scan_b[i] != NULL; i++) {
++		if (sagit_scan_has(text, sagit_scan_b[i])) {
++			return 2;
++		}
++	}
++	return 0;
++}
++
++static boolean_t
++sagit_scan_wanted(const char *name, const char *names)
++{
++	const char *p = names;
++
++	while (*p != 0) {
++		const char *start = p;
++		size_t len, i;
++
++		while (*p != 0 && *p != ',') {
++			p++;
++		}
++		len = (size_t)(p - start);
++		for (i = 0; i < len; i++) {
++			if (name[i] != start[i]) {
++				break;
++			}
++		}
++		if (len > 0 && i == len && name[len] == 0) {
++			return TRUE;
++		}
++		if (*p == ',') {
++			p++;
++		}
++	}
++	return FALSE;
++}
++
++void
++sagit_scan_heap(const char *name)
++{
++	static char names[96] = "SpringBoard";
++	char *buf;
++	vm_map_t map;
++	vm_map_offset_t addr = 0;
++	uint64_t scanned = 0;
++	int na = 0, nb = 0;
++	char last[SAGIT_SCAN_LEN] = "";
++
++	if (name == NULL) {
++		return;
++	}
++	(void)PE_parse_boot_argn("sagitscan", names, sizeof(names));
++	if (!sagit_scan_wanted(name, names)) {
++		return;
++	}
++	map = current_map();
++	buf = kalloc_data(65536, Z_WAITOK);
++	if (buf == NULL) {
++		return;
++	}
++	sagit_scan_count = 0;
++	while (scanned < (96ull << 20) &&
++	    (na < SAGIT_SCAN_A_MAX || nb < SAGIT_SCAN_B_MAX)) {
++		vm_map_size_t size = 0;
++		natural_t depth = 0;
++		vm_region_submap_info_data_64_t info;
++		mach_msg_type_number_t count = VM_REGION_SUBMAP_INFO_V2_COUNT_64;
++		vm_map_offset_t base;
++		vm_map_offset_t off;
++
++		if (vm_map_region_recurse_64(map, &addr, &size, &depth,
++		    (vm_region_submap_info_64_t)&info, &count) != KERN_SUCCESS) {
++			break;
++		}
++		base = addr;
++		addr += size;
++		if (info.is_submap ||
++		    (info.protection & (VM_PROT_READ | VM_PROT_WRITE)) !=
++		    (VM_PROT_READ | VM_PROT_WRITE) ||
++		    info.user_tag < 1 || info.user_tag > 11) {
++			continue;
++		}
++		for (off = 0; off < size &&
++		    (na < SAGIT_SCAN_A_MAX || nb < SAGIT_SCAN_B_MAX); off += 65536) {
++			size_t len = (size - off) < 65536 ? (size_t)(size - off) : 65536;
++			size_t start = 0;
++			int spaces = 0;
++			size_t i;
++
++			if (copyin((user_addr_t)(base + off), buf, len) != 0) {
++				continue;
++			}
++			scanned += len;
++			for (i = 0; i <= len; i++) {
++				boolean_t ok = i < len &&
++				    ((unsigned char)buf[i] >= 0x20 &&
++				    (unsigned char)buf[i] < 0x7f);
++
++				if (ok) {
++					spaces += (buf[i] == ' ');
++					continue;
++				}
++				if (i - start >= 24 && spaces >= 2) {
++					char text[SAGIT_SCAN_LEN];
++					size_t m = i - start;
++					int tier;
++
++					if (m > sizeof(text) - 1) {
++						m = sizeof(text) - 1;
++					}
++					memcpy(text, buf + start, m);
++					text[m] = 0;
++					if (strcmp(text, last) != 0) {
++						tier = sagit_scan_tier(text);
++						if (tier == 1 && na < SAGIT_SCAN_A_MAX) {
++							strlcpy(sagit_scan_lines[na], text, SAGIT_SCAN_LEN);
++							strlcpy(last, text, sizeof(last));
++							na++;
++						} else if (tier == 2 && nb < SAGIT_SCAN_B_MAX) {
++							strlcpy(sagit_scan_lines[SAGIT_SCAN_A_MAX + nb], text, SAGIT_SCAN_LEN);
++							strlcpy(last, text, sizeof(last));
++							nb++;
++						}
++					}
++				}
++				start = i + 1;
++				spaces = 0;
++			}
++		}
++	}
++	kfree_data(buf, 65536);
++	sagit_scan_count = na + nb;
++}
++#endif /* SAGIT */
 diff --git a/osfmk/kern/lock_rw.c b/osfmk/kern/lock_rw.c
 index 416c84f..dcd5cc2 100644
 --- a/osfmk/kern/lock_rw.c
