@@ -539,10 +539,10 @@ index 0a00656..643a778 100644
  	read_lbr();
  #endif
 diff --git a/osfmk/kern/exception.c b/osfmk/kern/exception.c
-index 809dafa..41e8e35 100644
+index 809dafa..37a5fdf 100644
 --- a/osfmk/kern/exception.c
 +++ b/osfmk/kern/exception.c
-@@ -910,3 +910,211 @@ sys_perf_notify(thread_t thread, int pid)
+@@ -910,3 +910,209 @@ sys_perf_notify(thread_t thread, int pid)
  
  	return ret;
  }
@@ -568,8 +568,6 @@ index 809dafa..41e8e35 100644
 +
 +char sagit_scan_lines[SAGIT_SCAN_A_MAX + SAGIT_SCAN_B_MAX][SAGIT_SCAN_LEN];
 +int  sagit_scan_count;
-+
-+extern int copyin(const user_addr_t uaddr, void *kaddr, size_t len);
 +
 +static const char * const sagit_scan_a[] = {
 +	"Terminating app", "uncaught exception", "Assertion failed",
