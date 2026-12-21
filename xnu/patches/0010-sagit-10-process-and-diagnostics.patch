@@ -153,7 +153,7 @@ index c64e636..6fd3df9 100644
  			break;
  		case 3:
 diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
-index 4df41ba..707aa63 100644
+index 4df41ba..db730cf 100644
 --- a/bsd/kern/bsd_init.c
 +++ b/bsd/kern/bsd_init.c
 @@ -148,6 +148,17 @@
@@ -776,7 +776,7 @@ index 4df41ba..707aa63 100644
  
  #if CONFIG_XNUPOST
  	int result = bsd_list_tests();
-@@ -1075,6 +1512,215 @@ bsdinit_task(void)
+@@ -1075,6 +1512,138 @@ bsdinit_task(void)
  
  	bsd_init_kprintf("bsd_do_post - done");
  
@@ -893,84 +893,7 @@ index 4df41ba..707aa63 100644
 +	}
 +
 +	printf("SAGIT PF: END\n");
-+#if defined(SAGIT)
-+	{
-+		/*
-+		 * SAGIT: graft the SystemOS cryptex at /System/Cryptexes/OS
-+		 * before launchd starts.  The dyld shared cache lives inside
-+		 * the cryptex at /System/Library/Caches/com.apple.dyld/; without
-+		 * this graft dyld reports "no dyld cache" and launchd dies with
-+		 * Library not loaded: /usr/lib/libSystem.B.dylib.
-+		 */
-+		vfs_context_t gctx = vfs_context_kernel();
-+		vnode_t dmg_vp = NULLVP;
-+		vnode_t mnt_vp = NULLVP;
-+		vnode_t tc_vp = NULLVP;
-+		vnode_t rh_vp = NULLVP;
-+		int gerr;
 +
-+		gerr = vnode_lookup("/usr/standalone/firmware/Cryptex1/SystemOS.dmg", 0, &dmg_vp, gctx);
-+		printf("SAGIT CX: lookup dmg -> %d\n", gerr);
-+		if (gerr == 0) {
-+			gerr = vnode_lookup("/System/Cryptexes/OS", 0, &mnt_vp, gctx);
-+			printf("SAGIT CX: lookup mountpoint -> %d\n", gerr);
-+		}
-+		if (gerr == 0) {
-+			gerr = vnode_lookup("/usr/standalone/firmware/Cryptex1/SystemOS.dmg.trustcache", 0, &tc_vp, gctx);
-+			printf("SAGIT CX: lookup trustcache -> %d\n", gerr);
-+		}
-+		if (gerr == 0) {
-+			gerr = vnode_lookup("/usr/standalone/firmware/Cryptex1/SystemOS.dmg.root_hash", 0, &rh_vp, gctx);
-+			printf("SAGIT CX: lookup roothash -> %d\n", gerr);
-+		}
-+		if (gerr == 0) {
-+			uint8_t *tc_buf = kalloc_data(16384, Z_WAITOK | Z_ZERO);
-+			uint8_t *rh_buf = kalloc_data(16384, Z_WAITOK | Z_ZERO);
-+			struct vnode_attr va;
-+			int resid;
-+			fsioc_graft_fs_t gfs = {};
-+
-+			VATTR_INIT(&va);
-+			VATTR_WANTED(&va, va_data_size);
-+			if (vnode_getattr(tc_vp, &va, gctx) == 0 && va.va_data_size <= 16384) {
-+				vn_rdwr(UIO_READ, tc_vp, (caddr_t)tc_buf, (int)va.va_data_size,
-+				    0, UIO_SYSSPACE, IO_NODELOCKED,
-+				    vfs_context_ucred(gctx), &resid, vfs_context_proc(gctx));
-+				gfs.authentic_manifest_size = (size_t)va.va_data_size;
-+			}
-+			VATTR_INIT(&va);
-+			VATTR_WANTED(&va, va_data_size);
-+			if (vnode_getattr(rh_vp, &va, gctx) == 0 && va.va_data_size <= 16384) {
-+				vn_rdwr(UIO_READ, rh_vp, (caddr_t)rh_buf, (int)va.va_data_size,
-+				    0, UIO_SYSSPACE, IO_NODELOCKED,
-+				    vfs_context_ucred(gctx), &resid, vfs_context_proc(gctx));
-+				gfs.payload_size = (size_t)va.va_data_size;
-+			}
-+			VATTR_INIT(&va);
-+			VATTR_WANTED(&va, va_fileid);
-+			if (vnode_getattr(mnt_vp, &va, gctx) == 0) {
-+				gfs.dir_ino = (uint64_t)va.va_fileid;
-+			}
-+			gfs.graft_version = FSIOC_GRAFT_VERSION;
-+			gfs.graft_type = 1;
-+			gfs.graft_4cc = 0x7379736F; /* 'syso' */
-+			gfs.graft_flags = FSCTL_GRAFT_SYSTEM_CONTENT | FSCTL_GRAFT_PRESERVE_MOUNT;
-+			gfs.authentic_manifest = tc_buf;
-+			gfs.user_manifest = NULL;
-+			gfs.user_manifest_size = 0;
-+			gfs.payload = rh_buf;
-+
-+			gerr = VNOP_IOCTL(dmg_vp, FSIOC_GRAFT_FS, (caddr_t)&gfs, 0, gctx);
-+			printf("SAGIT CX: graft -> %d\n", gerr);
-+			kfree_data(tc_buf, 16384);
-+			kfree_data(rh_buf, 16384);
-+		}
-+		if (tc_vp != NULLVP) vnode_put(tc_vp);
-+		if (rh_vp != NULLVP) vnode_put(rh_vp);
-+		if (mnt_vp != NULLVP) vnode_put(mnt_vp);
-+		if (dmg_vp != NULLVP) vnode_put(dmg_vp);
-+	}
-+#endif /* SAGIT */
 +	{
 +		/*
 +		 * SAGIT: the table above is printed right before launchd is exec'd,
@@ -992,7 +915,7 @@ index 4df41ba..707aa63 100644
  	load_init_program(p);
  	lock_trace = 1;
  }
-@@ -1145,14 +1791,17 @@ bsd_utaskbootstrap(void)
+@@ -1145,14 +1714,17 @@ bsd_utaskbootstrap(void)
  	thread_t thread;
  	struct uthread *ut;
  
@@ -1010,7 +933,7 @@ index 4df41ba..707aa63 100644
  #if __PROC_INTERNAL_DEBUG
  	if (initproc == PROC_NULL) {
  		panic("bsd_utaskbootstrap: initproc not set");
-@@ -1160,6 +1809,7 @@ bsd_utaskbootstrap(void)
+@@ -1160,6 +1732,7 @@ bsd_utaskbootstrap(void)
  #endif
  
  	zalloc_first_proc_made();
@@ -1018,7 +941,7 @@ index 4df41ba..707aa63 100644
  
  	/*
  	 * Since we aren't going back out the normal way to our parent,
-@@ -1167,14 +1817,49 @@ bsd_utaskbootstrap(void)
+@@ -1167,14 +1740,49 @@ bsd_utaskbootstrap(void)
  	 */
  	proc_signalend(initproc, 0);
  	proc_transend(initproc, 0);
@@ -1031,11 +954,11 @@ index 4df41ba..707aa63 100644
  
  	ipc_task_enable(get_threadtask(thread));
 +	printf("SAGIT CL U7: ipc_task_enable done\n");
- 
++
 +#if defined(SAGIT)
 +	{
 +		extern void sagit_thread_pin_to_boot(thread_t);
-+
+ 
 +		sagit_thread_pin_to_boot(thread);
 +	}
 +#endif
@@ -1068,7 +991,7 @@ index 4df41ba..707aa63 100644
  }
  
  static void
-@@ -1566,3 +2251,374 @@ netboot_root(void)
+@@ -1566,3 +2174,374 @@ netboot_root(void)
  	return 0;
  }
  #endif
