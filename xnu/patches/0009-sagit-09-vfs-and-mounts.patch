@@ -779,10 +779,41 @@ index f64d8c6..993a890 100644
  	void *dir_pos;
  	void *dir_end;
 diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
-index 2bbba03..1bf7311 100644
+index 2bbba03..0372f3a 100644
 --- a/bsd/vfs/vfs_syscalls.c
 +++ b/bsd/vfs/vfs_syscalls.c
-@@ -7261,7 +7261,7 @@ readlinkat_internal(vfs_context_t ctx, int fd, vnode_t lnk_vp, user_addr_t path,
+@@ -616,6 +616,30 @@ graft_secureboot_cryptex(uint32_t graft_type, secure_boot_cryptex_args_t *sbc_ar
+ 		return EINVAL;
+ 	}
+ 
++#if defined(SAGIT)
++	/*
++	 * SAGIT: sagit_graftfake=1 makes the graft a no-op that reports success.
++	 * SAGIT has no Apple-personalised apticket (the "manifest" is a dummy),
++	 * so APFS would refuse the graft with "Graft of an unsealed image ... is
++	 * not allowed" (and panic, SBC_PANIC_ON_AUTHFAIL is set).  The cryptex
++	 * contents (dyld shared cache + usr/lib trampolines) are instead built
++	 * into /private/preboot/Cryptexes/OS, which /System/Cryptexes/OS
++	 * symlinks to; libignition opens "System/Cryptexes/OS" and derives its
++	 * "canonical os cryptex" root and dylib cache from the same directory,
++	 * so the stages after graft (select, dylib cache) look exactly as they
++	 * would after a real graft.
++	 */
++	{
++		int sagit_graftfake = 0;
++		if (PE_parse_boot_argn("sagit_graftfake", &sagit_graftfake,
++		    sizeof(sagit_graftfake)) && sagit_graftfake) {
++			printf("SAGIT graft: faked ok (type %u, dmg %p, mounton %p, vctx %p)\n",
++			    graft_type, (void *)cryptex_vp, (void *)mounton_vp, (void *)vctx);
++			return 0;
++		}
++	}
++#endif
++
+ 	if (mounton_vp) {
+ 		// Get the mounton's inode number.
+ 		error = vn_stat(mounton_vp, &sb, NULL, 1, 0, vctx);
+@@ -7261,7 +7285,7 @@ readlinkat_internal(vfs_context_t ctx, int fd, vnode_t lnk_vp, user_addr_t path,
  	uio_t auio;
  	int error;
  	struct nameidata nd;
@@ -791,7 +822,7 @@ index 2bbba03..1bf7311 100644
  	bool put_vnode;
  
  	if (bufsize > INT32_MAX) {
-@@ -10314,7 +10314,7 @@ getdirentries_common(int fd, user_addr_t bufp, user_size_t bufsize, ssize_t *byt
+@@ -10314,7 +10338,7 @@ getdirentries_common(int fd, user_addr_t bufp, user_size_t bufsize, ssize_t *byt
  	int spacetype = proc_is64bit(vfs_context_proc(&context)) ? UIO_USERSPACE64 : UIO_USERSPACE32;
  	off_t loff;
  	int error, numdirent;
@@ -800,7 +831,7 @@ index 2bbba03..1bf7311 100644
  
  get_from_fd:
  	error = fp_getfvp(vfs_context_proc(&context), fd, &fp, &vp);
-@@ -10613,7 +10613,7 @@ getdirentriesattr(proc_t p, struct getdirentriesattr_args *uap, int32_t *retval)
+@@ -10613,7 +10637,7 @@ getdirentriesattr(proc_t p, struct getdirentriesattr_args *uap, int32_t *retval)
  	struct attrlist attributelist;
  	vfs_context_t ctx = vfs_context_current();
  	int fd = uap->fd;
@@ -809,7 +840,7 @@ index 2bbba03..1bf7311 100644
  	kauth_action_t action;
  
  	AUDIT_ARG(fd, fd);
-@@ -10954,7 +10954,7 @@ searchfs(proc_t p, struct searchfs_args *uap, __unused int32_t *retval)
+@@ -10954,7 +10978,7 @@ searchfs(proc_t p, struct searchfs_args *uap, __unused int32_t *retval)
  	size_t mallocsize;
  	uint32_t nameiflags;
  	vfs_context_t ctx = vfs_context_current();
@@ -818,7 +849,7 @@ index 2bbba03..1bf7311 100644
  
  	/* Start by copying in fsearchblock parameter list */
  	if (IS_64BIT_PROCESS(p)) {
-@@ -12906,7 +12906,7 @@ getxattr(proc_t p, struct getxattr_args *uap, user_ssize_t *retval)
+@@ -12906,7 +12930,7 @@ getxattr(proc_t p, struct getxattr_args *uap, user_ssize_t *retval)
  	size_t namelen;
  	u_int32_t nameiflags;
  	int error;
@@ -827,7 +858,7 @@ index 2bbba03..1bf7311 100644
  
  	if (uap->options & (XATTR_NOSECURITY | XATTR_NODEFAULT)) {
  		return EINVAL;
-@@ -12990,7 +12990,7 @@ fgetxattr(proc_t p, struct fgetxattr_args *uap, user_ssize_t *retval)
+@@ -12990,7 +13014,7 @@ fgetxattr(proc_t p, struct fgetxattr_args *uap, user_ssize_t *retval)
  	size_t attrsize = 0;
  	size_t namelen;
  	int error;
@@ -836,7 +867,7 @@ index 2bbba03..1bf7311 100644
  
  	if (uap->options & (XATTR_NOFOLLOW | XATTR_NOSECURITY | XATTR_NODEFAULT)) {
  		return EINVAL;
-@@ -13038,7 +13038,7 @@ out:
+@@ -13038,7 +13062,7 @@ out:
  struct setxattr_ctx {
  	struct nameidata nd;
  	char attrname[XATTR_MAXNAMELEN + 1];
@@ -845,7 +876,7 @@ index 2bbba03..1bf7311 100644
  };
  
  /*
-@@ -13134,7 +13134,7 @@ fsetxattr(proc_t p, struct fsetxattr_args *uap, int *retval)
+@@ -13134,7 +13158,7 @@ fsetxattr(proc_t p, struct fsetxattr_args *uap, int *retval)
  	int spacetype = IS_64BIT_PROCESS(p) ? UIO_USERSPACE64 : UIO_USERSPACE32;
  	size_t namelen;
  	int error;
@@ -854,7 +885,7 @@ index 2bbba03..1bf7311 100644
  
  	if (uap->options & (XATTR_NOFOLLOW | XATTR_NOSECURITY | XATTR_NODEFAULT)) {
  		return EINVAL;
-@@ -13311,7 +13311,7 @@ listxattr(proc_t p, struct listxattr_args *uap, user_ssize_t *retval)
+@@ -13311,7 +13335,7 @@ listxattr(proc_t p, struct listxattr_args *uap, user_ssize_t *retval)
  	size_t attrsize = 0;
  	u_int32_t nameiflags;
  	int error;
@@ -863,7 +894,7 @@ index 2bbba03..1bf7311 100644
  
  	if (uap->options & (XATTR_NOSECURITY | XATTR_NODEFAULT)) {
  		return EINVAL;
-@@ -13353,7 +13353,7 @@ flistxattr(proc_t p, struct flistxattr_args *uap, user_ssize_t *retval)
+@@ -13353,7 +13377,7 @@ flistxattr(proc_t p, struct flistxattr_args *uap, user_ssize_t *retval)
  	int spacetype = proc_is64bit(p) ? UIO_USERSPACE64 : UIO_USERSPACE32;
  	size_t attrsize = 0;
  	int error;
