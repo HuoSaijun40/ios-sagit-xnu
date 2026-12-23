@@ -2041,21 +2041,25 @@ index ae4a5f3..a469bce 100644
  		bsd_init_done = 1;
  		bsdinit_task();
 diff --git a/bsd/uxkern/ux_exception.c b/bsd/uxkern/ux_exception.c
-index 1780c2a..1ad46f8 100644
+index 1780c2a..b6ee127 100644
 --- a/bsd/uxkern/ux_exception.c
 +++ b/bsd/uxkern/ux_exception.c
-@@ -45,6 +45,10 @@
+@@ -45,6 +45,14 @@
  
  #include <sys/ux_exception.h>
  
 +#include <mach/vm_types.h>              /* mach_vm_address_t */
 +#include <mach/arm/thread_status.h>     /* arm_thread_state64_t */
 +#include <libkern/copyio.h>             /* copyin */
++#if defined(SAGIT)
++#include <pexpert/pexpert.h>            /* PE_parse_boot_argn */
++#include <kern/debug.h>                 /* panic */
++#endif
 +
  /*
   * Translate Mach exceptions to UNIX signals.
   *
-@@ -107,6 +111,323 @@ ux_exception(int                        exception,
+@@ -107,6 +115,343 @@ ux_exception(int                        exception,
  	return 0;
  }
  
@@ -2376,10 +2380,30 @@ index 1780c2a..1ad46f8 100644
 +}
 +#endif
 +
++/*
++ * 0277: sagit_diag_fault=1 -- panic on the first fault of a listed process
++ * (SpringBoard, mediaserverd).  The timed sagit_diag_panic never fired, so
++ * tie the trigger to the event itself: panic_trap_to_debugger() calls
++ * sagit_diag_dump() before the panic text and the dump parks there.
++ */
++#if defined(SAGIT)
++static boolean_t
++sagit_diag_fault_target(const char *name)
++{
++	int on = 0;
++
++	if (!PE_parse_boot_argn("sagit_diag_fault", &on, sizeof(on)) || on == 0) {
++		return FALSE;
++	}
++	return strcmp(name, "SpringBoard") == 0 ||
++	       strcmp(name, "mediaserverd") == 0;
++}
++#endif
++
  /*
   * Sends the corresponding UNIX signal to a thread that has triggered a Mach exception.
   */
-@@ -124,6 +445,49 @@ handle_ux_exception(thread_t                    thread,
+@@ -124,6 +469,54 @@ handle_ux_exception(thread_t                    thread,
  		return KERN_FAILURE;
  	}
  
@@ -2421,6 +2445,11 @@ index 1780c2a..1ad46f8 100644
 +					printf("SAGIT FAULT: %s pc 0x%llx repeat x%d\n",
 +					    p->p_name, (long long)subcode, site->count);
 +				}
++			}
++			if (sagit_diag_fault_target(p->p_name)) {
++				panic("SAGIT diag: fault in %s pid %d exc %d code %lld sub %lld",
++				    p->p_name, proc_getpid(p), exception,
++				    (long long)code, (long long)subcode);
 +			}
 +		}
 +	}
