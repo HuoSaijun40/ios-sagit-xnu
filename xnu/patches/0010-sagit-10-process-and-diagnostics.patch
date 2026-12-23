@@ -153,7 +153,7 @@ index c64e636..6fd3df9 100644
  			break;
  		case 3:
 diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
-index 4df41ba..f976e4c 100644
+index 4df41ba..8447b60 100644
 --- a/bsd/kern/bsd_init.c
 +++ b/bsd/kern/bsd_init.c
 @@ -148,6 +148,17 @@
@@ -174,7 +174,7 @@ index 4df41ba..f976e4c 100644
  #include <sys/proc_uuid_policy.h>       /* proc_uuid_policy_init() */
  #include <netinet/flow_divert.h>        /* flow_divert_init() */
  #include <net/content_filter.h>         /* for cfil_init() */
-@@ -473,6 +484,44 @@ bsd_rooted_ramdisk(void)
+@@ -473,6 +484,64 @@ bsd_rooted_ramdisk(void)
   * of the tro_ucred field so that the uthread structure can be
   * used like any other.
   */
@@ -214,12 +214,32 @@ index 4df41ba..f976e4c 100644
 +	bsd_timeout(sagit_diag_panic_fn, NULL, &ts);
 +	printf("SAGIT DIAG: panic timer armed for %u s\n", sec);
 +}
++
++/*
++ * 0279: sagit_diag_early_panic=1 -- panic at the very end of bsd_init(),
++ * right before launchd runs.  At that point nothing has faulted or exited
++ * yet, so the event-triggered paths (sagit_diag_fault / sagit_diag_exit)
++ * cannot fire; this one always does.  panic_trap_to_debugger() calls
++ * sagit_diag_dump() before the panic text and that dump parks there, so the
++ * screen shows the state after the shared cache was mapped and slid.
++ */
++static void
++sagit_diag_early_panic(void)
++{
++	int on = 0;
++
++	if (!PE_parse_boot_argn("sagit_diag_early_panic", &on, sizeof(on)) || on == 0) {
++		return;
++	}
++	printf("SAGIT DIAG: early panic before userland (sagit_diag_early_panic=%d)\n", on);
++	panic("SAGIT diag early panic before userland");
++}
 +#endif /* SAGIT */
 +
  void
  bsd_init(void)
  {
-@@ -492,6 +541,47 @@ bsd_init(void)
+@@ -492,6 +561,47 @@ bsd_init(void)
  
  #define DEBUG_BSDINIT 0
  
@@ -267,7 +287,7 @@ index 4df41ba..f976e4c 100644
  #if DEBUG_BSDINIT
  #define bsd_init_kprintf(x, ...) kprintf("bsd_init: " x, ## __VA_ARGS__)
  #else
-@@ -500,6 +590,9 @@ bsd_init(void)
+@@ -500,6 +610,9 @@ bsd_init(void)
  
  	throttle_init();
  
@@ -277,7 +297,7 @@ index 4df41ba..f976e4c 100644
  	printf(copyright);
  
  #if CONFIG_DEV_KMEM
-@@ -511,6 +604,12 @@ bsd_init(void)
+@@ -511,6 +624,12 @@ bsd_init(void)
  	bsd_init_kprintf("calling kauth_init\n");
  	kauth_init();
  
@@ -290,7 +310,7 @@ index 4df41ba..f976e4c 100644
  	/* kernel_task->proc = kernproc; */
  	set_bsdtask_info(kernel_task, (void *)kernproc);
  
-@@ -681,20 +780,66 @@ bsd_init(void)
+@@ -681,20 +800,66 @@ bsd_init(void)
  	bsd_init_kprintf("calling bsd_bufferinit\n");
  	bsd_bufferinit();
  
@@ -357,7 +377,7 @@ index 4df41ba..f976e4c 100644
  #endif
  
  #if SOCKETS
-@@ -704,6 +849,12 @@ bsd_init(void)
+@@ -704,6 +869,12 @@ bsd_init(void)
  	/* Initialize mbuf's. */
  	bsd_init_kprintf("calling mbinit\n");
  	mbinit();
@@ -370,7 +390,7 @@ index 4df41ba..f976e4c 100644
  	restricted_in_port_init();
  #endif /* SOCKETS */
  
-@@ -720,6 +871,12 @@ bsd_init(void)
+@@ -720,6 +891,12 @@ bsd_init(void)
  	bsd_init_kprintf("calling knote_init\n");
  	knote_init();
  
@@ -383,7 +403,7 @@ index 4df41ba..f976e4c 100644
  	/* Initialize event handler */
  	bsd_init_kprintf("calling eventhandler_init\n");
  	eventhandler_init();
-@@ -750,6 +907,12 @@ bsd_init(void)
+@@ -750,6 +927,12 @@ bsd_init(void)
  	socketinit();
  	bsd_init_kprintf("calling domaininit\n");
  	domaininit();
@@ -396,7 +416,7 @@ index 4df41ba..f976e4c 100644
  	iptap_init();
  #if FLOW_DIVERT
  	flow_divert_init();
-@@ -856,18 +1019,223 @@ bsd_init(void)
+@@ -856,18 +1039,223 @@ bsd_init(void)
  	bsd_init_kprintf("calling inittodr\n");
  	inittodr(0);
  
@@ -621,7 +641,7 @@ index 4df41ba..f976e4c 100644
  			break;
  		}
  		rootdevice[0] = '\0';
-@@ -887,15 +1255,32 @@ bsd_init(void)
+@@ -887,15 +1275,32 @@ bsd_init(void)
  		printf("cannot mount root, errno = %d\n", err);
  	}
  
@@ -654,7 +674,7 @@ index 4df41ba..f976e4c 100644
  	(void)vnode_ref(init_rootvnode);
  	(void)vnode_put(init_rootvnode);
  
-@@ -918,6 +1303,16 @@ bsd_init(void)
+@@ -918,6 +1323,16 @@ bsd_init(void)
  		require_rootauth = TRUE;
  #endif // XNU_TARGET_OS_OSX && defined(__arm64__)
  
@@ -671,7 +691,7 @@ index 4df41ba..f976e4c 100644
  		if (require_rootauth) {
  			/* enforce sealedness */
  			int autherr = VNOP_IOCTL(rootvnode, FSIOC_KERNEL_ROOTAUTH, NULL, 0, vfs_context_kernel());
-@@ -928,6 +1323,32 @@ bsd_init(void)
+@@ -928,6 +1343,32 @@ bsd_init(void)
  	}
  
  
@@ -704,7 +724,7 @@ index 4df41ba..f976e4c 100644
  #if CONFIG_NETBOOT
  	if (netboot) {
  		int err;
-@@ -969,16 +1390,25 @@ bsd_init(void)
+@@ -969,16 +1410,25 @@ bsd_init(void)
  
  	/* set initial time; all other resource data is  already zero'ed */
  	microtime_with_abstime(&kernproc->p_start, &kernproc->p_stats->ps_start);
@@ -730,7 +750,7 @@ index 4df41ba..f976e4c 100644
  #if CONFIG_BASESYSTEMROOT
  #if CONFIG_IMAGEBOOT
  	if (bsdmgroot_bootable()) {
-@@ -1015,15 +1445,28 @@ bsd_init(void)
+@@ -1015,15 +1465,28 @@ bsd_init(void)
  #error CONFIG_BASESYSTEMROOT requires CONFIG_IMAGEBOOT
  #endif /* CONFIG_IMAGEBOOT */
  #endif /* CONFIG_BASESYSTEMROOT */
@@ -759,7 +779,7 @@ index 4df41ba..f976e4c 100644
  
  	bsd_init_kprintf("calling mountroot_post_hook\n");
  
-@@ -1045,15 +1488,39 @@ bsd_init(void)
+@@ -1045,15 +1508,42 @@ bsd_init(void)
  	 */
  	machine_timeout_bsd_init();
  #endif /* DEVELOPMENT || DEBUG */
@@ -772,6 +792,9 @@ index 4df41ba..f976e4c 100644
 +	printf("SAGIT BI 5/8: bsd_init returning\n");
 +#endif
  	bsd_init_kprintf("done\n");
++#if defined(SAGIT)
++	sagit_diag_early_panic();
++#endif
  }
  
 +#if defined(SAGIT)
@@ -799,7 +822,7 @@ index 4df41ba..f976e4c 100644
  	process_name("init", p);
  
  	/* Set up exception-to-signal reflection */
-@@ -1064,6 +1531,7 @@ bsdinit_task(void)
+@@ -1064,6 +1554,7 @@ bsdinit_task(void)
  #endif
  
  	vm_init_before_launchd();
@@ -807,7 +830,7 @@ index 4df41ba..f976e4c 100644
  
  #if CONFIG_XNUPOST
  	int result = bsd_list_tests();
-@@ -1075,6 +1543,138 @@ bsdinit_task(void)
+@@ -1075,6 +1566,138 @@ bsdinit_task(void)
  
  	bsd_init_kprintf("bsd_do_post - done");
  
@@ -946,7 +969,7 @@ index 4df41ba..f976e4c 100644
  	load_init_program(p);
  	lock_trace = 1;
  }
-@@ -1145,14 +1745,17 @@ bsd_utaskbootstrap(void)
+@@ -1145,14 +1768,17 @@ bsd_utaskbootstrap(void)
  	thread_t thread;
  	struct uthread *ut;
  
@@ -964,7 +987,7 @@ index 4df41ba..f976e4c 100644
  #if __PROC_INTERNAL_DEBUG
  	if (initproc == PROC_NULL) {
  		panic("bsd_utaskbootstrap: initproc not set");
-@@ -1160,6 +1763,7 @@ bsd_utaskbootstrap(void)
+@@ -1160,6 +1786,7 @@ bsd_utaskbootstrap(void)
  #endif
  
  	zalloc_first_proc_made();
@@ -972,7 +995,7 @@ index 4df41ba..f976e4c 100644
  
  	/*
  	 * Since we aren't going back out the normal way to our parent,
-@@ -1167,14 +1771,49 @@ bsd_utaskbootstrap(void)
+@@ -1167,14 +1794,49 @@ bsd_utaskbootstrap(void)
  	 */
  	proc_signalend(initproc, 0);
  	proc_transend(initproc, 0);
@@ -1022,7 +1045,7 @@ index 4df41ba..f976e4c 100644
  }
  
  static void
-@@ -1566,3 +2205,393 @@ netboot_root(void)
+@@ -1566,3 +2228,393 @@ netboot_root(void)
  	return 0;
  }
  #endif
