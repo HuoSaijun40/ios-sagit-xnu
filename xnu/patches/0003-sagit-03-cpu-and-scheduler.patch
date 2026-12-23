@@ -495,7 +495,7 @@ index 0000000..049cb25
 +}
 +#endif /* SAGIT */
 diff --git a/osfmk/kern/debug.c b/osfmk/kern/debug.c
-index 0a00656..643a778 100644
+index 0a00656..e92f6e2 100644
 --- a/osfmk/kern/debug.c
 +++ b/osfmk/kern/debug.c
 @@ -84,6 +84,9 @@
@@ -508,7 +508,7 @@ index 0a00656..643a778 100644
  #include <IOKit/IOBSD.h>
  
  #if !(MACH_KDP && CONFIG_KDP_INTERACTIVE_DEBUGGING)
-@@ -1069,6 +1072,29 @@ panic_trap_to_debugger(const char *panic_format_str, va_list *panic_args, unsign
+@@ -1069,6 +1072,32 @@ panic_trap_to_debugger(const char *panic_format_str, va_list *panic_args, unsign
  {
  #pragma clang diagnostic pop
  
@@ -524,14 +524,17 @@ index 0a00656..643a778 100644
 +		 * reaches sagit_diag_dump() -- if the kernel panics some other way,
 +		 * the same numbers are printed here, before the panic flood starts.
 +		 * sagit_diag_park=1 makes the dump park, so this copy also survives.
++		 *
++		 * 0280: no longer once per boot.  The static guard meant that after a
++		 * first panic had already dumped (and parked inside the dump), the
++		 * next panic printed only the plain panic screen and scrolled the
++		 * dump out of view -- which is how the slide records at the
++		 * backboardd fault (exc 1 code 10 = KERN_MEMORY_ERROR) were lost.
++		 * Dump on every entry instead.
 +		 */
 +		extern void sagit_diag_dump(void);
-+		static boolean_t sagit_panic_dumped = FALSE;
 +
-+		if (!sagit_panic_dumped) {
-+			sagit_panic_dumped = TRUE;
-+			sagit_diag_dump();
-+		}
++		sagit_diag_dump();
 +	}
 +#endif /* SAGIT */
 +
