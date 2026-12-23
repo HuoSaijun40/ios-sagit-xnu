@@ -1477,7 +1477,7 @@ index 1d71c66..a2ce8d7 100644
  	if (proc_platform(p) == PLATFORM_IOS) {
  		struct _posix_spawnattr *psa = (struct _posix_spawnattr *) imgp->ip_px_sa;
 diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
-index 1161432..fcd7a59 100644
+index 1161432..30794e8 100644
 --- a/bsd/kern/kern_exit.c
 +++ b/bsd/kern/kern_exit.c
 @@ -1461,6 +1461,142 @@ exit1_internal(proc_t p, int rv, int *retval, boolean_t thread_can_terminate, bo
@@ -1623,7 +1623,7 @@ index 1161432..fcd7a59 100644
  /*
   * NOTE: exit_with_reason drops a reference on the passed exit_reason
   */
-@@ -1474,6 +1610,62 @@ exit_with_reason(proc_t p, int rv, int *retval, boolean_t thread_can_terminate,
+@@ -1474,6 +1610,78 @@ exit_with_reason(proc_t p, int rv, int *retval, boolean_t thread_can_terminate,
  	int error = 0;
  	bool proc_exiting = false;
  
@@ -1680,13 +1680,29 @@ index 1161432..fcd7a59 100644
 +				}
 +			}
 +		}
++		/*
++		 * 0278: sagit_diag_exit=1 -- panic on an abnormal exit (status != 0);
++		 * =2 -- panic on any exit at all.  panic_trap_to_debugger() calls
++		 * sagit_diag_dump() before the panic text, so the parked screen
++		 * carries the dump taken at the moment this process died.
++		 */
++		{
++			int sagit_diag_exit = 0;
++
++			if (PE_parse_boot_argn("sagit_diag_exit", &sagit_diag_exit,
++			    sizeof(sagit_diag_exit)) && sagit_diag_exit != 0 &&
++			    (sagit_diag_exit >= 2 || rv != 0)) {
++				panic("SAGIT diag: exit %s pid %d status 0x%x",
++				    p->p_name, proc_getpid(p), rv);
++			}
++		}
 +	}
 +#endif
 +
  #if DEVELOPMENT || DEBUG
  	/*
  	 * Debug boot-arg: panic here if matching process is exiting with non-zero code.
-@@ -1817,10 +2009,47 @@ proc_handle_critical_exit(proc_t p, int rv)
+@@ -1817,10 +2025,47 @@ proc_handle_critical_exit(proc_t p, int rv)
  		prefix_str = prefix_str_buf;
  	}
  
@@ -1734,7 +1750,7 @@ index 1161432..fcd7a59 100644
  	if (p->p_exit_reason == OS_REASON_NULL) {
  		panic_with_options(0, NULL, DEBUGGER_OPTION_INITPROC_PANIC, "%s -- no exit reason available -- (signal %d, exit status %d %s)",
  		    prefix_str, WTERMSIG(rv), WEXITSTATUS(rv), ((proc_getcsflags(p) & CS_KILLED) ? "CS_KILLED" : ""));
-@@ -1830,6 +2059,7 @@ proc_handle_critical_exit(proc_t p, int rv)
+@@ -1830,6 +2075,7 @@ proc_handle_critical_exit(proc_t p, int rv)
  		    prefix_str, p->p_exit_reason->osr_namespace, p->p_exit_reason->osr_code,
  		    exit_reason_desc ? exit_reason_desc : "none");
  	}
@@ -2041,7 +2057,7 @@ index ae4a5f3..a469bce 100644
  		bsd_init_done = 1;
  		bsdinit_task();
 diff --git a/bsd/uxkern/ux_exception.c b/bsd/uxkern/ux_exception.c
-index 1780c2a..b6ee127 100644
+index 1780c2a..12c2ba0 100644
 --- a/bsd/uxkern/ux_exception.c
 +++ b/bsd/uxkern/ux_exception.c
 @@ -45,6 +45,14 @@
@@ -2059,7 +2075,7 @@ index 1780c2a..b6ee127 100644
  /*
   * Translate Mach exceptions to UNIX signals.
   *
-@@ -107,6 +115,343 @@ ux_exception(int                        exception,
+@@ -107,6 +115,351 @@ ux_exception(int                        exception,
  	return 0;
  }
  
@@ -2395,6 +2411,14 @@ index 1780c2a..b6ee127 100644
 +	if (!PE_parse_boot_argn("sagit_diag_fault", &on, sizeof(on)) || on == 0) {
 +		return FALSE;
 +	}
++	/*
++	 * 0278: 1 = any process (the v321r boot had no slide failures at all
++	 * and the old two-name filter never fired); 2 = only the two names
++	 * that crashed in the slide-failure boots.
++	 */
++	if (on == 1) {
++		return TRUE;
++	}
 +	return strcmp(name, "SpringBoard") == 0 ||
 +	       strcmp(name, "mediaserverd") == 0;
 +}
@@ -2403,7 +2427,7 @@ index 1780c2a..b6ee127 100644
  /*
   * Sends the corresponding UNIX signal to a thread that has triggered a Mach exception.
   */
-@@ -124,6 +469,54 @@ handle_ux_exception(thread_t                    thread,
+@@ -124,6 +477,58 @@ handle_ux_exception(thread_t                    thread,
  		return KERN_FAILURE;
  	}
  
@@ -2446,11 +2470,15 @@ index 1780c2a..b6ee127 100644
 +					    p->p_name, (long long)subcode, site->count);
 +				}
 +			}
-+			if (sagit_diag_fault_target(p->p_name)) {
-+				panic("SAGIT diag: fault in %s pid %d exc %d code %lld sub %lld",
-+				    p->p_name, proc_getpid(p), exception,
-+				    (long long)code, (long long)subcode);
-+			}
++		}
++		/*
++		 * 0278: outside the dedupe block -- the first fault of any process
++		 * must panic even if the slot budget above was already spent.
++		 */
++		if (sagit_diag_fault_target(p->p_name)) {
++			panic("SAGIT diag: fault in %s pid %d exc %d code %lld sub %lld",
++			    p->p_name, proc_getpid(p), exception,
++			    (long long)code, (long long)subcode);
 +		}
 +	}
 +#endif
