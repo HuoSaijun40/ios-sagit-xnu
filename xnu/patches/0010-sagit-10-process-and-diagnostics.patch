@@ -153,20 +153,10 @@ index c64e636..6fd3df9 100644
  			break;
  		case 3:
 diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
-index 4df41ba..53537ed 100644
+index 4df41ba..f976e4c 100644
 --- a/bsd/kern/bsd_init.c
 +++ b/bsd/kern/bsd_init.c
-@@ -128,6 +128,9 @@
- #include <mach/semaphore.h>
- #include <mach/sync_policy.h>
- #include <kern/clock.h>
-+#if defined(SAGIT)
-+#include <kern/thread_call.h>           /* 0276: sagit_diag_panic timer */
-+#endif
- #include <sys/csr.h>
- #include <mach/kern_return.h>
- #include <mach/thread_act.h>            /* for thread_resume() */
-@@ -148,6 +151,17 @@
+@@ -148,6 +148,17 @@
  #include <net/if_gif.h>                 /* for gif_init() */
  #include <miscfs/devfs/devfsdefs.h>     /* for devfs_kernel_mount() */
  #include <vm/vm_kern.h>                 /* for kmem_suballoc() */
@@ -184,7 +174,7 @@ index 4df41ba..53537ed 100644
  #include <sys/proc_uuid_policy.h>       /* proc_uuid_policy_init() */
  #include <netinet/flow_divert.h>        /* flow_divert_init() */
  #include <net/content_filter.h>         /* for cfil_init() */
-@@ -473,6 +487,44 @@ bsd_rooted_ramdisk(void)
+@@ -473,6 +484,44 @@ bsd_rooted_ramdisk(void)
   * of the tro_ucred field so that the uthread structure can be
   * used like any other.
   */
@@ -201,11 +191,11 @@ index 4df41ba..53537ed 100644
 + * does not happen on every boot.  sagit_diag_panic=<seconds> arms a timer
 + * that panics after <seconds>; panic_trap_to_debugger() calls
 + * sagit_diag_dump() before the panic text flood, and the dump parks there.
++ * bsd_timeout() is the BSD-visible delayed call (thread_call_data_t and
++ * thread_call_setup are MACH_KERNEL_PRIVATE, not visible from bsd/).
 + */
-+static thread_call_data_t sagit_diag_panic_call;
-+
 +static void
-+sagit_diag_panic_fn(thread_call_param_t p0 __unused, thread_call_param_t p1 __unused)
++sagit_diag_panic_fn(void *arg __unused)
 +{
 +	panic("SAGIT diag timer panic");
 +}
@@ -214,14 +204,14 @@ index 4df41ba..53537ed 100644
 +sagit_diag_arm_panic_timer(void)
 +{
 +	uint32_t sec = 0;
-+	uint64_t deadline;
++	struct timespec ts;
 +
 +	if (!PE_parse_boot_argn("sagit_diag_panic", &sec, sizeof(sec)) || sec == 0) {
 +		return;
 +	}
-+	clock_interval_to_deadline(sec, 1000000000ULL, &deadline);
-+	thread_call_setup(&sagit_diag_panic_call, sagit_diag_panic_fn, NULL);
-+	thread_call_enter_delayed(&sagit_diag_panic_call, deadline);
++	ts.tv_sec = (time_t)sec;
++	ts.tv_nsec = 0;
++	bsd_timeout(sagit_diag_panic_fn, NULL, &ts);
 +	printf("SAGIT DIAG: panic timer armed for %u s\n", sec);
 +}
 +#endif /* SAGIT */
@@ -229,7 +219,7 @@ index 4df41ba..53537ed 100644
  void
  bsd_init(void)
  {
-@@ -492,6 +544,47 @@ bsd_init(void)
+@@ -492,6 +541,47 @@ bsd_init(void)
  
  #define DEBUG_BSDINIT 0
  
@@ -277,7 +267,7 @@ index 4df41ba..53537ed 100644
  #if DEBUG_BSDINIT
  #define bsd_init_kprintf(x, ...) kprintf("bsd_init: " x, ## __VA_ARGS__)
  #else
-@@ -500,6 +593,9 @@ bsd_init(void)
+@@ -500,6 +590,9 @@ bsd_init(void)
  
  	throttle_init();
  
@@ -287,7 +277,7 @@ index 4df41ba..53537ed 100644
  	printf(copyright);
  
  #if CONFIG_DEV_KMEM
-@@ -511,6 +607,12 @@ bsd_init(void)
+@@ -511,6 +604,12 @@ bsd_init(void)
  	bsd_init_kprintf("calling kauth_init\n");
  	kauth_init();
  
@@ -300,7 +290,7 @@ index 4df41ba..53537ed 100644
  	/* kernel_task->proc = kernproc; */
  	set_bsdtask_info(kernel_task, (void *)kernproc);
  
-@@ -681,20 +783,66 @@ bsd_init(void)
+@@ -681,20 +780,66 @@ bsd_init(void)
  	bsd_init_kprintf("calling bsd_bufferinit\n");
  	bsd_bufferinit();
  
@@ -367,7 +357,7 @@ index 4df41ba..53537ed 100644
  #endif
  
  #if SOCKETS
-@@ -704,6 +852,12 @@ bsd_init(void)
+@@ -704,6 +849,12 @@ bsd_init(void)
  	/* Initialize mbuf's. */
  	bsd_init_kprintf("calling mbinit\n");
  	mbinit();
@@ -380,7 +370,7 @@ index 4df41ba..53537ed 100644
  	restricted_in_port_init();
  #endif /* SOCKETS */
  
-@@ -720,6 +874,12 @@ bsd_init(void)
+@@ -720,6 +871,12 @@ bsd_init(void)
  	bsd_init_kprintf("calling knote_init\n");
  	knote_init();
  
@@ -393,7 +383,7 @@ index 4df41ba..53537ed 100644
  	/* Initialize event handler */
  	bsd_init_kprintf("calling eventhandler_init\n");
  	eventhandler_init();
-@@ -750,6 +910,12 @@ bsd_init(void)
+@@ -750,6 +907,12 @@ bsd_init(void)
  	socketinit();
  	bsd_init_kprintf("calling domaininit\n");
  	domaininit();
@@ -406,7 +396,7 @@ index 4df41ba..53537ed 100644
  	iptap_init();
  #if FLOW_DIVERT
  	flow_divert_init();
-@@ -856,18 +1022,223 @@ bsd_init(void)
+@@ -856,18 +1019,223 @@ bsd_init(void)
  	bsd_init_kprintf("calling inittodr\n");
  	inittodr(0);
  
@@ -631,7 +621,7 @@ index 4df41ba..53537ed 100644
  			break;
  		}
  		rootdevice[0] = '\0';
-@@ -887,15 +1258,32 @@ bsd_init(void)
+@@ -887,15 +1255,32 @@ bsd_init(void)
  		printf("cannot mount root, errno = %d\n", err);
  	}
  
@@ -664,7 +654,7 @@ index 4df41ba..53537ed 100644
  	(void)vnode_ref(init_rootvnode);
  	(void)vnode_put(init_rootvnode);
  
-@@ -918,6 +1306,16 @@ bsd_init(void)
+@@ -918,6 +1303,16 @@ bsd_init(void)
  		require_rootauth = TRUE;
  #endif // XNU_TARGET_OS_OSX && defined(__arm64__)
  
@@ -681,7 +671,7 @@ index 4df41ba..53537ed 100644
  		if (require_rootauth) {
  			/* enforce sealedness */
  			int autherr = VNOP_IOCTL(rootvnode, FSIOC_KERNEL_ROOTAUTH, NULL, 0, vfs_context_kernel());
-@@ -928,6 +1326,32 @@ bsd_init(void)
+@@ -928,6 +1323,32 @@ bsd_init(void)
  	}
  
  
@@ -714,7 +704,7 @@ index 4df41ba..53537ed 100644
  #if CONFIG_NETBOOT
  	if (netboot) {
  		int err;
-@@ -969,16 +1393,25 @@ bsd_init(void)
+@@ -969,16 +1390,25 @@ bsd_init(void)
  
  	/* set initial time; all other resource data is  already zero'ed */
  	microtime_with_abstime(&kernproc->p_start, &kernproc->p_stats->ps_start);
@@ -740,7 +730,7 @@ index 4df41ba..53537ed 100644
  #if CONFIG_BASESYSTEMROOT
  #if CONFIG_IMAGEBOOT
  	if (bsdmgroot_bootable()) {
-@@ -1015,15 +1448,28 @@ bsd_init(void)
+@@ -1015,15 +1445,28 @@ bsd_init(void)
  #error CONFIG_BASESYSTEMROOT requires CONFIG_IMAGEBOOT
  #endif /* CONFIG_IMAGEBOOT */
  #endif /* CONFIG_BASESYSTEMROOT */
@@ -769,7 +759,7 @@ index 4df41ba..53537ed 100644
  
  	bsd_init_kprintf("calling mountroot_post_hook\n");
  
-@@ -1045,15 +1491,39 @@ bsd_init(void)
+@@ -1045,15 +1488,39 @@ bsd_init(void)
  	 */
  	machine_timeout_bsd_init();
  #endif /* DEVELOPMENT || DEBUG */
@@ -809,7 +799,7 @@ index 4df41ba..53537ed 100644
  	process_name("init", p);
  
  	/* Set up exception-to-signal reflection */
-@@ -1064,6 +1534,7 @@ bsdinit_task(void)
+@@ -1064,6 +1531,7 @@ bsdinit_task(void)
  #endif
  
  	vm_init_before_launchd();
@@ -817,7 +807,7 @@ index 4df41ba..53537ed 100644
  
  #if CONFIG_XNUPOST
  	int result = bsd_list_tests();
-@@ -1075,6 +1546,138 @@ bsdinit_task(void)
+@@ -1075,6 +1543,138 @@ bsdinit_task(void)
  
  	bsd_init_kprintf("bsd_do_post - done");
  
@@ -956,7 +946,7 @@ index 4df41ba..53537ed 100644
  	load_init_program(p);
  	lock_trace = 1;
  }
-@@ -1145,14 +1748,17 @@ bsd_utaskbootstrap(void)
+@@ -1145,14 +1745,17 @@ bsd_utaskbootstrap(void)
  	thread_t thread;
  	struct uthread *ut;
  
@@ -974,7 +964,7 @@ index 4df41ba..53537ed 100644
  #if __PROC_INTERNAL_DEBUG
  	if (initproc == PROC_NULL) {
  		panic("bsd_utaskbootstrap: initproc not set");
-@@ -1160,6 +1766,7 @@ bsd_utaskbootstrap(void)
+@@ -1160,6 +1763,7 @@ bsd_utaskbootstrap(void)
  #endif
  
  	zalloc_first_proc_made();
@@ -982,7 +972,7 @@ index 4df41ba..53537ed 100644
  
  	/*
  	 * Since we aren't going back out the normal way to our parent,
-@@ -1167,14 +1774,49 @@ bsd_utaskbootstrap(void)
+@@ -1167,14 +1771,49 @@ bsd_utaskbootstrap(void)
  	 */
  	proc_signalend(initproc, 0);
  	proc_transend(initproc, 0);
@@ -1032,7 +1022,7 @@ index 4df41ba..53537ed 100644
  }
  
  static void
-@@ -1566,3 +2208,393 @@ netboot_root(void)
+@@ -1566,3 +2205,393 @@ netboot_root(void)
  	return 0;
  }
  #endif
