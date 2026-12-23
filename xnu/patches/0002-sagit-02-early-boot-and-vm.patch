@@ -1566,7 +1566,7 @@ index 2927d4b..158ca9e 100644
  		    VM_MAP_KERNEL_FLAGS_ANYWHERE(), &start, NULL) != KERN_SUCCESS) {
  			panic("kmem_range_init: vm_map_locate_space failing for claim %s",
 diff --git a/osfmk/vm/vm_shared_region.c b/osfmk/vm/vm_shared_region.c
-index db1d613..b75184f 100644
+index db1d613..38034d2 100644
 --- a/osfmk/vm/vm_shared_region.c
 +++ b/osfmk/vm/vm_shared_region.c
 @@ -137,7 +137,15 @@
@@ -1586,7 +1586,136 @@ index db1d613..b75184f 100644
  
  /* should local (non-chroot) shared regions persist when no task uses them ? */
  int shared_region_persistence = 0;      /* no by default */
-@@ -2631,6 +2639,41 @@ vm_shared_region_slide_mapping(
+@@ -2537,6 +2545,128 @@ vm_shared_region_sliding_valid(uint32_t slide)
+ 	return kr;
+ }
+ 
++#if defined(SAGIT)
++/*
++ * 0275: the 0274 diagnostics fire only once, early in the boot, where a
++ * photograph of the parked screen cannot reach them.  Record the same numbers
++ * in static memory and print them from sagit_diag_dump() instead.
++ */
++#define SAGIT_SLIDE_MAPS_MAX    12
++#define SAGIT_SLIDE_FAILS_MAX   8
++
++struct sagit_slide_map_rec {
++	uint64_t start;
++	uint64_t size;
++	uint64_t slid;
++	uint64_t infosz;
++	uint64_t dmask;
++	uint64_t vadd;
++	uint32_t slide;
++	uint32_t ver;
++	uint32_t ps;
++	uint32_t starts;
++	uint32_t peo;
++	uint32_t extras;
++};
++
++struct sagit_slide_fail_rec {
++	uint64_t first[4];
++	uint32_t idx;
++	uint32_t slide;
++	uint16_t entry;
++	uint16_t start;
++};
++
++static struct sagit_slide_map_rec sagit_slide_maps[SAGIT_SLIDE_MAPS_MAX];
++static unsigned int sagit_slide_map_count;
++static struct sagit_slide_fail_rec sagit_slide_fails[SAGIT_SLIDE_FAILS_MAX];
++static unsigned int sagit_slide_fail_count;
++static unsigned int sagit_slide_fail_seen;
++static uint64_t sagit_slide_v2_calls;
++
++static void
++sagit_slide_record_map(vm_shared_region_slide_info_t si)
++{
++	vm_shared_region_slide_info_entry_t sagit_sie = si->si_slide_info_entry;
++	struct sagit_slide_map_rec *r;
++
++	if (sagit_slide_map_count >= SAGIT_SLIDE_MAPS_MAX) {
++		return;
++	}
++	r = &sagit_slide_maps[sagit_slide_map_count++];
++	r->start = (uint64_t)si->si_start;
++	r->size = (uint64_t)(si->si_end - si->si_start);
++	r->slid = (uint64_t)si->si_slid_address;
++	r->infosz = (uint64_t)si->si_slide_info_size;
++	r->slide = (uint32_t)si->si_slide;
++	r->ver = (uint32_t)sagit_sie->version;
++	if (r->ver == 2 || r->ver == 4) {
++		r->ps = (uint32_t)sagit_sie->v2.page_size;
++		r->starts = (uint32_t)sagit_sie->v2.page_starts_count;
++		r->peo = (uint32_t)sagit_sie->v2.page_extras_offset;
++		r->extras = (uint32_t)sagit_sie->v2.page_extras_count;
++		r->dmask = (uint64_t)sagit_sie->v2.delta_mask;
++		r->vadd = (uint64_t)sagit_sie->v2.value_add;
++	} else if (r->ver == 3) {
++		r->ps = (uint32_t)sagit_sie->v3.page_size;
++		r->starts = (uint32_t)sagit_sie->v3.page_starts_count;
++		r->vadd = (uint64_t)sagit_sie->v3.value_add;
++	}
++}
++
++static void
++sagit_slide_record_fail(uint32_t pageIndex, uint16_t page_entry,
++    uint16_t start_offset, uint32_t slide_amount, const uint64_t *first)
++{
++	struct sagit_slide_fail_rec *r;
++
++	sagit_slide_fail_seen++;
++	if (sagit_slide_fail_count >= SAGIT_SLIDE_FAILS_MAX) {
++		return;
++	}
++	r = &sagit_slide_fails[sagit_slide_fail_count++];
++	r->idx = pageIndex;
++	r->entry = page_entry;
++	r->start = start_offset;
++	r->slide = slide_amount;
++	r->first[0] = first[0];
++	r->first[1] = first[1];
++	r->first[2] = first[2];
++	r->first[3] = first[3];
++}
++
++void
++sagit_slide_dump(void)
++{
++	unsigned int i;
++
++	printf("SAGIT SD: maps=%u fails=%u v2calls=%llu\n", sagit_slide_map_count,
++	    sagit_slide_fail_seen, (unsigned long long)sagit_slide_v2_calls);
++	for (i = 0; i < sagit_slide_map_count; i++) {
++		struct sagit_slide_map_rec *r = &sagit_slide_maps[i];
++
++		printf("SAGIT SM %u: st=0x%llx sz=0x%llx slid=0x%llx sl=0x%x isz=0x%llx v=%u ps=0x%x n=%u eo=0x%x ex=%u dm=0x%llx va=0x%llx\n",
++		    i, (unsigned long long)r->start, (unsigned long long)r->size,
++		    (unsigned long long)r->slid, (unsigned int)r->slide,
++		    (unsigned long long)r->infosz, (unsigned int)r->ver,
++		    (unsigned int)r->ps, (unsigned int)r->starts,
++		    (unsigned int)r->peo, (unsigned int)r->extras,
++		    (unsigned long long)r->dmask, (unsigned long long)r->vadd);
++	}
++	for (i = 0; i < sagit_slide_fail_count; i++) {
++		struct sagit_slide_fail_rec *r = &sagit_slide_fails[i];
++
++		printf("SAGIT SF %u: idx=%u e=0x%04x st=%u sl=0x%x f=%016llx %016llx %016llx %016llx\n",
++		    i, (unsigned int)r->idx, (unsigned int)r->entry,
++		    (unsigned int)r->start, (unsigned int)r->slide,
++		    (unsigned long long)r->first[0],
++		    (unsigned long long)r->first[1],
++		    (unsigned long long)r->first[2],
++		    (unsigned long long)r->first[3]);
++	}
++}
++#endif /* SAGIT */
++
+ /*
+  * Actually create (really overwrite) the mapping to part of the shared cache which
+  * undergoes relocation.  This routine reads in the relocation info from dyld and
+@@ -2631,6 +2761,42 @@ vm_shared_region_slide_mapping(
  	si->si_start = start;
  	si->si_end = si->si_start + size;
  	si->si_slide = slide;
@@ -1601,6 +1730,7 @@ index db1d613..b75184f 100644
 +		vm_shared_region_slide_info_entry_t sagit_sie = si->si_slide_info_entry;
 +		uint32_t sagit_ver = sagit_sie->version;
 +
++		sagit_slide_record_map(si);
 +		printf("SAGIT SLIDE: start=0x%llx size=0x%llx slid=0x%llx slide=0x%x infosz=0x%llx ver=%u\n",
 +		    (unsigned long long)si->si_start,
 +		    (unsigned long long)(si->si_end - si->si_start),
@@ -1628,7 +1758,7 @@ index db1d613..b75184f 100644
  #if __has_feature(ptrauth_calls)
  	/*
  	 * If there is authenticated pointer data in this slid mapping,
-@@ -3029,6 +3072,12 @@ rebase_chain_64(
+@@ -3029,6 +3195,12 @@ rebase_chain_64(
  
  	uint32_t page_offset = start_offset;
  	uint32_t delta = 1;
@@ -1641,7 +1771,7 @@ index db1d613..b75184f 100644
  
  	while (delta != 0 && page_offset <= last_page_offset) {
  		uint8_t *loc;
-@@ -3036,7 +3085,14 @@ rebase_chain_64(
+@@ -3036,7 +3208,14 @@ rebase_chain_64(
  
  		loc = page_content + page_offset;
  		memcpy(&value, loc, sizeof(value));
@@ -1656,7 +1786,7 @@ index db1d613..b75184f 100644
  		value &= value_mask;
  
  		if (value != 0) {
-@@ -3062,12 +3118,42 @@ rebase_chain_64(
+@@ -3062,12 +3241,44 @@ rebase_chain_64(
  		value += slide_amount;
  		memcpy(loc, &value, sizeof(value));
  	} else if (page_offset > last_page_offset) {
@@ -1684,6 +1814,8 @@ index db1d613..b75184f 100644
 +{
 +	static unsigned int sagit_printed;
 +
++	sagit_slide_record_fail(pageIndex, page_entry, start_offset,
++	    slide_amount, first);
 +	if (sagit_printed >= 8) {
 +		return;
 +	}
@@ -1699,17 +1831,19 @@ index db1d613..b75184f 100644
  static kern_return_t
  rebase_chain(
  	boolean_t is_64,
-@@ -3106,6 +3192,9 @@ vm_shared_region_slide_page_v2(vm_shared_region_slide_info_t si, vm_offset_t vad
+@@ -3106,6 +3317,11 @@ vm_shared_region_slide_page_v2(vm_shared_region_slide_info_t si, vm_offset_t vad
  
  	uint8_t *page_content = (uint8_t *)vaddr;
  	uint16_t page_entry;
 +#if defined(SAGIT)
 +	uint64_t sagit_first[4];
++
++	sagit_slide_v2_calls++;
 +#endif
  
  	if (pageIndex >= s_info->page_starts_count) {
  		printf("vm_shared_region_slide_page() did not find page start in slide info: pageIndex=%u, count=%u\n",
-@@ -3118,6 +3207,10 @@ vm_shared_region_slide_page_v2(vm_shared_region_slide_info_t si, vm_offset_t vad
+@@ -3118,6 +3334,10 @@ vm_shared_region_slide_page_v2(vm_shared_region_slide_info_t si, vm_offset_t vad
  		return KERN_SUCCESS;
  	}
  
@@ -1720,7 +1854,7 @@ index db1d613..b75184f 100644
  	if (page_entry & DYLD_CACHE_SLIDE_PAGE_ATTR_EXTRA) {
  		uint16_t chain_index = page_entry & DYLD_CACHE_SLIDE_PAGE_VALUE;
  		uint16_t info;
-@@ -3136,6 +3229,9 @@ vm_shared_region_slide_page_v2(vm_shared_region_slide_info_t si, vm_offset_t vad
+@@ -3136,6 +3356,9 @@ vm_shared_region_slide_page_v2(vm_shared_region_slide_info_t si, vm_offset_t vad
  
  			kr = rebase_chain(is_64, pageIndex, page_content, page_start_offset, slide_amount, s_info);
  			if (kr != KERN_SUCCESS) {
@@ -1730,7 +1864,7 @@ index db1d613..b75184f 100644
  				return KERN_FAILURE;
  			}
  
-@@ -3147,6 +3243,9 @@ vm_shared_region_slide_page_v2(vm_shared_region_slide_info_t si, vm_offset_t vad
+@@ -3147,6 +3370,9 @@ vm_shared_region_slide_page_v2(vm_shared_region_slide_info_t si, vm_offset_t vad
  
  		kr = rebase_chain(is_64, pageIndex, page_content, page_start_offset, slide_amount, s_info);
  		if (kr != KERN_SUCCESS) {
@@ -1741,10 +1875,74 @@ index db1d613..b75184f 100644
  		}
  	}
 diff --git a/osfmk/vm/vm_shared_region_pager.c b/osfmk/vm/vm_shared_region_pager.c
-index 8cd709d..f8355a4 100644
+index 8cd709d..78aa0a5 100644
 --- a/osfmk/vm/vm_shared_region_pager.c
 +++ b/osfmk/vm/vm_shared_region_pager.c
-@@ -512,6 +512,28 @@ shared_region_pager_data_request(
+@@ -461,6 +461,63 @@ shared_region_pager_data_initialize(
+  * Handles page-in requests from VM.
+  */
+ int shared_region_pager_data_request_debug = 0;
++#if defined(SAGIT)
++/*
++ * 0275: keep the first page-in requests and the first slide failures in
++ * static memory so sagit_diag_dump() can print them from the parked screen.
++ */
++#define SAGIT_SRP_REQS_MAX      12
++#define SAGIT_SRP_FAILS_MAX     8
++
++struct sagit_srp_req_rec {
++	uint64_t off;
++	uint64_t boff;
++	uint64_t sis;
++	uint64_t sie;
++	uint32_t len;
++	uint32_t slide;
++};
++
++struct sagit_srp_fail_rec {
++	uint64_t off;
++	uint64_t cur;
++	uint64_t chunk;
++	uint64_t idx;
++};
++
++static struct sagit_srp_req_rec sagit_srp_reqs[SAGIT_SRP_REQS_MAX];
++static unsigned int sagit_srp_req_count;
++static unsigned int sagit_srp_req_seen;
++static struct sagit_srp_fail_rec sagit_srp_fails[SAGIT_SRP_FAILS_MAX];
++static unsigned int sagit_srp_fail_count;
++static unsigned int sagit_srp_fail_seen;
++static uint32_t sagit_srp_len_max;
++
++void
++sagit_srp_dump(void)
++{
++	unsigned int i;
++
++	printf("SAGIT PD: reqs=%u fails=%u maxlen=0x%x\n", sagit_srp_req_seen,
++	    sagit_srp_fail_seen, (unsigned int)sagit_srp_len_max);
++	for (i = 0; i < sagit_srp_req_count; i++) {
++		struct sagit_srp_req_rec *r = &sagit_srp_reqs[i];
++
++		printf("SAGIT SR %u: off=0x%llx len=0x%x boff=0x%llx si=0x%llx..0x%llx sl=0x%x\n",
++		    i, (unsigned long long)r->off, (unsigned int)r->len,
++		    (unsigned long long)r->boff, (unsigned long long)r->sis,
++		    (unsigned long long)r->sie, (unsigned int)r->slide);
++	}
++	for (i = 0; i < sagit_srp_fail_count; i++) {
++		struct sagit_srp_fail_rec *r = &sagit_srp_fails[i];
++
++		printf("SAGIT PX %u: off=0x%llx cur=0x%llx chunk=0x%llx idx=%llu\n",
++		    i, (unsigned long long)r->off, (unsigned long long)r->cur,
++		    (unsigned long long)r->chunk, (unsigned long long)r->idx);
++	}
++}
++#endif /* SAGIT */
++
+ kern_return_t
+ shared_region_pager_data_request(
+ 	memory_object_t         mem_obj,
+@@ -512,6 +569,39 @@ shared_region_pager_data_request(
  
  	PAGER_DEBUG(PAGER_PAGEIN, ("shared_region_pager_data_request: %p, %llx, %x, %x, pager %p\n", mem_obj, offset, length, protection_required, pager));
  
@@ -1756,10 +1954,21 @@ index 8cd709d..f8355a4 100644
 +	 * page itself.
 +	 */
 +	{
-+		static unsigned int sagit_srp_reqs;
++		sagit_srp_req_seen++;
++		if (length > sagit_srp_len_max) {
++			sagit_srp_len_max = length;
++		}
++		if (sagit_srp_req_count < SAGIT_SRP_REQS_MAX) {
++			struct sagit_srp_req_rec *r = &sagit_srp_reqs[sagit_srp_req_count++];
 +
-+		if (sagit_srp_reqs < 24) {
-+			sagit_srp_reqs++;
++			r->off = offset;
++			r->len = (uint32_t)length;
++			r->boff = pager->srp_backing_offset;
++			r->sis = pager->srp_slide_info->si_start;
++			r->sie = pager->srp_slide_info->si_end;
++			r->slide = pager->srp_slide_info->si_slide;
++		}
++		if (sagit_srp_req_seen <= 24) {
 +			printf("SAGIT SRPF: off=0x%llx len=0x%x boff=0x%llx si=0x%llx..0x%llx slide=0x%x\n",
 +			    (unsigned long long)offset, (unsigned int)length,
 +			    (unsigned long long)pager->srp_backing_offset,
@@ -1773,16 +1982,22 @@ index 8cd709d..f8355a4 100644
  	/*
  	 * Gather in a UPL all the VM pages requested by VM.
  	 */
-@@ -750,6 +772,20 @@ retry_src_fault:
+@@ -750,6 +840,26 @@ retry_src_fault:
  				    kr);
  			}
  			if (kr != KERN_SUCCESS) {
 +#if defined(SAGIT)
 +				{
-+					static unsigned int sagit_srp_fails;
++					sagit_srp_fail_seen++;
++					if (sagit_srp_fail_count < SAGIT_SRP_FAILS_MAX) {
++						struct sagit_srp_fail_rec *r = &sagit_srp_fails[sagit_srp_fail_count++];
 +
-+					if (sagit_srp_fails < 12) {
-+						sagit_srp_fails++;
++						r->off = offset;
++						r->cur = cur_offset;
++						r->chunk = chunk_offset;
++						r->idx = offset_in_sliding_range / PAGE_SIZE_FOR_SR_SLIDE;
++					}
++					if (sagit_srp_fail_seen <= 12) {
 +						printf("SAGIT SRPF FAIL: off=0x%llx cur=0x%llx chunk=0x%llx idx=%llu\n",
 +						    (unsigned long long)offset,
 +						    (unsigned long long)cur_offset,
