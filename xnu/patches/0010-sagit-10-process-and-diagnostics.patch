@@ -153,7 +153,7 @@ index c64e636..6fd3df9 100644
  			break;
  		case 3:
 diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
-index 4df41ba..db730cf 100644
+index 4df41ba..6f1b13f 100644
 --- a/bsd/kern/bsd_init.c
 +++ b/bsd/kern/bsd_init.c
 @@ -148,6 +148,17 @@
@@ -991,7 +991,7 @@ index 4df41ba..db730cf 100644
  }
  
  static void
-@@ -1566,3 +2174,374 @@ netboot_root(void)
+@@ -1566,3 +2174,393 @@ netboot_root(void)
  	return 0;
  }
  #endif
@@ -1318,6 +1318,25 @@ index 4df41ba..db730cf 100644
 +	    sagit_diag_dir_err, sagit_diag_file_err, sagit_diag_size, sagit_diag_uid);
 +	printf("SAGIT DIAG: map_and_slide calls=%d last=0x%x\n",
 +	    sagit_mp_calls, sagit_mp_last_kr);
++	/*
++	 * 0275: the slide diagnostics (static records kept by vm_shared_region.c
++	 * and vm_shared_region_pager.c) are printed here, so the parked screen
++	 * carries the numbers that were only printed once early in the boot.
++	 */
++	{
++		extern void sagit_slide_dump(void);
++		extern void sagit_srp_dump(void);
++		extern uint64_t shared_region_pager_slid;
++		extern uint64_t shared_region_pager_slid_error;
++		extern uint64_t shared_region_pager_copied;
++
++		printf("SAGIT PG: slid=%llu err=%llu copied=%llu\n",
++		    (unsigned long long)shared_region_pager_slid,
++		    (unsigned long long)shared_region_pager_slid_error,
++		    (unsigned long long)shared_region_pager_copied);
++		sagit_slide_dump();
++		sagit_srp_dump();
++	}
 +
 +	/*
 +	 * This runs right before the initproc panic, and on the panic path.
