@@ -1566,7 +1566,7 @@ index 2927d4b..158ca9e 100644
  		    VM_MAP_KERNEL_FLAGS_ANYWHERE(), &start, NULL) != KERN_SUCCESS) {
  			panic("kmem_range_init: vm_map_locate_space failing for claim %s",
 diff --git a/osfmk/vm/vm_shared_region.c b/osfmk/vm/vm_shared_region.c
-index db1d613..610489b 100644
+index db1d613..b75184f 100644
 --- a/osfmk/vm/vm_shared_region.c
 +++ b/osfmk/vm/vm_shared_region.c
 @@ -137,7 +137,15 @@
@@ -1586,3 +1586,211 @@ index db1d613..610489b 100644
  
  /* should local (non-chroot) shared regions persist when no task uses them ? */
  int shared_region_persistence = 0;      /* no by default */
+@@ -2631,6 +2639,41 @@ vm_shared_region_slide_mapping(
+ 	si->si_start = start;
+ 	si->si_end = si->si_start + size;
+ 	si->si_slide = slide;
++#if defined(SAGIT)
++	/*
++	 * 0274: record what this slid mapping was actually handed: the slide
++	 * amount, the file range, the blob size and (for v2/v4) the page table
++	 * parameters.  The console copies of the shared cache are compared
++	 * against the cache file on the host with these numbers.
++	 */
++	{
++		vm_shared_region_slide_info_entry_t sagit_sie = si->si_slide_info_entry;
++		uint32_t sagit_ver = sagit_sie->version;
++
++		printf("SAGIT SLIDE: start=0x%llx size=0x%llx slid=0x%llx slide=0x%x infosz=0x%llx ver=%u\n",
++		    (unsigned long long)si->si_start,
++		    (unsigned long long)(si->si_end - si->si_start),
++		    (unsigned long long)si->si_slid_address,
++		    (unsigned int)si->si_slide,
++		    (unsigned long long)si->si_slide_info_size,
++		    sagit_ver);
++		if (sagit_ver == 2 || sagit_ver == 4) {
++			printf("SAGIT SLIDE: v%u ps=0x%x starts=%u peo=0x%x extras=%u dmask=0x%llx vadd=0x%llx\n",
++			    sagit_ver,
++			    (unsigned int)sagit_sie->v2.page_size,
++			    (unsigned int)sagit_sie->v2.page_starts_count,
++			    (unsigned int)sagit_sie->v2.page_extras_offset,
++			    (unsigned int)sagit_sie->v2.page_extras_count,
++			    (unsigned long long)sagit_sie->v2.delta_mask,
++			    (unsigned long long)sagit_sie->v2.value_add);
++		} else if (sagit_ver == 3) {
++			printf("SAGIT SLIDE: v3 ps=0x%x starts=%u vadd=0x%llx\n",
++			    (unsigned int)sagit_sie->v3.page_size,
++			    (unsigned int)sagit_sie->v3.page_starts_count,
++			    (unsigned long long)sagit_sie->v3.value_add);
++		}
++	}
++#endif /* SAGIT */
+ #if __has_feature(ptrauth_calls)
+ 	/*
+ 	 * If there is authenticated pointer data in this slid mapping,
+@@ -3029,6 +3072,12 @@ rebase_chain_64(
+ 
+ 	uint32_t page_offset = start_offset;
+ 	uint32_t delta = 1;
++#if defined(SAGIT)
++	/* 0274: the node that walked off the page (raw value as read). */
++	uint32_t sagit_last_off = 0;
++	uint32_t sagit_last_delta = 0;
++	uint64_t sagit_last_raw = 0;
++#endif
+ 
+ 	while (delta != 0 && page_offset <= last_page_offset) {
+ 		uint8_t *loc;
+@@ -3036,7 +3085,14 @@ rebase_chain_64(
+ 
+ 		loc = page_content + page_offset;
+ 		memcpy(&value, loc, sizeof(value));
++#if defined(SAGIT)
++		sagit_last_off = page_offset;
++		sagit_last_raw = value;
++#endif
+ 		delta = (uint32_t)((value & delta_mask) >> delta_shift);
++#if defined(SAGIT)
++		sagit_last_delta = delta;
++#endif
+ 		value &= value_mask;
+ 
+ 		if (value != 0) {
+@@ -3062,12 +3118,42 @@ rebase_chain_64(
+ 		value += slide_amount;
+ 		memcpy(loc, &value, sizeof(value));
+ 	} else if (page_offset > last_page_offset) {
++#if defined(SAGIT)
++		printf("SAGIT SLIDE WALK: off=0x%x raw=0x%016llx delta=0x%x end=0x%x\n",
++		    sagit_last_off, (unsigned long long)sagit_last_raw,
++		    sagit_last_delta, page_offset);
++#endif
+ 		return KERN_FAILURE;
+ 	}
+ 
+ 	return KERN_SUCCESS;
+ }
+ 
++#if defined(SAGIT)
++/*
++ * 0274: when the v2 walk runs off the end of a page, print the page index,
++ * the slide table entry and the first four words of the page as they were
++ * *before* rebase_chain modified it, so the page can be matched against the
++ * cache file on the host.
++ */
++static void
++sagit_slide_fail_report(uint32_t pageIndex, uint16_t page_entry,
++    uint16_t start_offset, uint32_t slide_amount, const uint64_t *first)
++{
++	static unsigned int sagit_printed;
++
++	if (sagit_printed >= 8) {
++		return;
++	}
++	sagit_printed++;
++	printf("SAGIT SLIDE FAIL: idx=%u entry=0x%04x start=%u slide=0x%x first=%016llx %016llx %016llx %016llx\n",
++	    pageIndex, (unsigned int)page_entry, (unsigned int)start_offset,
++	    slide_amount,
++	    (unsigned long long)first[0], (unsigned long long)first[1],
++	    (unsigned long long)first[2], (unsigned long long)first[3]);
++}
++#endif /* SAGIT */
++
+ static kern_return_t
+ rebase_chain(
+ 	boolean_t is_64,
+@@ -3106,6 +3192,9 @@ vm_shared_region_slide_page_v2(vm_shared_region_slide_info_t si, vm_offset_t vad
+ 
+ 	uint8_t *page_content = (uint8_t *)vaddr;
+ 	uint16_t page_entry;
++#if defined(SAGIT)
++	uint64_t sagit_first[4];
++#endif
+ 
+ 	if (pageIndex >= s_info->page_starts_count) {
+ 		printf("vm_shared_region_slide_page() did not find page start in slide info: pageIndex=%u, count=%u\n",
+@@ -3118,6 +3207,10 @@ vm_shared_region_slide_page_v2(vm_shared_region_slide_info_t si, vm_offset_t vad
+ 		return KERN_SUCCESS;
+ 	}
+ 
++#if defined(SAGIT)
++	memcpy(sagit_first, page_content, sizeof(sagit_first));
++#endif
++
+ 	if (page_entry & DYLD_CACHE_SLIDE_PAGE_ATTR_EXTRA) {
+ 		uint16_t chain_index = page_entry & DYLD_CACHE_SLIDE_PAGE_VALUE;
+ 		uint16_t info;
+@@ -3136,6 +3229,9 @@ vm_shared_region_slide_page_v2(vm_shared_region_slide_info_t si, vm_offset_t vad
+ 
+ 			kr = rebase_chain(is_64, pageIndex, page_content, page_start_offset, slide_amount, s_info);
+ 			if (kr != KERN_SUCCESS) {
++#if defined(SAGIT)
++				sagit_slide_fail_report(pageIndex, page_entry, page_start_offset, slide_amount, sagit_first);
++#endif
+ 				return KERN_FAILURE;
+ 			}
+ 
+@@ -3147,6 +3243,9 @@ vm_shared_region_slide_page_v2(vm_shared_region_slide_info_t si, vm_offset_t vad
+ 
+ 		kr = rebase_chain(is_64, pageIndex, page_content, page_start_offset, slide_amount, s_info);
+ 		if (kr != KERN_SUCCESS) {
++#if defined(SAGIT)
++			sagit_slide_fail_report(pageIndex, page_entry, page_start_offset, slide_amount, sagit_first);
++#endif
+ 			return KERN_FAILURE;
+ 		}
+ 	}
+diff --git a/osfmk/vm/vm_shared_region_pager.c b/osfmk/vm/vm_shared_region_pager.c
+index 8cd709d..f8355a4 100644
+--- a/osfmk/vm/vm_shared_region_pager.c
++++ b/osfmk/vm/vm_shared_region_pager.c
+@@ -512,6 +512,28 @@ shared_region_pager_data_request(
+ 
+ 	PAGER_DEBUG(PAGER_PAGEIN, ("shared_region_pager_data_request: %p, %llx, %x, %x, pager %p\n", mem_obj, offset, length, protection_required, pager));
+ 
++#if defined(SAGIT)
++	/*
++	 * 0274: what the VM asked this pager for (offset, length), and the range
++	 * the slide info covers.  A multi-page length would mean the per-chunk
++	 * index in the failure report is the first bad chunk, not the faulting
++	 * page itself.
++	 */
++	{
++		static unsigned int sagit_srp_reqs;
++
++		if (sagit_srp_reqs < 24) {
++			sagit_srp_reqs++;
++			printf("SAGIT SRPF: off=0x%llx len=0x%x boff=0x%llx si=0x%llx..0x%llx slide=0x%x\n",
++			    (unsigned long long)offset, (unsigned int)length,
++			    (unsigned long long)pager->srp_backing_offset,
++			    (unsigned long long)pager->srp_slide_info->si_start,
++			    (unsigned long long)pager->srp_slide_info->si_end,
++			    (unsigned int)pager->srp_slide_info->si_slide);
++		}
++	}
++#endif /* SAGIT */
++
+ 	/*
+ 	 * Gather in a UPL all the VM pages requested by VM.
+ 	 */
+@@ -750,6 +772,20 @@ retry_src_fault:
+ 				    kr);
+ 			}
+ 			if (kr != KERN_SUCCESS) {
++#if defined(SAGIT)
++				{
++					static unsigned int sagit_srp_fails;
++
++					if (sagit_srp_fails < 12) {
++						sagit_srp_fails++;
++						printf("SAGIT SRPF FAIL: off=0x%llx cur=0x%llx chunk=0x%llx idx=%llu\n",
++						    (unsigned long long)offset,
++						    (unsigned long long)cur_offset,
++						    (unsigned long long)chunk_offset,
++						    (unsigned long long)(offset_in_sliding_range / PAGE_SIZE_FOR_SR_SLIDE));
++					}
++				}
++#endif
+ 				ktriage_record(thread_tid(current_thread()), KDBG_TRIAGE_EVENTID(KDBG_TRIAGE_SUBSYS_SHARED_REGION, KDBG_TRIAGE_RESERVED, KDBG_TRIAGE_SHARED_REGION_SLIDE_ERROR), 0 /* arg */);
+ 				shared_region_pager_slid_error++;
+ 				retval = KERN_MEMORY_ERROR;
