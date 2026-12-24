@@ -764,10 +764,10 @@ index 0000000..3bb08bb
 +#endif /* _BSD_DEV_SAGIT_GLINK_H_ */
 diff --git a/bsd/dev/sagit_ufs.c b/bsd/dev/sagit_ufs.c
 new file mode 100644
-index 0000000..5d32bc6
+index 0000000..3f6af3b
 --- /dev/null
 +++ b/bsd/dev/sagit_ufs.c
-@@ -0,0 +1,1140 @@
+@@ -0,0 +1,1146 @@
 +/*
 + * SAGIT internal UFS root device (read-only).
 + *
@@ -1214,23 +1214,29 @@ index 0000000..5d32bc6
 +	const uint8_t *b = (const uint8_t *)(su.dma + DMA_BOUNCE);
 +	uint64_t entry_lba;
 +	uint32_t nent, esz;
-+	int error = ufs_read_blocks(1, 1);
++	int error;
++
++	/* 0283: the bounce buffer is shared with every other reader */
++	lck_mtx_lock(&sagit_ufs_lock);
++	error = ufs_read_blocks(1, 1);
 +
 +	if (error) {
-+		return error;
++		goto out;
 +	}
 +	if (memcmp(b, "EFI PART", 8) != 0) {
-+		return ENXIO;
++		error = ENXIO;
++		goto out;
 +	}
 +	memcpy(&entry_lba, b + 72, 8);
 +	memcpy(&nent, b + 80, 4);
 +	memcpy(&esz, b + 84, 4);
 +	if (esz != 128 || nent == 0 || nent * esz > BOUNCE_SIZE) {
-+		return ENXIO;
++		error = ENXIO;
++		goto out;
 +	}
 +	error = ufs_read_blocks(entry_lba, (nent * esz + UFS_BLOCK - 1) / UFS_BLOCK);
 +	if (error) {
-+		return error;
++		goto out;
 +	}
 +	for (uint32_t i = 0; i < nent; i++) {
 +		const uint8_t *e = b + i * esz;
@@ -1252,13 +1258,18 @@ index 0000000..5d32bc6
 +		memcpy(&first, e + 32, 8);
 +		memcpy(&last, e + 40, 8);
 +		if (last < first) {
-+			return ENXIO;
++			error = ENXIO;
++			goto out;
 +		}
 +		*firstp = first;
 +		*countp = last - first + 1;
-+		return 0;
++		error = 0;
++		goto out;
 +	}
-+	return ENOENT;
++	error = ENOENT;
++out:
++	lck_mtx_unlock(&sagit_ufs_lock);
++	return error;
 +}
 +
 +/*
@@ -1522,6 +1533,8 @@ index 0000000..5d32bc6
 +			error = EIO;
 +			goto done;
 +		}
++		/* 0283: same lock as the read path (bounce buffer + UTRL slot) */
++		lck_mtx_lock(&sagit_ufs_lock);
 +		for (uint32_t wdone = 0; wdone < count;) {
 +			uint64_t pos = off + wdone;
 +			uint64_t wlba = pos / UFS_BLOCK;
@@ -1548,6 +1561,7 @@ index 0000000..5d32bc6
 +			wdone += want;
 +			buf_setresid(bp, count - wdone);
 +		}
++		lck_mtx_unlock(&sagit_ufs_lock);
 +		buf_unmap(bp);
 +		goto done;
 +	}
@@ -1563,9 +1577,7 @@ index 0000000..5d32bc6
 +		goto done;
 +	}
 +
-+#if !defined(SAGIT)
-+	lck_mtx_lock(&sagit_ufs_lock);
-+#endif
++lck_mtx_lock(&sagit_ufs_lock);
 +	for (uint32_t done = 0; done < count;) {
 +		uint64_t pos = off + done;
 +		uint64_t lba = pos / UFS_BLOCK;
@@ -1580,9 +1592,7 @@ index 0000000..5d32bc6
 +		done += want;
 +		buf_setresid(bp, count - done);
 +	}
-+#if !defined(SAGIT)
-+	lck_mtx_unlock(&sagit_ufs_lock);
-+#endif
++lck_mtx_unlock(&sagit_ufs_lock);
 +	buf_unmap(bp);
 +
 +done:
@@ -1730,9 +1740,7 @@ index 0000000..5d32bc6
 +	su.lun = 0;
 +	su.secsize = DEV_BSIZE;
 +
-+#if !defined(SAGIT)
-+	lck_mtx_lock(&sagit_ufs_lock);
-+#endif
++lck_mtx_lock(&sagit_ufs_lock);
 +	error = ufs_take_over_host();
 +	SAGIT_UFS_STEP(4, "ufs_take_over_host returned");
 +	if (!error) {
@@ -1745,9 +1753,7 @@ index 0000000..5d32bc6
 +	if (!error) {
 +		error = ufs_find_partition(want);
 +	}
-+#if !defined(SAGIT)
 +	lck_mtx_unlock(&sagit_ufs_lock);
-+#endif
 +	if (error) {
 +		/*
 +		 * printf() is dead this late, so a bare "return error" is
