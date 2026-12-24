@@ -153,7 +153,7 @@ index c64e636..6fd3df9 100644
  			break;
  		case 3:
 diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
-index 4df41ba..697788f 100644
+index 4df41ba..fa509e0 100644
 --- a/bsd/kern/bsd_init.c
 +++ b/bsd/kern/bsd_init.c
 @@ -148,6 +148,17 @@
@@ -1008,11 +1008,11 @@ index 4df41ba..697788f 100644
  
  	ipc_task_enable(get_threadtask(thread));
 +	printf("SAGIT CL U7: ipc_task_enable done\n");
-+
+ 
 +#if defined(SAGIT)
 +	{
 +		extern void sagit_thread_pin_to_boot(thread_t);
- 
++
 +		sagit_thread_pin_to_boot(thread);
 +	}
 +#endif
@@ -1045,7 +1045,7 @@ index 4df41ba..697788f 100644
  }
  
  static void
-@@ -1566,3 +2228,415 @@ netboot_root(void)
+@@ -1566,3 +2228,429 @@ netboot_root(void)
  	return 0;
  }
  #endif
@@ -1440,6 +1440,20 @@ index 4df41ba..697788f 100644
 +	sagit_probe_subcache_array();
 +
 +	printf("SAGIT DIAG: END\n");
++
++#if defined(SAGIT)
++	{
++		/*
++		 * 0285: this runs on the panic path too (panic_trap_to_debugger ->
++		 * sagit_diag_dump).  Nothing is parked any more, so the flush thread is
++		 * about to die with the panic: write the ring out here so the dump
++		 * and the panic text reach the cache partition.
++		 */
++		extern int sagit_log_flush_now(void);
++
++		(void)sagit_log_flush_now();
++	}
++#endif
 +
 +	if (PE_parse_boot_argn("sagit_diag_park", &sagit_diag_park,
 +	    sizeof(sagit_diag_park))) {
