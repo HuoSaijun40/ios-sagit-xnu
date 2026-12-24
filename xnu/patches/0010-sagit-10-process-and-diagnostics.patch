@@ -153,7 +153,7 @@ index c64e636..6fd3df9 100644
  			break;
  		case 3:
 diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
-index 4df41ba..3fc0ed8 100644
+index 4df41ba..697788f 100644
 --- a/bsd/kern/bsd_init.c
 +++ b/bsd/kern/bsd_init.c
 @@ -148,6 +148,17 @@
@@ -1008,11 +1008,11 @@ index 4df41ba..3fc0ed8 100644
  
  	ipc_task_enable(get_threadtask(thread));
 +	printf("SAGIT CL U7: ipc_task_enable done\n");
- 
++
 +#if defined(SAGIT)
 +	{
 +		extern void sagit_thread_pin_to_boot(thread_t);
-+
+ 
 +		sagit_thread_pin_to_boot(thread);
 +	}
 +#endif
@@ -1045,7 +1045,7 @@ index 4df41ba..3fc0ed8 100644
  }
  
  static void
-@@ -1566,3 +2228,409 @@ netboot_root(void)
+@@ -1566,3 +2228,415 @@ netboot_root(void)
  	return 0;
  }
  #endif
@@ -1390,6 +1390,12 @@ index 4df41ba..3fc0ed8 100644
 +		    (unsigned long long)shared_region_pager_copied);
 +		sagit_slide_dump();
 +		sagit_srp_dump();
++	}
++	{
++		/* 0283: storage transfer overlap counters (0 overlap = no races) */
++		extern void sagit_storage_xfer_stats(void);
++
++		sagit_storage_xfer_stats();
 +	}
 +
 +	/*
