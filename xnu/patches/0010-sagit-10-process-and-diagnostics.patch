@@ -153,7 +153,7 @@ index c64e636..6fd3df9 100644
  			break;
  		case 3:
 diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
-index 4df41ba..8447b60 100644
+index 4df41ba..3fc0ed8 100644
 --- a/bsd/kern/bsd_init.c
 +++ b/bsd/kern/bsd_init.c
 @@ -148,6 +148,17 @@
@@ -1008,11 +1008,11 @@ index 4df41ba..8447b60 100644
  
  	ipc_task_enable(get_threadtask(thread));
 +	printf("SAGIT CL U7: ipc_task_enable done\n");
-+
+ 
 +#if defined(SAGIT)
 +	{
 +		extern void sagit_thread_pin_to_boot(thread_t);
- 
++
 +		sagit_thread_pin_to_boot(thread);
 +	}
 +#endif
@@ -1045,7 +1045,7 @@ index 4df41ba..8447b60 100644
  }
  
  static void
-@@ -1566,3 +2228,393 @@ netboot_root(void)
+@@ -1566,3 +2228,409 @@ netboot_root(void)
  	return 0;
  }
  #endif
@@ -1408,6 +1408,14 @@ index 4df41ba..8447b60 100644
 +			printf("SAGIT DIAG: fd table not live (proc %p), "
 +			    "skipping file probes\n", p);
 +			printf("SAGIT DIAG: END\n");
++#if defined(SAGIT)
++			{
++				/* 0282: hand the console ring to the cache partition */
++				extern int sagit_log_flush_now(void);
++
++				(void)sagit_log_flush_now();
++			}
++#endif
 +			return;
 +		}
 +	}
@@ -1433,6 +1441,14 @@ index 4df41ba..8447b60 100644
 +	}
 +	if (sagit_park_here != 0) {
 +		printf("SAGIT DIAG: parked, power cycle to reboot\n");
++#if defined(SAGIT)
++		{
++			/* 0282: this CPU never returns: flush the console ring now */
++			extern int sagit_log_flush_now(void);
++
++			(void)sagit_log_flush_now();
++		}
++#endif
 +		for (;;) {
 +			__asm__ __volatile__ ("nop");
 +		}
@@ -2509,3 +2525,28 @@ index 1780c2a..12c2ba0 100644
  	/* Translate exception and code to signal type */
  	int ux_signal = ux_exception(exception, code, subcode);
  
+diff --git a/osfmk/console/serial_console.c b/osfmk/console/serial_console.c
+index e5b23f2..05ba7e9 100644
+--- a/osfmk/console/serial_console.c
++++ b/osfmk/console/serial_console.c
+@@ -266,11 +266,20 @@ _cnputc(char c, bool poll)
+  *             waiting for an interrupt when the hardware device isn't ready
+  * @param size The number of characters to print to the console.
+  */
++#if defined(ARM64_BOARD_CONFIG_SAGIT)
++extern void sagit_log_append(const char *c, int size);  /* bsd/dev/sagit_ufs.c */
++#endif
++
+ static inline void
+ _cnputs(char *c, int size, bool poll)
+ {
+ 	extern int disableConsoleOutput;
+ 
++#if defined(ARM64_BOARD_CONFIG_SAGIT)
++	/* 0282: keep a copy for the persistent log even when output is muted */
++	sagit_log_append(c, size);
++#endif
++
+ 	if (disableConsoleOutput) {
+ 		return;
+ 	}
