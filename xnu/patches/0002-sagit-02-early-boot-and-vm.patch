@@ -1875,10 +1875,10 @@ index db1d613..38034d2 100644
  		}
  	}
 diff --git a/osfmk/vm/vm_shared_region_pager.c b/osfmk/vm/vm_shared_region_pager.c
-index 8cd709d..78aa0a5 100644
+index 8cd709d..d7727d8 100644
 --- a/osfmk/vm/vm_shared_region_pager.c
 +++ b/osfmk/vm/vm_shared_region_pager.c
-@@ -461,6 +461,63 @@ shared_region_pager_data_initialize(
+@@ -461,6 +461,76 @@ shared_region_pager_data_initialize(
   * Handles page-in requests from VM.
   */
  int shared_region_pager_data_request_debug = 0;
@@ -1904,6 +1904,12 @@ index 8cd709d..78aa0a5 100644
 +	uint64_t cur;
 +	uint64_t chunk;
 +	uint64_t idx;
++	/* 0281: the two pages the slide saw: source (vm_fault_page result) and
++	 * the UPL page content that was handed to the slide walk. */
++	uint64_t src0;
++	uint64_t src1;
++	uint64_t dst0;
++	uint64_t dst1;
 +};
 +
 +static struct sagit_srp_req_rec sagit_srp_reqs[SAGIT_SRP_REQS_MAX];
@@ -1921,6 +1927,20 @@ index 8cd709d..78aa0a5 100644
 +
 +	printf("SAGIT PD: reqs=%u fails=%u maxlen=0x%x\n", sagit_srp_req_seen,
 +	    sagit_srp_fail_seen, (unsigned int)sagit_srp_len_max);
++	/*
++	 * 0281: print the failures before the request list.  The parked screen
++	 * shows only the tail of the dump, so the PX lines have to come early
++	 * enough to stay on it (v324r photo cut off right after SR 3).
++	 */
++	for (i = 0; i < sagit_srp_fail_count; i++) {
++		struct sagit_srp_fail_rec *r = &sagit_srp_fails[i];
++
++		printf("SAGIT PX %u: off=0x%llx cur=0x%llx chunk=0x%llx idx=%llu src=%016llx %016llx dst=%016llx %016llx\n",
++		    i, (unsigned long long)r->off, (unsigned long long)r->cur,
++		    (unsigned long long)r->chunk, (unsigned long long)r->idx,
++		    (unsigned long long)r->src0, (unsigned long long)r->src1,
++		    (unsigned long long)r->dst0, (unsigned long long)r->dst1);
++	}
 +	for (i = 0; i < sagit_srp_req_count; i++) {
 +		struct sagit_srp_req_rec *r = &sagit_srp_reqs[i];
 +
@@ -1929,20 +1949,13 @@ index 8cd709d..78aa0a5 100644
 +		    (unsigned long long)r->boff, (unsigned long long)r->sis,
 +		    (unsigned long long)r->sie, (unsigned int)r->slide);
 +	}
-+	for (i = 0; i < sagit_srp_fail_count; i++) {
-+		struct sagit_srp_fail_rec *r = &sagit_srp_fails[i];
-+
-+		printf("SAGIT PX %u: off=0x%llx cur=0x%llx chunk=0x%llx idx=%llu\n",
-+		    i, (unsigned long long)r->off, (unsigned long long)r->cur,
-+		    (unsigned long long)r->chunk, (unsigned long long)r->idx);
-+	}
 +}
 +#endif /* SAGIT */
 +
  kern_return_t
  shared_region_pager_data_request(
  	memory_object_t         mem_obj,
-@@ -512,6 +569,39 @@ shared_region_pager_data_request(
+@@ -512,6 +582,39 @@ shared_region_pager_data_request(
  
  	PAGER_DEBUG(PAGER_PAGEIN, ("shared_region_pager_data_request: %p, %llx, %x, %x, pager %p\n", mem_obj, offset, length, protection_required, pager));
  
@@ -1982,7 +1995,7 @@ index 8cd709d..78aa0a5 100644
  	/*
  	 * Gather in a UPL all the VM pages requested by VM.
  	 */
-@@ -750,6 +840,26 @@ retry_src_fault:
+@@ -750,6 +853,30 @@ retry_src_fault:
  				    kr);
  			}
  			if (kr != KERN_SUCCESS) {
@@ -1996,6 +2009,10 @@ index 8cd709d..78aa0a5 100644
 +						r->cur = cur_offset;
 +						r->chunk = chunk_offset;
 +						r->idx = offset_in_sliding_range / PAGE_SIZE_FOR_SR_SLIDE;
++						r->src0 = *(uint64_t *)(src_vaddr + offset_in_page);
++						r->src1 = *(uint64_t *)(src_vaddr + offset_in_page + 8);
++						r->dst0 = *(uint64_t *)(dst_vaddr + offset_in_page);
++						r->dst1 = *(uint64_t *)(dst_vaddr + offset_in_page + 8);
 +					}
 +					if (sagit_srp_fail_seen <= 12) {
 +						printf("SAGIT SRPF FAIL: off=0x%llx cur=0x%llx chunk=0x%llx idx=%llu\n",
