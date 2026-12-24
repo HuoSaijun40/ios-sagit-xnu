@@ -764,10 +764,10 @@ index 0000000..3bb08bb
 +#endif /* _BSD_DEV_SAGIT_GLINK_H_ */
 diff --git a/bsd/dev/sagit_ufs.c b/bsd/dev/sagit_ufs.c
 new file mode 100644
-index 0000000..fc75e3c
+index 0000000..5d32bc6
 --- /dev/null
 +++ b/bsd/dev/sagit_ufs.c
-@@ -0,0 +1,832 @@
+@@ -0,0 +1,1140 @@
 +/*
 + * SAGIT internal UFS root device (read-only).
 + *
@@ -803,6 +803,8 @@ index 0000000..fc75e3c
 +#include <pexpert/pexpert.h>
 +#include <pexpert/device_tree.h>
 +#include <libkern/libkern.h>
++#include <kern/thread.h>
++#include <os/atomic_private.h>
 +
 +#if defined(SAGIT)
 +/*
@@ -1137,6 +1139,304 @@ index 0000000..fc75e3c
 +	printf("SAGIT UFS: no GPT partition named \"%s\"\n", want);
 +	return ENOENT;
 +}
++
++#if defined(SAGIT)
++/*
++ * 0282: persistent console log ("sagitlog").
++ *
++ * Photographing the screen is the only other way to see the console, and the
++ * diagnostic dump plus the panic text do not fit on one screen at once.
++ * Every character that reaches the console (kernel printf and /dev/console
++ * writes of daemons, both through _cnputs) is therefore also copied into a
++ * 4 MiB ring, and once the GPT shows the Android "cache" partition the ring
++ * is copied to its first blocks about once a second by this thread.  cache is
++ * 256 MiB and nothing in the iOS layout uses it (our root is userdata).
++ *
++ *   block 0   header: "SAGITLOG" | u32 version 1 | u32 ring size |
++ *                    u64 total bytes | u64 flush seq | u64 base block |
++ *                    u32 block size | u32 reserved
++ *   block 1.. ring, byte n of the console stream at ring offset
++ *             n % SAGIT_LOG_SIZE
++ *
++ * Read it back with tools/sagit-log-pull.sh (dd of the head of the cache
++ * partition) and tools/sagit-log.py.  Boot-arg sagitlog=0 turns it off.
++ */
++#define SAGIT_LOG_SIZE          (4u << 20)
++#define SAGIT_LOG_BLOCKS        (1u + SAGIT_LOG_SIZE / UFS_BLOCK)
++#define SAGIT_LOG_CHUNK         (16u)   /* blocks per write: 64 KiB */
++
++struct sagit_log_header {
++	char magic[8];
++	uint32_t version;
++	uint32_t size;
++	uint64_t total;
++	uint64_t seq;
++	uint64_t base_block;
++	uint32_t block_size;
++	uint32_t reserved;
++};
++
++static char sagit_log_ring[SAGIT_LOG_SIZE];
++static uint64_t sagit_log_total;
++static uint64_t sagit_log_base;         /* 4 KiB block of the header */
++static int sagit_log_chan;
++static int sagit_log_sync_ok = 1;
++
++extern int hz;
++
++extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
++extern void thread_deallocate(thread_t);
++
++int sagit_ufs_lun_write(uint64_t byte_off, const void *buf, size_t len);
++
++/* Called for all console output, any context: never blocks. */
++void
++sagit_log_append(const char *c, int size)
++{
++	uint64_t at;
++
++	if (c == NULL || size <= 0) {
++		return;
++	}
++	at = os_atomic_add_orig(&sagit_log_total, (uint64_t)size, relaxed);
++	for (int i = 0; i < size; i++) {
++		sagit_log_ring[(at + (uint64_t)i) & (SAGIT_LOG_SIZE - 1)] = c[i];
++	}
++}
++
++/*
++ * Same walk as ufs_find_partition(), but leaves su alone and returns the
++ * range instead of storing it: the root partition stays "userdata".
++ */
++static int
++sagit_log_find_cache(uint64_t *firstp, uint64_t *countp)
++{
++	const uint8_t *b = (const uint8_t *)(su.dma + DMA_BOUNCE);
++	uint64_t entry_lba;
++	uint32_t nent, esz;
++	int error = ufs_read_blocks(1, 1);
++
++	if (error) {
++		return error;
++	}
++	if (memcmp(b, "EFI PART", 8) != 0) {
++		return ENXIO;
++	}
++	memcpy(&entry_lba, b + 72, 8);
++	memcpy(&nent, b + 80, 4);
++	memcpy(&esz, b + 84, 4);
++	if (esz != 128 || nent == 0 || nent * esz > BOUNCE_SIZE) {
++		return ENXIO;
++	}
++	error = ufs_read_blocks(entry_lba, (nent * esz + UFS_BLOCK - 1) / UFS_BLOCK);
++	if (error) {
++		return error;
++	}
++	for (uint32_t i = 0; i < nent; i++) {
++		const uint8_t *e = b + i * esz;
++		char name[37];
++		unsigned c;
++
++		for (c = 0; c < 36; c++) {
++			uint16_t ch = (uint16_t)(e[56 + 2 * c] | e[57 + 2 * c] << 8);
++			if (ch == 0 || ch > 0x7f) {
++				break;
++			}
++			name[c] = (char)ch;
++		}
++		name[c] = 0;
++		if (strcmp(name, "cache") != 0) {
++			continue;
++		}
++		uint64_t first, last;
++		memcpy(&first, e + 32, 8);
++		memcpy(&last, e + 40, 8);
++		if (last < first) {
++			return ENXIO;
++		}
++		*firstp = first;
++		*countp = last - first + 1;
++		return 0;
++	}
++	return ENOENT;
++}
++
++/*
++ * Write the dirty part of the ring (and the header describing it).  The
++ * header goes last: a reader trusts total/seq only when the flush that wrote
++ * them completed.  locked = 1 means the caller already holds sagit_ufs_lock.
++ */
++static int sagit_ufs_lun_io_locked(uint64_t byte_off, void *buf, size_t len, bool is_write);
++
++static int
++sagit_log_flush_blocks(uint64_t total, uint64_t flushed, uint64_t seq, int locked)
++{
++	uint32_t ring_blocks = SAGIT_LOG_SIZE / UFS_BLOCK;
++	uint64_t start;
++	uint32_t b, blk1;
++
++	if (total <= flushed || sagit_log_base == 0) {
++		return 0;
++	}
++	start = (total - flushed >= SAGIT_LOG_SIZE) ? total - SAGIT_LOG_SIZE : flushed;
++	b = (uint32_t)((start & (SAGIT_LOG_SIZE - 1)) / UFS_BLOCK);
++	blk1 = (uint32_t)(((total - 1) & (SAGIT_LOG_SIZE - 1)) / UFS_BLOCK);
++	for (;;) {
++		uint32_t lim = (b <= blk1) ? blk1 : ring_blocks - 1;
++		uint32_t n = MIN(lim - b + 1, SAGIT_LOG_CHUNK);
++		uint64_t off = (sagit_log_base + 1 + b) * UFS_BLOCK;
++		void *src = sagit_log_ring + (uint64_t)b * UFS_BLOCK;
++		size_t len = (size_t)n * UFS_BLOCK;
++		int error;
++
++		if (locked) {
++			error = sagit_ufs_lun_io_locked(off, src, len, true);
++		} else {
++			error = sagit_ufs_lun_write(off, src, len);
++		}
++		if (error) {
++			return error;
++		}
++		b += n;
++		if (b == ring_blocks) {
++			b = 0;
++		}
++		if (b == ((blk1 + 1) % ring_blocks)) {
++			break;
++		}
++	}
++	{
++		struct sagit_log_header h;
++		int error;
++
++		memset(&h, 0, sizeof(h));
++		memcpy(h.magic, "SAGITLOG", 8);
++		h.version = 1;
++		h.size = SAGIT_LOG_SIZE;
++		h.total = total;
++		h.seq = seq;
++		h.base_block = sagit_log_base;
++		h.block_size = UFS_BLOCK;
++		if (locked) {
++			error = sagit_ufs_lun_io_locked(sagit_log_base * UFS_BLOCK, &h, sizeof(h), true);
++		} else {
++			error = sagit_ufs_lun_write(sagit_log_base * UFS_BLOCK, &h, sizeof(h));
++		}
++		if (error) {
++			return error;
++		}
++	}
++	return 0;
++}
++
++/* Called with sagit_ufs_lock held (sagit_diag_dump's synchronous flush). */
++static int
++sagit_log_flush_locked(uint64_t seq)
++{
++	uint64_t total = os_atomic_load(&sagit_log_total, relaxed);
++	int error;
++
++	error = sagit_log_flush_blocks(total, 0, seq, 1);
++	if (!error && sagit_log_sync_ok) {
++		static const uint8_t sync_cdb[10] = { 0x35 };
++
++		if (ufs_scsi_dir(sync_cdb, sizeof(sync_cdb), 0, 0) != 0) {
++			sagit_log_sync_ok = 0;
++		}
++	}
++	return error;
++}
++
++/*
++ * Synchronous flush for the panic path: sagit_diag_dump() parks the CPU right
++ * after printing, so nothing else would ever write the ring out.  The flush
++ * thread may hold the lock; wait a bounded time for it instead of sleeping.
++ */
++int
++sagit_log_flush_now(void)
++{
++	static uint64_t sagit_log_now_seq;
++	int error = EBUSY;
++
++	if (sagit_log_base == 0) {
++		return ENXIO;
++	}
++	for (int i = 0; i < 200000; i++) {
++		if (lck_mtx_try_lock(&sagit_ufs_lock)) {
++			sagit_log_now_seq++;
++			error = sagit_log_flush_locked(sagit_log_now_seq);
++			lck_mtx_unlock(&sagit_ufs_lock);
++			return error;
++		}
++		__asm__ volatile ("yield" ::: "memory");
++	}
++	return error;
++}
++
++static void
++sagit_log_thread(__unused void *arg, __unused wait_result_t wr)
++{
++	uint64_t flushed = 0, seq = 0;
++
++	for (;;) {
++		uint64_t total;
++		int error;
++
++		(void)tsleep(&sagit_log_chan, PZERO, "sagitlog", hz);
++		total = os_atomic_load(&sagit_log_total, relaxed);
++		if (total == flushed) {
++			continue;
++		}
++		seq++;
++		lck_mtx_lock(&sagit_ufs_lock);
++		error = sagit_log_flush_blocks(total, flushed, seq, 1);
++		if (!error && sagit_log_sync_ok) {
++			static const uint8_t sync_cdb[10] = { 0x35 };
++
++			if (ufs_scsi_dir(sync_cdb, sizeof(sync_cdb), 0, 0) != 0) {
++				sagit_log_sync_ok = 0;
++			}
++		}
++		lck_mtx_unlock(&sagit_ufs_lock);
++		if (error) {
++			printf("SAGIT LOG: cache write failed (%d), stopping\n", error);
++			return;
++		}
++		flushed = total;
++	}
++}
++
++static void
++sagit_log_start(void)
++{
++	int on = 1;
++	uint64_t first = 0, count = 0;
++	thread_t thread;
++
++	if (!su.ready || sagit_log_base != 0) {
++		return;
++	}
++	if (PE_parse_boot_argn("sagitlog", &on, sizeof(on)) && on == 0) {
++		return;
++	}
++	if (sagit_log_find_cache(&first, &count) != 0) {
++		printf("SAGIT LOG: no \"cache\" GPT partition, console log off\n");
++		return;
++	}
++	if (count < SAGIT_LOG_BLOCKS + 16) {
++		printf("SAGIT LOG: cache partition too small (%llu blocks), console log off\n",
++		    (unsigned long long)count);
++		return;
++	}
++	sagit_log_base = first;
++	printf("SAGIT LOG: console ring %u KiB at cache block 0x%llx (%llu MiB)\n",
++	    (unsigned int)(SAGIT_LOG_BLOCKS * UFS_BLOCK >> 10),
++	    (unsigned long long)first, (unsigned long long)(count * UFS_BLOCK >> 20));
++	if (kernel_thread_start(sagit_log_thread, NULL, &thread) == KERN_SUCCESS) {
++		thread_deallocate(thread);
++	}
++}
++#endif /* SAGIT */
 +
 +static uint32_t sagit_ufs_last_takeover_err;
 +
@@ -1477,6 +1777,9 @@ index 0000000..fc75e3c
 +	su.ready = true;
 +	printf("SAGIT UFS: \"%s\" on LUN %u: first block 0x%llx, %llu MiB, read-write\n",
 +	    want, su.lun, su.first_block, su.nblocks * UFS_BLOCK >> 20);
++#if defined(SAGIT)
++	sagit_log_start();
++#endif
 +	return 0;
 +}
 +
@@ -1528,7 +1831,7 @@ index 0000000..fc75e3c
 +}
 +
 +static int
-+sagit_ufs_lun_io(uint64_t byte_off, void *buf, size_t len, bool is_write)
++sagit_ufs_lun_io_locked(uint64_t byte_off, void *buf, size_t len, bool is_write)
 +{
 +	uint8_t *p = (uint8_t *)buf;
 +	uint64_t end = byte_off + (uint64_t)len;
@@ -1539,11 +1842,6 @@ index 0000000..fc75e3c
 +	if (p == NULL || end < byte_off || end > su.lun_blocks * UFS_BLOCK) {
 +		return EINVAL;
 +	}
-+	if (!su.ready) {
-+		return ENXIO;
-+	}
-+
-+	lck_mtx_lock(&sagit_ufs_lock);
 +	while (len > 0) {
 +		uint64_t lba = byte_off / UFS_BLOCK;
 +		uint32_t skip = (uint32_t)(byte_off % UFS_BLOCK);
@@ -1553,7 +1851,6 @@ index 0000000..fc75e3c
 +		int error;
 +
 +		if (blocks == 0 || blocks > BOUNCE_SIZE / UFS_BLOCK) {
-+			lck_mtx_unlock(&sagit_ufs_lock);
 +			return EINVAL;
 +		}
 +
@@ -1562,7 +1859,6 @@ index 0000000..fc75e3c
 +			if (skip != 0 || want != blocks * UFS_BLOCK) {
 +				error = ufs_read_blocks(lba, blocks);
 +				if (error) {
-+					lck_mtx_unlock(&sagit_ufs_lock);
 +					return error;
 +				}
 +			}
@@ -1575,7 +1871,6 @@ index 0000000..fc75e3c
 +			}
 +		}
 +		if (error) {
-+			lck_mtx_unlock(&sagit_ufs_lock);
 +			return error;
 +		}
 +
@@ -1583,8 +1878,21 @@ index 0000000..fc75e3c
 +		byte_off += want;
 +		len -= want;
 +	}
-+	lck_mtx_unlock(&sagit_ufs_lock);
 +	return 0;
++}
++
++static int
++sagit_ufs_lun_io(uint64_t byte_off, void *buf, size_t len, bool is_write)
++{
++	int error;
++
++	if (!su.ready) {
++		return ENXIO;
++	}
++	lck_mtx_lock(&sagit_ufs_lock);
++	error = sagit_ufs_lun_io_locked(byte_off, buf, len, is_write);
++	lck_mtx_unlock(&sagit_ufs_lock);
++	return error;
 +}
 +
 +int
