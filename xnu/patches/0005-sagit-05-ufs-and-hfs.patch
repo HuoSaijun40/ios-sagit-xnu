@@ -764,26 +764,17 @@ index 0000000..3bb08bb
 +#endif /* _BSD_DEV_SAGIT_GLINK_H_ */
 diff --git a/bsd/dev/sagit_ufs.c b/bsd/dev/sagit_ufs.c
 new file mode 100644
-index 0000000..3f6af3b
+index 0000000..76af971
 --- /dev/null
 +++ b/bsd/dev/sagit_ufs.c
-@@ -0,0 +1,1146 @@
+@@ -0,0 +1,1390 @@
 +/*
-+ * SAGIT internal UFS root device (read-only).
++ * SAGIT internal UFS device, following the UFSHCI 2.1 specification.
 + *
-+ * The Qualcomm UFS host (UFSHCI 2.1) is left enabled with the link up by the
-+ * bootloader, which loaded our boot image from it. This driver reuses that
-+ * state: it points the transfer request list at its own memory (verifying the
-+ * host took it before ringing any doorbell) and issues polled SCSI commands,
-+ * one at a time, to LUN 0. It finds one GPT partition by name (boot-arg
-+ * ufsroot=, default "userdata") and exposes it as the BSD disk ufsroot0
-+ * (rufsroot0), with 512-byte logical sectors over the device's 4 KiB blocks.
-+ * Root on it with rd=ufsroot0.
-+ *
-+ * All DMA goes through one physically contiguous allocation (descriptors and
-+ * a 1 MiB bounce buffer); the host is not cache coherent, so caches are
-+ * cleaned/invalidated around each command. Writes are refused.
-+ */
++ * The Qualcomm UFS host is left enabled with the link up by the
++ * bootloader, which loaded our boot image from it.  This driver reuses that
++ * state: it points the UTP transfer request list (UTRL) at its own memory
++ * (verifying the host took it before ringing any doorbell) and issues pol…（已截断）
 +#if defined(ARM64_BOARD_CONFIG_SAGIT)
 +#include <sys/param.h>
 +#include <sys/systm.h>
@@ -845,18 +836,12 @@ index 0000000..3f6af3b
 +/* osfmk/arm/machine_routines.h, not exported to the BSD layer */
 +extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 +
-+#define REG_IS          0x20
-+#define REG_IE          0x24
-+#define REG_HCS         0x30
-+#define REG_HCE         0x34
-+#define REG_UTRLBA      0x50
-+#define REG_UTRLBAU     0x54
-+#define REG_UTRLDBR     0x58
-+#define REG_UTRLCLR     0x5c
-+#define REG_UTRLRSR     0x60
-+
-+#define HCS_DP          (1u << 0)
-+#define HCS_UTRLRDY     (1u << 1)
++/*
++ * UFSHCI 2.1 host controller.  Register offsets, bit positions, the UTRD
++ * layout and the UPIU constants below are the ones from the UFSHCI
++ * specification, spelled the same way as the vendor kernel's
++ * drivers/scsi/ufs/ufshci.h and ufs.h.
++ */
 +
 +#define UFS_BLOCK       4096u
 +#define BOUNCE_SIZE     (1u << 20)
@@ -865,19 +850,135 @@ index 0000000..3f6af3b
 +#define CMD_TIMEOUT_NS  (5ull * NSEC_PER_SEC)
 +#define CMD_SPIN_BUDGET  3000000u   /* hard-spin steps, ~3 s */
 +
-+struct utrd {
-+	uint32_t dw0, dw1, dw2, dw3;
-+	uint32_t ucdba, ucdbau;
-+	uint32_t resp;          /* [31:16] response UPIU offset, [15:0] length, DWORDs */
-+	uint32_t prdt;          /* [31:16] PRDT offset (DWORDs), [15:0] entries */
++enum ufs_hci_reg {
++	REG_CONTROLLER_CAPABILITIES		= 0x00,
++	REG_UFS_VERSION				= 0x08,
++	REG_INTERRUPT_STATUS			= 0x20,	/* write 1 to clear */
++	REG_INTERRUPT_ENABLE			= 0x24,
++	REG_CONTROLLER_STATUS			= 0x30,
++	REG_CONTROLLER_ENABLE			= 0x34,
++	REG_UTP_TRANSFER_REQ_LIST_BASE_L	= 0x50,
++	REG_UTP_TRANSFER_REQ_LIST_BASE_H	= 0x54,
++	REG_UTP_TRANSFER_REQ_DOOR_BELL		= 0x58,
++	REG_UTP_TRANSFER_REQ_LIST_CLEAR		= 0x5c,
++	REG_UTP_TRANSFER_REQ_LIST_RUN_STOP	= 0x60,
 +};
 +
-+struct ucd {
-+	uint8_t cmd[512];
-+	uint8_t resp[512];
-+	struct {
-+		uint32_t addr_lo, addr_hi, rsvd, dbc;
-+	} prdt[PRDT_MAX];
++/* Controller capabilities (00h) */
++#define CAP_TRANSFER_REQUESTS_SLOTS	0x0000001fu	/* 0-based */
++#define CAP_64_ADDRESSING_SUPPORT	(1u << 24)
++
++/* HCS - Host Controller Status (30h) */
++#define HCS_DEVICE_PRESENT		(1u << 0)
++#define HCS_UTP_TRANSFER_REQ_LIST_READY	(1u << 1)
++#define HCS_UTP_TASK_REQ_LIST_READY	(1u << 2)
++#define HCS_UIC_COMMAND_READY		(1u << 3)
++#define HCS_HOST_ERROR_INDICATOR	(1u << 4)
++#define HCS_DEVICE_ERROR_INDICATOR	(1u << 5)
++
++/* HCE - Host Controller Enable (34h) */
++#define HCE_CONTROLLER_ENABLE		(1u << 0)
++
++/* IS - Interrupt Status (20h) */
++#define IS_UTP_TRANSFER_REQ_COMPL	(1u << 0)
++#define IS_UIC_ERROR			(1u << 2)
++#define IS_DEVICE_FATAL_ERROR		(1u << 11)
++#define IS_CONTROLLER_FATAL_ERROR	(1u << 16)
++
++/* UTRLRSR - UTP Transfer Request List Run-Stop (60h) */
++#define UTRLRSR_RUN_STOP		(1u << 0)
++
++/* UTRD dword 0: command type [31:28], data direction [26:25], interrupt [24] */
++#define UTRD_CMD_TYPE_SCSI		0x00000000u
++#define UTRD_CMD_TYPE_UFS		0x10000000u
++#define UTRD_CMD_TYPE_DEV_MANAGE	0x20000000u
++#define UTRD_DATA_NO_TRANSFER		0x00000000u
++#define UTRD_DATA_HOST_TO_DEVICE	0x02000000u
++#define UTRD_DATA_DEVICE_TO_HOST	0x04000000u
++#define UTRD_REQ_DESC_INT_CMD		0x01000000u	/* outside interrupt aggregation */
++
++/* Overall command status: UTRD dword 2 [7:0] */
++#define MASK_OCS			0x0fu
++enum {
++	OCS_SUCCESS			= 0x0,
++	OCS_INVALID_CMD_TABLE_ATTR	= 0x1,
++	OCS_INVALID_PRDT_ATTR		= 0x2,
++	OCS_MISMATCH_DATA_BUF_SIZE	= 0x3,
++	OCS_MISMATCH_RESP_UPIU_SIZE	= 0x4,
++	OCS_PEER_COMM_FAILURE		= 0x5,
++	OCS_ABORTED			= 0x6,
++	OCS_FATAL_ERROR			= 0x7,
++	OCS_DEVICE_FATAL_ERROR		= 0x8,
++	OCS_INVALID_CRYPTO_CONFIG	= 0x9,
++	OCS_GENERAL_CRYPTO_ERROR	= 0xa,
++	OCS_INVALID_COMMAND_STATUS	= 0x0f,
++};
++
++/* UPIU transaction types */
++#define UPIU_TRANSACTION_COMMAND	0x01
++#define UPIU_TRANSACTION_QUERY_REQ	0x16
++#define UPIU_TRANSACTION_RESPONSE	0x21
++#define UPIU_TRANSACTION_QUERY_RSP	0x36
++#define UPIU_TRANSACTION_REJECT_UPIU	0x3f
++
++/* UPIU flags */
++#define UPIU_CMD_FLAGS_NONE		0x00
++#define UPIU_CMD_FLAGS_WRITE		0x20
++#define UPIU_CMD_FLAGS_READ		0x40
++
++/* Command UPIU byte 4: command set type; byte 5: query function */
++#define UPIU_COMMAND_SET_TYPE_SCSI	0x00
++#define UPIU_QUERY_FUNC_STANDARD_READ_REQUEST	0x01
++
++/* Query request: opcode and descriptor ids */
++#define UPIU_QUERY_OPCODE_READ_DESC	0x01
++#define QUERY_DESC_IDN_DEVICE		0x0
++
++/*
++ * Byte offsets inside the 32-byte UPIU header.  The UPIU is big-endian on the
++ * wire, so the multi-byte fields are stored byte by byte.
++ */
++#define UPIU_TXN_OFF		0	/* transaction type */
++#define UPIU_FLAGS_OFF		1
++#define UPIU_LUN_OFF		2
++#define UPIU_TAG_OFF		3
++#define UPIU_CMDSET_OFF		4	/* Command UPIU: command set type */
++#define UPIU_QRY_FUNC_OFF	5	/* Query UPIU: query function */
++#define UPIU_DSL_OFF		8	/* data segment length, 4 bytes BE */
++#define UPIU_XFER_LEN_OFF	12	/* Command UPIU: expected transfer length, 4 bytes BE */
++#define UPIU_QRY_OFF		12	/* Query UPIU: opcode, idn, index, selector, .. 20 bytes */
++#define UPIU_CDB_OFF		16	/* Command UPIU: CDB, 16 bytes */
++#define UPIU_RSP_CODE_OFF	6
++#define UPIU_RSP_STATUS_OFF	7
++#define UPIU_RSP_DATA_OFF	32	/* descriptor returned by a query */
++
++/* UTRD - UTP Transfer Request Descriptor, 32 bytes as in the UFSHCI spec. */
++struct utp_transfer_req_desc {
++	uint32_t dword_0;
++	uint32_t dword_1;
++	uint32_t dword_2;
++	uint32_t dword_3;
++	uint32_t command_desc_base_addr_lo;
++	uint32_t command_desc_base_addr_hi;
++	uint16_t response_upiu_length;	/* in dwords */
++	uint16_t response_upiu_offset;	/* dwords from the UCD base */
++	uint16_t prd_table_length;	/* number of PRD entries */
++	uint16_t prd_table_offset;	/* dwords from the UCD base */
++};
++
++/* PRDT entry: physical address and byte count minus one. */
++struct ufshcd_sg_entry {
++	uint32_t base_addr;
++	uint32_t upper_addr;
++	uint32_t reserved;
++	uint32_t size;
++};
++
++/* UTP Transfer Command Descriptor: the buffer the UTRD points at. */
++struct utp_transfer_cmd_desc {
++	uint8_t command_upiu[512];
++	uint8_t response_upiu[512];
++	struct ufshcd_sg_entry prd_table[PRDT_MAX];
 +};
 +
 +/* Layout of the contiguous DMA allocation. */
@@ -923,55 +1024,67 @@ index 0000000..3f6af3b
 +	flush_dcache64((addr64_t)(su.dma_pa + off), len, TRUE);
 +}
 +
++static inline uint32_t
++be32_read(const uint8_t *p)
++{
++	return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
++	    ((uint32_t)p[2] << 8) | (uint32_t)p[3];
++}
++
++static inline void
++be32_write(uint8_t *p, uint32_t v)
++{
++	p[0] = (uint8_t)(v >> 24);
++	p[1] = (uint8_t)(v >> 16);
++	p[2] = (uint8_t)(v >> 8);
++	p[3] = (uint8_t)v;
++}
++
 +/*
-+ * One SCSI command in slot 0, data (if any) to/from the bounce buffer.
-+ * Read direction only. Returns 0 or an errno.
++ * Ring transfer request slot 0 and wait until the host clears its doorbell
++ * bit.  The command descriptor (UPIU and PRDT) must already be filled in.
++ * Returns 0 on OCS_SUCCESS, EIO otherwise.
 + */
 +static int
-+ufs_scsi_dir(const uint8_t *cdb, unsigned cdb_len, uint32_t len, int wr)
++ufs_submit(uint32_t cmd_type, uint32_t data_dir, uint32_t len)
 +{
-+	struct utrd *utrd = (struct utrd *)(su.dma + DMA_UTRL);
-+	struct ucd *ucd = (struct ucd *)(su.dma + DMA_UCD);
-+	uint64_t ucd_pa = su.dma_pa + DMA_UCD, bounce_pa = su.dma_pa + DMA_BOUNCE;
++	struct utp_transfer_req_desc *utrd =
++	    (struct utp_transfer_req_desc *)(su.dma + DMA_UTRL);
++	struct utp_transfer_cmd_desc *ucd =
++	    (struct utp_transfer_cmd_desc *)(su.dma + DMA_UCD);
++	uint64_t ucd_pa = su.dma_pa + DMA_UCD;
++	uint64_t bounce_pa = su.dma_pa + DMA_BOUNCE;
++	uint32_t ocs;
 +
 +	assert(len <= BOUNCE_SIZE);
++
 +	bzero(utrd, sizeof(*utrd));
-+	bzero(ucd, sizeof(*ucd));
-+
-+	ucd->cmd[0] = 0x01;                     /* COMMAND UPIU */
-+	/*
-+	 * 0x40 = Data-In (UPIU_CMD_FLAGS_READ), 0x20 = Data-Out
-+	 * (UPIU_CMD_FLAGS_WRITE); direction lives in byte 1 of the
-+	 * command UPIU.
-+	 */
-+	ucd->cmd[1] = len ? (wr ? 0x20 : 0x40) : 0x00;
-+	ucd->cmd[2] = su.lun;
-+	ucd->cmd[3] = ++su.tag;
-+	ucd->cmd[12] = (uint8_t)(len >> 24);
-+	ucd->cmd[13] = (uint8_t)(len >> 16);
-+	ucd->cmd[14] = (uint8_t)(len >> 8);
-+	ucd->cmd[15] = (uint8_t)len;
-+	memcpy(&ucd->cmd[16], cdb, cdb_len);
-+
-+	/*
-+	 * dword0 bits 25-26 select the data direction:
-+	 * 1 = UTP_HOST_TO_DEVICE (write), 2 = UTP_DEVICE_TO_HOST.
-+	 */
-+	utrd->dw0 = (1u << 28) | ((len ? (wr ? 1u : 2u) : 0u) << 25) |
-+	    (1u << 24);
-+	utrd->dw2 = 0x0f;                       /* OCS invalid until updated */
-+	utrd->ucdba = (uint32_t)ucd_pa;
-+	utrd->ucdbau = (uint32_t)(ucd_pa >> 32);
-+	utrd->resp = (512u / 4) << 16 | (512u / 4);
++	utrd->dword_0 = cmd_type | data_dir | UTRD_REQ_DESC_INT_CMD;
++	utrd->dword_1 = 0;
++	utrd->dword_2 = OCS_INVALID_COMMAND_STATUS;	/* until the host updates it */
++	utrd->dword_3 = 0;
++	utrd->command_desc_base_addr_lo = (uint32_t)ucd_pa;
++	utrd->command_desc_base_addr_hi = (uint32_t)(ucd_pa >> 32);
++	utrd->response_upiu_length = (uint16_t)(sizeof(ucd->response_upiu) >> 2);
++	utrd->response_upiu_offset = (uint16_t)(sizeof(ucd->command_upiu) >> 2);
++	utrd->prd_table_offset = (uint16_t)((sizeof(ucd->command_upiu) +
++	    sizeof(ucd->response_upiu)) >> 2);
++	utrd->prd_table_length = 0;
 +	if (len) {
-+		uint32_t n = 0;
-+		for (uint32_t done = 0; done < len; done += PRDT_CHUNK, n++) {
++		uint32_t done = 0;
++		uint16_t n = 0;
++
++		while (done < len) {
 +			uint32_t chunk = MIN(PRDT_CHUNK, len - done);
-+			ucd->prdt[n].addr_lo = (uint32_t)(bounce_pa + done);
-+			ucd->prdt[n].addr_hi = (uint32_t)((bounce_pa + done) >> 32);
-+			ucd->prdt[n].dbc = chunk - 1;
++
++			ucd->prd_table[n].base_addr = (uint32_t)(bounce_pa + done);
++			ucd->prd_table[n].upper_addr = (uint32_t)((bounce_pa + done) >> 32);
++			ucd->prd_table[n].reserved = 0;
++			ucd->prd_table[n].size = chunk - 1;
++			done += chunk;
++			n++;
 +		}
-+		utrd->prdt = (1024u / 4) << 16 | n;
++		utrd->prd_table_length = n;
 +	}
 +
 +	dma_sync(DMA_UTRL, sizeof(*utrd));
@@ -981,13 +1094,13 @@ index 0000000..3f6af3b
 +	}
 +	__builtin_arm_dsb(0xf);
 +
-+	ufs_wr(REG_UTRLDBR, 1);
++	ufs_wr(REG_UTP_TRANSFER_REQ_DOOR_BELL, 1);
 +	/*
 +	 * Poll with a plain iteration budget: no clock reads, no delay(), so this
 +	 * cannot stall before the timeout subsystem is up. At ~1 us per step the
 +	 * budget below is a few seconds worst case.
 +	 */
-+	for (uint32_t spin = 0; ufs_rd(REG_UTRLDBR) & 1; spin++) {
++	for (uint32_t spin = 0; ufs_rd(REG_UTP_TRANSFER_REQ_DOOR_BELL) & 1; spin++) {
 +		if (spin >= CMD_SPIN_BUDGET) {
 +			/*
 +			 * Report everything a single boot can tell us: which steps
@@ -995,29 +1108,29 @@ index 0000000..3f6af3b
 +			 * right now. printf() is dead this late, so panic().
 +			 */
 +#if defined(SAGIT)
-+			uint32_t hcs = ufs_rd(REG_HCS);
-+			uint32_t hce = ufs_rd(REG_HCE);
-+			uint32_t dbr = ufs_rd(REG_UTRLDBR);
-+			uint32_t rsr = ufs_rd(REG_UTRLRSR);
-+			uint32_t lba = ufs_rd(REG_UTRLBA);
-+			ufs_wr(REG_UTRLCLR, ~1u);
-+			panic("SAGIT UFS: cmd 0x%02x never completed (%u spins)"
++			uint32_t hcs = ufs_rd(REG_CONTROLLER_STATUS);
++			uint32_t hce = ufs_rd(REG_CONTROLLER_ENABLE);
++			uint32_t dbr = ufs_rd(REG_UTP_TRANSFER_REQ_DOOR_BELL);
++			uint32_t rsr = ufs_rd(REG_UTP_TRANSFER_REQ_LIST_RUN_STOP);
++			uint32_t lba = ufs_rd(REG_UTP_TRANSFER_REQ_LIST_BASE_L);
++			ufs_wr(REG_UTP_TRANSFER_REQ_LIST_CLEAR, ~1u);
++			panic("SAGIT UFS: cmd type 0x%x never completed (%u spins)"
 +			    " steps=0x%x hcs=0x%x hce=0x%x dbr=0x%x rsr=0x%x"
 +			    " utrlba=0x%x dma=0x%llx dmapa=0x%llx regs=0x%llx",
-+			    cdb[0], spin, SAGIT_UFS_TRACE(), hcs, hce, dbr, rsr,
++			    cmd_type, spin, SAGIT_UFS_TRACE(), hcs, hce, dbr, rsr,
 +			    lba, (unsigned long long)su.dma,
 +			    (unsigned long long)su.dma_pa,
 +			    (unsigned long long)su.regs);
 +#else
-+			ufs_wr(REG_UTRLCLR, ~1u);
-+			panic("SAGIT UFS: command 0x%02x timed out after %u spins",
-+			    cdb[0], spin);
++			ufs_wr(REG_UTP_TRANSFER_REQ_LIST_CLEAR, ~1u);
++			panic("SAGIT UFS: command type 0x%x timed out after %u spins",
++			    cmd_type, spin);
 +#endif
 +		}
 +		sagit_ufs_hard_delay();
 +	}
 +	__builtin_arm_dsb(0xf);
-+	ufs_wr(REG_IS, ufs_rd(REG_IS));         /* acknowledge completion status */
++	ufs_wr(REG_INTERRUPT_STATUS, ufs_rd(REG_INTERRUPT_STATUS));
 +
 +	dma_sync(DMA_UTRL, sizeof(*utrd));
 +	dma_sync(DMA_UCD, sizeof(*ucd));
@@ -1025,20 +1138,117 @@ index 0000000..3f6af3b
 +		dma_sync(DMA_BOUNCE, len);
 +	}
 +
-+	uint32_t ocs = utrd->dw2 & 0xff;
-+	if (ocs || ucd->resp[0] != 0x21 || ucd->resp[6] || ucd->resp[7]) {
-+		printf("SAGIT UFS: command 0x%02x failed: ocs 0x%x upiu 0x%x response 0x%x status 0x%x\n",
-+		    cdb[0], ocs, ucd->resp[0], ucd->resp[6], ucd->resp[7]);
++	ocs = utrd->dword_2 & MASK_OCS;
++	if (ocs != OCS_SUCCESS) {
++		printf("SAGIT UFS: command type 0x%x failed: OCS 0x%x\n",
++		    cmd_type, ocs);
 +		return EIO;
 +	}
 +	return 0;
 +}
 +
-+/* Every pre-existing call site reads; keep the old name working. */
++/*
++ * SCSI command UPIU.  The CDB goes into the Command UPIU, the data (when len
++ * is non-zero) through the bounce buffer in the direction data_dir says.
++ */
 +static int
-+ufs_scsi(const uint8_t *cdb, unsigned cdb_len, uint32_t len)
++ufs_scsi_cmd(const uint8_t *cdb, unsigned cdb_len, uint32_t len,
++    uint32_t data_dir)
 +{
-+	return ufs_scsi_dir(cdb, cdb_len, len, 0);
++	struct utp_transfer_cmd_desc *ucd =
++	    (struct utp_transfer_cmd_desc *)(su.dma + DMA_UCD);
++	uint8_t *req = ucd->command_upiu;
++	uint8_t *rsp = ucd->response_upiu;
++	int error;
++
++	if (cdb_len == 0 || cdb_len > 16) {
++		return EINVAL;
++	}
++	bzero(ucd, sizeof(*ucd));
++
++	req[UPIU_TXN_OFF] = UPIU_TRANSACTION_COMMAND;
++	req[UPIU_FLAGS_OFF] = len ? (data_dir == UTRD_DATA_HOST_TO_DEVICE ?
++	    UPIU_CMD_FLAGS_WRITE : UPIU_CMD_FLAGS_READ) : UPIU_CMD_FLAGS_NONE;
++	req[UPIU_LUN_OFF] = su.lun;
++	req[UPIU_TAG_OFF] = ++su.tag;
++	req[UPIU_CMDSET_OFF] = UPIU_COMMAND_SET_TYPE_SCSI;
++	be32_write(req + UPIU_XFER_LEN_OFF, len);
++	memcpy(req + UPIU_CDB_OFF, cdb, cdb_len);
++
++	error = ufs_submit(UTRD_CMD_TYPE_SCSI,
++	    len ? data_dir : UTRD_DATA_NO_TRANSFER, len);
++	if (error) {
++		return error;
++	}
++
++	/*
++	 * Response UPIU: transaction 0x21 (RESPONSE), response code 0 and
++	 * SCSI status 0 (GOOD).
++	 */
++	if (rsp[UPIU_TXN_OFF] != UPIU_TRANSACTION_RESPONSE ||
++	    rsp[UPIU_RSP_CODE_OFF] != 0 || rsp[UPIU_RSP_STATUS_OFF] != 0) {
++		printf("SAGIT UFS: cmd 0x%02x failed: response 0x%x code 0x%x status 0x%x\n",
++		    cdb[0], rsp[UPIU_TXN_OFF], rsp[UPIU_RSP_CODE_OFF],
++		    rsp[UPIU_RSP_STATUS_OFF]);
++		return EIO;
++	}
++	return 0;
++}
++
++/*
++ * QUERY REQUEST UPIU, opcode READ_DESC.  The descriptor comes back in the
++ * response UPIU's data segment (after its 32-byte header).
++ */
++static int
++ufs_read_descriptor(uint8_t idn, uint8_t index, uint8_t selector,
++    void *buf, size_t *lenp)
++{
++	struct utp_transfer_cmd_desc *ucd =
++	    (struct utp_transfer_cmd_desc *)(su.dma + DMA_UCD);
++	uint8_t *req = ucd->command_upiu;
++	uint8_t *rsp = ucd->response_upiu;
++	size_t want = *lenp;
++	uint32_t got;
++	int error;
++
++	if (want < 2 || want > 255) {
++		return EINVAL;
++	}
++	bzero(ucd, sizeof(*ucd));
++
++	req[UPIU_TXN_OFF] = UPIU_TRANSACTION_QUERY_REQ;
++	req[UPIU_FLAGS_OFF] = UPIU_CMD_FLAGS_NONE;
++	req[UPIU_LUN_OFF] = 0;
++	req[UPIU_TAG_OFF] = ++su.tag;
++	req[UPIU_QRY_FUNC_OFF] = UPIU_QUERY_FUNC_STANDARD_READ_REQUEST;
++	be32_write(req + UPIU_DSL_OFF, (uint32_t)want);	/* data segment length */
++	req[UPIU_QRY_OFF + 0] = UPIU_QUERY_OPCODE_READ_DESC;
++	req[UPIU_QRY_OFF + 1] = idn;
++	req[UPIU_QRY_OFF + 2] = index;
++	req[UPIU_QRY_OFF + 3] = selector;
++	req[UPIU_QRY_OFF + 6] = (uint8_t)(want >> 8);	/* length, big-endian */
++	req[UPIU_QRY_OFF + 7] = (uint8_t)want;
++
++	error = ufs_submit(UTRD_CMD_TYPE_DEV_MANAGE, UTRD_DATA_NO_TRANSFER, 0);
++	if (error) {
++		return error;
++	}
++	if (rsp[UPIU_TXN_OFF] != UPIU_TRANSACTION_QUERY_RSP ||
++	    rsp[UPIU_RSP_CODE_OFF] != 0) {
++		printf("SAGIT UFS: query idn %u failed: response 0x%x code 0x%x\n",
++		    idn, rsp[UPIU_TXN_OFF], rsp[UPIU_RSP_CODE_OFF]);
++		return EIO;
++	}
++	got = be32_read(rsp + UPIU_DSL_OFF);
++	if (got > want) {
++		got = (uint32_t)want;
++	}
++	if (got < 2) {
++		return EIO;
++	}
++	memcpy(buf, rsp + UPIU_RSP_DATA_OFF, got);
++	*lenp = got;
++	return 0;
 +}
 +
 +/* READ(10) of count device blocks at lba into the bounce buffer. */
@@ -1053,12 +1263,13 @@ index 0000000..3f6af3b
 +		(uint8_t)(lba >> 24), (uint8_t)(lba >> 16), (uint8_t)(lba >> 8), (uint8_t)lba,
 +		0, (uint8_t)(count >> 8), (uint8_t)count, 0
 +	};
-+	return ufs_scsi(cdb, sizeof(cdb), count * UFS_BLOCK);
++	return ufs_scsi_cmd(cdb, sizeof(cdb), count * UFS_BLOCK,
++	    UTRD_DATA_DEVICE_TO_HOST);
 +}
 +
 +/*
 + * WRITE(10), the mirror of READ(10). The caller fills the bounce buffer and
-+ * ufs_scsi_dir flushes it to DRAM before the DMA engine sees it.
++ * ufs_submit flushes it to DRAM before the DMA engine sees it.
 + */
 +static int
 +ufs_write_blocks(uint64_t lba, uint32_t count)
@@ -1072,7 +1283,38 @@ index 0000000..3f6af3b
 +		(uint8_t)(lba >> 8), (uint8_t)lba,
 +		0, (uint8_t)(count >> 8), (uint8_t)count, 0
 +	};
-+	return ufs_scsi_dir(cdb, sizeof(cdb), count * UFS_BLOCK, 1);
++	return ufs_scsi_cmd(cdb, sizeof(cdb), count * UFS_BLOCK,
++	    UTRD_DATA_HOST_TO_DEVICE);
++}
++
++/*
++ * Report the host controller version and capabilities (UFSHCI registers 08h
++ * and 00h) and the UFS device descriptor (QUERY READ_DESC, idn DEVICE).
++ */
++static void
++ufs_report_host(void)
++{
++	uint32_t ver = ufs_rd(REG_UFS_VERSION);
++	uint32_t cap = ufs_rd(REG_CONTROLLER_CAPABILITIES);
++
++	printf("SAGIT UFS: UFSHCI version 0x%x, caps 0x%x, slots %u, 64-bit %u\n",
++	    ver, cap, (cap & CAP_TRANSFER_REQUESTS_SLOTS) + 1,
++	    (cap & CAP_64_ADDRESSING_SUPPORT) ? 1 : 0);
++}
++
++static void
++ufs_report_device(void)
++{
++	uint8_t desc[64];
++	size_t len = sizeof(desc);
++
++	if (ufs_read_descriptor(QUERY_DESC_IDN_DEVICE, 0, 0, desc, &len) != 0) {
++		printf("SAGIT UFS: device descriptor read failed\n");
++		return;
++	}
++	printf("SAGIT UFS: device descriptor len=%u type=%u device=%u numLU=%u numWLU=%u spec=0x%x\n",
++	    desc[0], desc[1], desc[2], desc[6], desc[7],
++	    ((uint32_t)desc[16] << 8) | desc[17]);
 +}
 +
 +static int
@@ -1351,7 +1593,7 @@ index 0000000..3f6af3b
 +	if (!error && sagit_log_sync_ok) {
 +		static const uint8_t sync_cdb[10] = { 0x35 };
 +
-+		if (ufs_scsi_dir(sync_cdb, sizeof(sync_cdb), 0, 0) != 0) {
++		if (ufs_scsi_cmd(sync_cdb, sizeof(sync_cdb), 0, UTRD_DATA_NO_TRANSFER) != 0) {
 +			sagit_log_sync_ok = 0;
 +		}
 +	}
@@ -1404,7 +1646,7 @@ index 0000000..3f6af3b
 +		if (!error && sagit_log_sync_ok) {
 +			static const uint8_t sync_cdb[10] = { 0x35 };
 +
-+			if (ufs_scsi_dir(sync_cdb, sizeof(sync_cdb), 0, 0) != 0) {
++			if (ufs_scsi_cmd(sync_cdb, sizeof(sync_cdb), 0, UTRD_DATA_NO_TRANSFER) != 0) {
 +				sagit_log_sync_ok = 0;
 +			}
 +		}
@@ -1454,28 +1696,28 @@ index 0000000..3f6af3b
 +static int
 +ufs_take_over_host(void)
 +{
-+	uint32_t hce = ufs_rd(REG_HCE), hcs = ufs_rd(REG_HCS);
-+	if (!(hce & 1) || !(hcs & HCS_DP) || !(hcs & HCS_UTRLRDY)) {
-+		/* EP: bit0, DP: bit0, UTRLRDY: bit1 */
++	uint32_t hce = ufs_rd(REG_CONTROLLER_ENABLE), hcs = ufs_rd(REG_CONTROLLER_STATUS);
++	if (!(hce & HCE_CONTROLLER_ENABLE) || !(hcs & HCS_DEVICE_PRESENT) ||
++	    !(hcs & HCS_UTP_TRANSFER_REQ_LIST_READY)) {
 +		sagit_ufs_last_takeover_err = ENXIO;
 +		return ENXIO;
 +	}
-+	uint32_t dbr = ufs_rd(REG_UTRLDBR);
++	uint32_t dbr = ufs_rd(REG_UTP_TRANSFER_REQ_DOOR_BELL);
 +	sagit_ufs_last_takeover_err = 0;
 +	if (dbr) {
 +		sagit_ufs_last_takeover_err = EBUSY;
 +		return EBUSY;
 +	}
-+	ufs_wr(REG_IE, 0);                      /* polled operation */
-+	ufs_wr(REG_IS, ufs_rd(REG_IS));
-+	ufs_wr(REG_UTRLRSR, 0);
++	ufs_wr(REG_INTERRUPT_ENABLE, 0);                      /* polled operation */
++	ufs_wr(REG_INTERRUPT_STATUS, ufs_rd(REG_INTERRUPT_STATUS));
++	ufs_wr(REG_UTP_TRANSFER_REQ_LIST_RUN_STOP, 0);
 +	uint64_t list = su.dma_pa + DMA_UTRL;
-+	ufs_wr(REG_UTRLBA, (uint32_t)list);
-+	ufs_wr(REG_UTRLBAU, (uint32_t)(list >> 32));
-+	ufs_wr(REG_UTRLRSR, 1);
++	ufs_wr(REG_UTP_TRANSFER_REQ_LIST_BASE_L, (uint32_t)list);
++	ufs_wr(REG_UTP_TRANSFER_REQ_LIST_BASE_H, (uint32_t)(list >> 32));
++	ufs_wr(REG_UTP_TRANSFER_REQ_LIST_RUN_STOP, UTRLRSR_RUN_STOP);
 +	/* Never ring a doorbell unless the host uses our list. */
-+	if (ufs_rd(REG_UTRLBA) != (uint32_t)list || ufs_rd(REG_UTRLBAU) != (uint32_t)(list >> 32) ||
-+	    !(ufs_rd(REG_UTRLRSR) & 1)) {
++	if (ufs_rd(REG_UTP_TRANSFER_REQ_LIST_BASE_L) != (uint32_t)list || ufs_rd(REG_UTP_TRANSFER_REQ_LIST_BASE_H) != (uint32_t)(list >> 32) ||
++	    !(ufs_rd(REG_UTP_TRANSFER_REQ_LIST_RUN_STOP) & UTRLRSR_RUN_STOP)) {
 +		sagit_ufs_last_takeover_err = EIO;
 +		return EIO;
 +	}
@@ -1740,17 +1982,19 @@ index 0000000..3f6af3b
 +	su.lun = 0;
 +	su.secsize = DEV_BSIZE;
 +
-+lck_mtx_lock(&sagit_ufs_lock);
++	lck_mtx_lock(&sagit_ufs_lock);
 +	error = ufs_take_over_host();
 +	SAGIT_UFS_STEP(4, "ufs_take_over_host returned");
 +	if (!error) {
 +		SAGIT_UFS_STEP(5, "about to send TEST UNIT READY");
 +		static const uint8_t tur[6] = { 0x00 };
 +		/* The first command after the bootloader may report a unit attention. */
-+		for (int i = 0; i < 3 && (error = ufs_scsi(tur, sizeof(tur), 0)); i++) {
++		for (int i = 0; i < 3 && (error = ufs_scsi_cmd(tur, sizeof(tur), 0, UTRD_DATA_NO_TRANSFER)); i++) {
 +		}
 +	}
 +	if (!error) {
++		ufs_report_host();
++		ufs_report_device();
 +		error = ufs_find_partition(want);
 +	}
 +	lck_mtx_unlock(&sagit_ufs_lock);
@@ -1764,8 +2008,8 @@ index 0000000..3f6af3b
 +		    " hcs=0x%x hce=0x%x dbr=0x%x rsr=0x%x utrlba=0x%x"
 +		    " dma=0x%llx dmapa=0x%llx",
 +		    error, (int)sagit_ufs_last_takeover_err, SAGIT_UFS_TRACE(),
-+		    ufs_rd(REG_HCS), ufs_rd(REG_HCE), ufs_rd(REG_UTRLDBR),
-+		    ufs_rd(REG_UTRLRSR), ufs_rd(REG_UTRLBA),
++		    ufs_rd(REG_CONTROLLER_STATUS), ufs_rd(REG_CONTROLLER_ENABLE), ufs_rd(REG_UTP_TRANSFER_REQ_DOOR_BELL),
++		    ufs_rd(REG_UTP_TRANSFER_REQ_LIST_RUN_STOP), ufs_rd(REG_UTP_TRANSFER_REQ_LIST_BASE_L),
 +		    (unsigned long long)su.dma, (unsigned long long)su.dma_pa);
 +	}
 +
