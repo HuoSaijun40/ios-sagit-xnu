@@ -764,17 +764,31 @@ index 0000000..3bb08bb
 +#endif /* _BSD_DEV_SAGIT_GLINK_H_ */
 diff --git a/bsd/dev/sagit_ufs.c b/bsd/dev/sagit_ufs.c
 new file mode 100644
-index 0000000..76af971
+index 0000000..0e194ea
 --- /dev/null
 +++ b/bsd/dev/sagit_ufs.c
-@@ -0,0 +1,1390 @@
+@@ -0,0 +1,1404 @@
 +/*
 + * SAGIT internal UFS device, following the UFSHCI 2.1 specification.
 + *
-+ * The Qualcomm UFS host is left enabled with the link up by the
-+ * bootloader, which loaded our boot image from it.  This driver reuses that
-+ * state: it points the UTP transfer request list (UTRL) at its own memory
-+ * (verifying the host took it before ringing any doorbell) and issues pol…（已截断）
++ * The Qualcomm UFS host is left enabled with the link up by the bootloader,
++ * which loaded our boot image from it.  This driver reuses that state: it
++ * points the UTP transfer request list (UTRL) at its own memory (verifying
++ * the host took it before ringing any doorbell) and issues polled commands.
++ * The UTRD, command descriptor and UPIU are laid out with the names and
++ * bit positions of the UFSHCI spec (see drivers/scsi/ufs/ufshci.h and ufs.h
++ * in the vendor kernel).
++ *
++ * It finds one GPT partition by name (boot-arg ufsroot=, default
++ * "userdata") and exposes it as the BSD disk ufsroot0 (rufsroot0), with
++ * 512-byte logical sectors over the device's 4 KiB blocks.  Root on it with
++ * rd=ufsroot0.  The same bytes are also served through the IOKit
++ * IOBlockStorageDevice path (SagitUFSStorage.cpp).
++ *
++ * All DMA goes through one physically contiguous allocation (descriptors and
++ * a 1 MiB bounce buffer); the host is not cache coherent, so caches are
++ * cleaned/invalidated around each command.
++ */
 +#if defined(ARM64_BOARD_CONFIG_SAGIT)
 +#include <sys/param.h>
 +#include <sys/systm.h>
