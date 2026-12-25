@@ -29280,6 +29280,127 @@ index 0000000..8e56a9b
 +}
 +
 +#endif /* SAGIT */
+diff --git a/iokit/Kernel/arm/SagitWatchdog.cpp b/iokit/Kernel/arm/SagitWatchdog.cpp
+new file mode 100644
+index 0000000..b68da36
+--- /dev/null
++++ b/iokit/Kernel/arm/SagitWatchdog.cpp
+@@ -0,0 +1,114 @@
++/*
++ * Built-in IOWatchdog for sagit.
++ *
++ * Ported from the reference port (ios-sweet patches 0040 + 0045).
++ *
++ * watchdogd -- a launchd job that panics the system (_PanicOnCrash) if it
++ * dies -- opens IOServiceMatching("IOWatchdog") with type 1 and calls
++ * _os_crash when the lookup or the IOServiceOpen fails.  Without a service
++ * here it exits with SIGTRAP every time launchd starts it, and the third
++ * exit panics: "watchdogd[145] exited -- exit reason namespace 2 subcode
++ * 0x5".  On Apple hardware the kext arms a SoC watchdog that resets the
++ * device unless watchdogd keeps checking in.  sagit has no reset path, so
++ * this service accepts every call (check-in 1, enable/disable userspace
++ * monitoring 3/4, 0/5, the struct calls 2 and 9) and does nothing.
++ *
++ * watchdogd also writes the device boot stage to the PMU: it looks up the
++ * IOService that carries IOPMUPrimary = 1 and crashes when there is none
++ * (customer builds ignore -wdt_no_pmu).  sagit has no Apple PMU, so this
++ * service carries IOPMUPrimary and accepts property writes.
++ *
++ * Every selector is logged the first time it is used.
++ */
++#include <pexpert/arm64/board_config.h>
++
++#if defined(SAGIT)
++#include <IOKit/IOService.h>
++#include <IOKit/IOUserClient.h>
++#include <IOKit/IOKitKeys.h>
++#include <IOKit/IOLib.h>
++#include <IOKit/IOMemoryDescriptor.h>
++#include <sys/proc.h>
++
++class IOWatchdog : public IOService {
++	OSDeclareDefaultStructors(IOWatchdog);
++
++public:
++	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++	IOReturn setProperties(OSObject *properties) APPLE_KEXT_OVERRIDE;
++};
++
++OSDefineMetaClassAndStructors(IOWatchdog, IOService);
++
++IOReturn
++IOWatchdog::setProperties(__unused OSObject *properties)
++{
++	return kIOReturnSuccess;
++}
++
++bool
++IOWatchdog::start(IOService *provider)
++{
++	if (!IOService::start(provider)) {
++		return false;
++	}
++	setProperty(kIOUserClientClassKey, "IOWatchdogUserClient");
++	setProperty("IOPMUPrimary", 1ULL, 32);
++	registerService();
++	IOLog("SAGIT WDT: IOWatchdog registered (accepts check-ins, never fires)\n");
++	return true;
++}
++
++class IOWatchdogUserClient : public IOUserClient {
++	OSDeclareDefaultStructors(IOWatchdogUserClient);
++
++public:
++	IOReturn clientClose(void) APPLE_KEXT_OVERRIDE;
++	IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args,
++	    IOExternalMethodDispatch *dispatch, OSObject *target,
++	    void *reference) APPLE_KEXT_OVERRIDE;
++};
++
++OSDefineMetaClassAndStructors(IOWatchdogUserClient, IOUserClient);
++
++IOReturn
++IOWatchdogUserClient::clientClose(void)
++{
++	terminate();
++	return kIOReturnSuccess;
++}
++
++static uint64_t sagit_wdt_logged;       /* selectors already logged (< 64) */
++
++IOReturn
++IOWatchdogUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args,
++    __unused IOExternalMethodDispatch *dispatch, __unused OSObject *target,
++    __unused void *reference)
++{
++	for (uint32_t i = 0; i < args->scalarOutputCount; i++) {
++		args->scalarOutput[i] = 0;
++	}
++	if (args->structureOutputDescriptor != NULL) {
++		IOByteCount len = args->structureOutputDescriptor->getLength();
++		for (IOByteCount off = 0; off < len; off += 8) {
++			static const uint64_t zero = 0;
++			args->structureOutputDescriptor->writeBytes(off, &zero,
++			    len - off < 8 ? len - off : 8);
++		}
++	} else if (args->structureOutput != NULL) {
++		bzero(args->structureOutput, args->structureOutputSize);
++	}
++
++	if (selector >= 64 || !(sagit_wdt_logged & (1ULL << selector))) {
++		if (selector < 64) {
++			sagit_wdt_logged |= 1ULL << selector;
++		}
++		char name[32];
++		proc_selfname(name, sizeof(name));
++		IOLog("SAGIT WDT: %s sel %u in %u/%u out %u/%u -> ok\n", name, selector,
++		    args->scalarInputCount, args->structureInputSize,
++		    args->scalarOutputCount, args->structureOutputSize);
++	}
++	return kIOReturnSuccess;
++}
++#endif /* SAGIT */
+\ No newline at end of file
 diff --git a/iokit/Kernel/arm/SweetEntitlements.cpp b/iokit/Kernel/arm/SweetEntitlements.cpp
 new file mode 100644
 index 0000000..e1b85ed
@@ -31777,10 +31898,10 @@ index 0000000..83ddb66
 +#endif /* SAGIT */
 +#endif /* _SWEET_SURFACE_H */
 diff --git a/iokit/KernelConfigTables.cpp b/iokit/KernelConfigTables.cpp
-index 2b14eda..5758154 100644
+index 2b14eda..21d9f49 100644
 --- a/iokit/KernelConfigTables.cpp
 +++ b/iokit/KernelConfigTables.cpp
-@@ -34,6 +34,85 @@
+@@ -34,6 +34,95 @@
  
  const char * gIOKernelConfigTables =
      "("
@@ -31816,6 +31937,16 @@ index 2b14eda..5758154 100644
 +    "     'IOClass'         = IOCoreSurfaceRoot;"
 +    "     'IOProviderClass' = IOResources;"
 +    "     'IOMatchCategory' = IOCoreSurfaceRoot;"
++    "   },"
++    /*
++     * 0288: watchdogd opens IOServiceMatching("IOWatchdog") and crashes (and
++     * launchd's _PanicOnCrash then panics) when the service is missing.
++     * Built-in stand-in: accepts every call, never fires (ios-sweet 0040/0045).
++     */
++    "   {"
++    "     'IOClass'         = IOWatchdog;"
++    "     'IOProviderClass' = IOResources;"
++    "     'IOMatchCategory' = IOWatchdog;"
 +    "   },"
 +#endif
 +    "   {"
