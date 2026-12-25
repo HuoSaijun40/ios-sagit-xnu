@@ -153,7 +153,7 @@ index c64e636..6fd3df9 100644
  			break;
  		case 3:
 diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
-index 4df41ba..fa509e0 100644
+index 4df41ba..741c3b0 100644
 --- a/bsd/kern/bsd_init.c
 +++ b/bsd/kern/bsd_init.c
 @@ -148,6 +148,17 @@
@@ -1008,11 +1008,11 @@ index 4df41ba..fa509e0 100644
  
  	ipc_task_enable(get_threadtask(thread));
 +	printf("SAGIT CL U7: ipc_task_enable done\n");
- 
++
 +#if defined(SAGIT)
 +	{
 +		extern void sagit_thread_pin_to_boot(thread_t);
-+
+ 
 +		sagit_thread_pin_to_boot(thread);
 +	}
 +#endif
@@ -1045,7 +1045,7 @@ index 4df41ba..fa509e0 100644
  }
  
  static void
-@@ -1566,3 +2228,429 @@ netboot_root(void)
+@@ -1566,3 +2228,510 @@ netboot_root(void)
  	return 0;
  }
  #endif
@@ -1473,6 +1473,87 @@ index 4df41ba..fa509e0 100644
 +			__asm__ __volatile__ ("nop");
 +		}
 +	}
++}
++
++/*
++ * 0289: data-migration probe.  ios-sweet found the same shape of quiet on
++ * their port: after watchdogd was fixed the console went silent because
++ * backboardd holds SpringBoard in BKSSystemShellService _checkIn until the
++ * DataMigration run returns.  The decision is made from a handful of files
++ * under /private/var and from the processes that run it, so print both.
++ */
++static int
++sagit_probe_path(const char *path)
++{
++	vnode_t vp = NULLVP;
++	vfs_context_t ctx = vfs_context_kernel();
++	int err = vnode_lookup(path, 0, &vp, ctx);
++
++	if (err != 0) {
++		return err;
++	}
++	/* any attr wanted just to know the lookup worked; stat is not needed */
++	vnode_put(vp);
++	return 0;
++}
++
++/* substring test without strnstr (not declared in this translation unit) */
++static boolean_t
++sagit_probe_name_has(const char *name, const char *what)
++{
++	size_t wl = strlen(what);
++
++	for (size_t i = 0; name[i] != 0; i++) {
++		size_t k = 0;
++
++		while (k < wl && name[i + k] == what[k]) {
++			k++;
++		}
++		if (k == wl) {
++			return TRUE;
++		}
++	}
++	return FALSE;
++}
++
++void
++sagit_migration_probe(int tick)
++{
++	struct proc *p;
++	int nproc = 0, nsb = 0, nbb = 0;
++	char mig[96];
++	size_t miglen = 0;
++	int sent, migpl, dmpl, bh;
++
++	mig[0] = 0;
++	proc_list_lock();
++	for (p = allproc.lh_first; p != 0; p = p->p_list.le_next) {
++		nproc++;
++		if (strcmp(p->p_name, "SpringBoard") == 0) {
++			nsb++;
++		} else if (strcmp(p->p_name, "backboardd") == 0) {
++			nbb++;
++		} else if (sagit_probe_name_has(p->p_name, "migrat")) {
++			if (miglen < sizeof(mig) - 40) {
++				miglen += (size_t)snprintf(mig + miglen,
++				    sizeof(mig) - miglen, "%s%s:%d",
++				    miglen ? "," : "", p->p_name, proc_getpid(p));
++			}
++		}
++	}
++	proc_list_unlock();
++	if (miglen == 0) {
++		strlcpy(mig, "-", sizeof(mig));
++	}
++
++	sent = sagit_probe_path("/private/var/datamigrator/migrate");
++	migpl = sagit_probe_path("/private/var/mobile/Library/Preferences/com.apple.migration.plist");
++	dmpl = sagit_probe_path("/private/var/mobile/Library/Preferences/com.apple.DataMigration.plist");
++	bh = sagit_probe_path("/private/var/mobile/Library/Preferences/ByHost");
++
++	printf("SAGIT PROBE: t=%d nproc=%d sb=%d bb=%d mig=%s"
++	    " sentinel=%d migplist=%d dmplist=%d byhost=%d\n",
++	    tick, nproc, nsb, nbb, mig, sent, migpl, dmpl, bh);
 +}
 +#endif /* SAGIT */
 diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
@@ -2546,7 +2627,7 @@ index 1780c2a..12c2ba0 100644
  	int ux_signal = ux_exception(exception, code, subcode);
  
 diff --git a/osfmk/console/serial_console.c b/osfmk/console/serial_console.c
-index e5b23f2..654a10f 100644
+index e5b23f2..54fcf5b 100644
 --- a/osfmk/console/serial_console.c
 +++ b/osfmk/console/serial_console.c
 @@ -242,6 +242,10 @@ get_cons_ops_index(void)
@@ -2598,3 +2679,24 @@ index e5b23f2..654a10f 100644
  		return;
  	}
  
+@@ -283,6 +305,20 @@ _cnputs(char *c, int size, bool poll)
+ 	}
+ }
+ 
++#if defined(ARM64_BOARD_CONFIG_SAGIT)
++/*
++ * 0289: for the sagitlog heartbeat line.  `used` growing while `nreserved` stays
++ * non-zero (or `used` never drains) is the fingerprint of a console ring whose
++ * flush thread got stuck; both zero with no output means nobody is printing.
++ */
++void
++sagit_console_state(int *used, int *nreserved)
++{
++	*used = console_ring.used;
++	*nreserved = console_ring.nreserved;
++}
++#endif
++
+ /**
+  * Attempt to reserve space for a number of characters in the console ring
+  * buffer. Space in the ring buffer must be reserved before new characters can
