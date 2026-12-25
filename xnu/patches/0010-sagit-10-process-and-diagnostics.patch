@@ -153,7 +153,7 @@ index c64e636..6fd3df9 100644
  			break;
  		case 3:
 diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
-index 4df41ba..741c3b0 100644
+index 4df41ba..2dab784 100644
 --- a/bsd/kern/bsd_init.c
 +++ b/bsd/kern/bsd_init.c
 @@ -148,6 +148,17 @@
@@ -1008,11 +1008,11 @@ index 4df41ba..741c3b0 100644
  
  	ipc_task_enable(get_threadtask(thread));
 +	printf("SAGIT CL U7: ipc_task_enable done\n");
-+
+ 
 +#if defined(SAGIT)
 +	{
 +		extern void sagit_thread_pin_to_boot(thread_t);
- 
++
 +		sagit_thread_pin_to_boot(thread);
 +	}
 +#endif
@@ -1045,7 +1045,7 @@ index 4df41ba..741c3b0 100644
  }
  
  static void
-@@ -1566,3 +2228,510 @@ netboot_root(void)
+@@ -1566,3 +2228,526 @@ netboot_root(void)
  	return 0;
  }
  #endif
@@ -1525,6 +1525,9 @@ index 4df41ba..741c3b0 100644
 +	size_t miglen = 0;
 +	int sent, migpl, dmpl, bh;
 +
++	/* 0290: step markers -- the flushed log shows how far the probe gets */
++	printf("SAGIT PROBE: wake t=%d\n", tick);
++
 +	mig[0] = 0;
 +	proc_list_lock();
 +	for (p = allproc.lh_first; p != 0; p = p->p_list.le_next) {
@@ -1545,10 +1548,23 @@ index 4df41ba..741c3b0 100644
 +	if (miglen == 0) {
 +		strlcpy(mig, "-", sizeof(mig));
 +	}
++	printf("SAGIT PROBE: scan t=%d nproc=%d sb=%d bb=%d mig=%s\n",
++	    tick, nproc, nsb, nbb, mig);
 +
++	/* 0290: tick 1 is the scan alone; the vnode lookups only start at tick 2,
++	 * so the process picture is already on disk if a lookup is what hangs */
++	if (tick < 2) {
++		return;
++	}
++
++	/* 0290: one marker per lookup, so a hang names the call it died in */
++	printf("SAGIT PROBE: lookup sentinel\n");
 +	sent = sagit_probe_path("/private/var/datamigrator/migrate");
++	printf("SAGIT PROBE: lookup migplist\n");
 +	migpl = sagit_probe_path("/private/var/mobile/Library/Preferences/com.apple.migration.plist");
++	printf("SAGIT PROBE: lookup dmplist\n");
 +	dmpl = sagit_probe_path("/private/var/mobile/Library/Preferences/com.apple.DataMigration.plist");
++	printf("SAGIT PROBE: lookup byhost\n");
 +	bh = sagit_probe_path("/private/var/mobile/Library/Preferences/ByHost");
 +
 +	printf("SAGIT PROBE: t=%d nproc=%d sb=%d bb=%d mig=%s"
