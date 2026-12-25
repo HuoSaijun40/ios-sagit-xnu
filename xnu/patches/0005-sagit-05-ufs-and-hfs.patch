@@ -764,10 +764,10 @@ index 0000000..3bb08bb
 +#endif /* _BSD_DEV_SAGIT_GLINK_H_ */
 diff --git a/bsd/dev/sagit_ufs.c b/bsd/dev/sagit_ufs.c
 new file mode 100644
-index 0000000..1c24d6a
+index 0000000..803df39
 --- /dev/null
 +++ b/bsd/dev/sagit_ufs.c
-@@ -0,0 +1,1473 @@
+@@ -0,0 +1,1477 @@
 +/*
 + * SAGIT internal UFS device, following the UFSHCI 2.1 specification.
 + *
@@ -1673,6 +1673,8 @@ index 0000000..1c24d6a
 +{
 +	int ticks = 0;
 +
++	/* 0290: marker so the log proves the probe thread exists at all */
++	printf("SAGIT PROBE: thread started\n");
 +	for (;;) {
 +		(void)tsleep(&sagit_probe_chan, PZERO, "sagitprobe", hz * 5);
 +		ticks++;
@@ -1691,7 +1693,9 @@ index 0000000..1c24d6a
 +
 +		(void)tsleep(&sagit_log_chan, PZERO, "sagitlog", hz);
 +		ticks++;
-+		if ((ticks & 7) == 0) {
++		/* 0290: one heartbeat per second for the first minute (tells whether the
++		 * flush thread is still alive when the console goes quiet), then 1/8 s */
++		if (ticks <= 60 || (ticks & 7) == 0) {
 +			char hb[160];
 +			int cu = 0, cr = 0;
 +
