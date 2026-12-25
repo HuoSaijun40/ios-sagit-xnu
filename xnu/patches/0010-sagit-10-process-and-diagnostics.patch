@@ -2546,15 +2546,43 @@ index 1780c2a..12c2ba0 100644
  	int ux_signal = ux_exception(exception, code, subcode);
  
 diff --git a/osfmk/console/serial_console.c b/osfmk/console/serial_console.c
-index e5b23f2..05ba7e9 100644
+index e5b23f2..654a10f 100644
 --- a/osfmk/console/serial_console.c
 +++ b/osfmk/console/serial_console.c
-@@ -266,11 +266,20 @@ _cnputc(char c, bool poll)
+@@ -242,6 +242,10 @@ get_cons_ops_index(void)
+  * @param poll Whether or not this call should poll instead of going to sleep
+  *             waiting for an interrupt when the hardware device isn't ready
+  */
++#if defined(ARM64_BOARD_CONFIG_SAGIT)
++extern void sagit_log_append(const char *c, int size);  /* bsd/dev/sagit_ufs.c */
++#endif
++
+ static inline void
+ _cnputc(char c, bool poll)
+ {
+@@ -254,6 +258,16 @@ _cnputc(char c, bool poll)
+ 		_cnputc('\r', poll);
+ 	}
+ 
++#if defined(ARM64_BOARD_CONFIG_SAGIT)
++	/*
++	 * 0286: the persistent log sits at the last console stage so that the
++	 * unbuffered path (panic text via consdebug_putc_unbuffered, i.e.
++	 * console_write_unbuffered -> _cnputc) is captured as well.  After the
++	 * '\r' of a newline has been emitted, so lines read as CRLF in order.
++	 */
++	sagit_log_append(&c, 1);
++#endif
++
+ 	cons_ops[idx].putc(c, poll);
+ }
+ 
+@@ -266,12 +280,20 @@ _cnputc(char c, bool poll)
   *             waiting for an interrupt when the hardware device isn't ready
   * @param size The number of characters to print to the console.
   */
 +#if defined(ARM64_BOARD_CONFIG_SAGIT)
-+extern void sagit_log_append(const char *c, int size);  /* bsd/dev/sagit_ufs.c */
++/* the hook now lives in _cnputc (0286): every character, buffered or not */
 +#endif
 +
  static inline void
@@ -2562,11 +2590,11 @@ index e5b23f2..05ba7e9 100644
  {
  	extern int disableConsoleOutput;
  
-+#if defined(ARM64_BOARD_CONFIG_SAGIT)
-+	/* 0282: keep a copy for the persistent log even when output is muted */
-+	sagit_log_append(c, size);
-+#endif
-+
  	if (disableConsoleOutput) {
++#if defined(ARM64_BOARD_CONFIG_SAGIT)
++		/* muted: _cnputc is not reached, keep the copy for the log */
++		sagit_log_append(c, size);
++#endif
  		return;
  	}
+ 
