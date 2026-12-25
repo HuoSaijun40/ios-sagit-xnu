@@ -495,7 +495,7 @@ index 0000000..049cb25
 +}
 +#endif /* SAGIT */
 diff --git a/osfmk/kern/debug.c b/osfmk/kern/debug.c
-index 0a00656..e92f6e2 100644
+index 0a00656..384870c 100644
 --- a/osfmk/kern/debug.c
 +++ b/osfmk/kern/debug.c
 @@ -84,6 +84,9 @@
@@ -541,6 +541,26 @@ index 0a00656..e92f6e2 100644
  #if defined(__x86_64__) && (DEVELOPMENT || DEBUG)
  	read_lbr();
  #endif
+@@ -1452,6 +1481,19 @@ debugger_collect_diagnostics(unsigned int exception, unsigned int code, unsigned
+ 	}
+ 
+ 	paniclog_append_noflush("\nPlease go to https://panic.apple.com to report this panic\n");
++#if defined(SAGIT)
++	{
++		/*
++		 * 0286: the panic text is printed on the unbuffered console path while
++		 * this CPU spins forever, so nothing else will ever write the ring out.
++		 * Flush now that the panic string is in the ring (the earlier flush in
++		 * sagit_diag_dump only covered the dump itself).
++		 */
++		extern int sagit_log_flush_now(void);
++
++		(void)sagit_log_flush_now();
++	}
++#endif
+ 	panic_spin_forever();
+ }
+ 
 diff --git a/osfmk/kern/exception.c b/osfmk/kern/exception.c
 index 809dafa..37a5fdf 100644
 --- a/osfmk/kern/exception.c
