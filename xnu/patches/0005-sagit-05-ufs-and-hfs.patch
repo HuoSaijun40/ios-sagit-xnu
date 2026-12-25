@@ -764,10 +764,10 @@ index 0000000..3bb08bb
 +#endif /* _BSD_DEV_SAGIT_GLINK_H_ */
 diff --git a/bsd/dev/sagit_ufs.c b/bsd/dev/sagit_ufs.c
 new file mode 100644
-index 0000000..0e194ea
+index 0000000..7f30975
 --- /dev/null
 +++ b/bsd/dev/sagit_ufs.c
-@@ -0,0 +1,1404 @@
+@@ -0,0 +1,1438 @@
 +/*
 + * SAGIT internal UFS device, following the UFSHCI 2.1 specification.
 + *
@@ -1640,16 +1640,44 @@ index 0000000..0e194ea
 +	return error;
 +}
 +
++/*
++ * 0287: the flush thread is the only writer of the log; if it ever stops, the
++ * cache shows nothing more while the system may still be running.  Keep it
++ * alive across write errors and leave a heartbeat in the ring (written
++ * directly, not through the console) so a stopped log can be told apart:
++ *   - heartbeat lines go on, console text does not: the console path is stuck
++ *   - heartbeat stops right after one last line: the thread blocked in the
++ *     lock or in a UFS command
++ *   - no heartbeat at all: the whole machine stopped between two flushes
++ */
++static uint64_t sagit_log_flush_errs;
++static uint64_t sagit_log_flush_lasterr;
++
 +static void
 +sagit_log_thread(__unused void *arg, __unused wait_result_t wr)
 +{
-+	uint64_t flushed = 0, seq = 0;
++	uint64_t flushed = 0, seq = 0, ticks = 0;
 +
 +	for (;;) {
 +		uint64_t total;
 +		int error;
 +
 +		(void)tsleep(&sagit_log_chan, PZERO, "sagitlog", hz);
++		ticks++;
++		if ((ticks & 7) == 0) {
++			char hb[128];
++			int n = snprintf(hb, sizeof(hb),
++			    "\nSAGIT HB: t=%llu seq=%llu total=%llu flushed=%llu errs=%llu lasterr=%llu\n",
++			    (unsigned long long)ticks, (unsigned long long)seq,
++			    (unsigned long long)os_atomic_load(&sagit_log_total, relaxed),
++			    (unsigned long long)flushed,
++			    (unsigned long long)sagit_log_flush_errs,
++			    (unsigned long long)sagit_log_flush_lasterr);
++
++			if (n > 0) {
++				sagit_log_append(hb, n);
++			}
++		}
 +		total = os_atomic_load(&sagit_log_total, relaxed);
 +		if (total == flushed) {
 +			continue;
@@ -1666,8 +1694,14 @@ index 0000000..0e194ea
 +		}
 +		lck_mtx_unlock(&sagit_ufs_lock);
 +		if (error) {
-+			printf("SAGIT LOG: cache write failed (%d), stopping\n", error);
-+			return;
++			sagit_log_flush_errs++;
++			sagit_log_flush_lasterr = (uint64_t)(unsigned int)error;
++			if (sagit_log_flush_errs <= 8) {
++				printf("SAGIT LOG: cache write failed (%d), retry %llu\n",
++				    error, (unsigned long long)sagit_log_flush_errs);
++			}
++			/* keep going: the next tick retries from `flushed` */
++			continue;
 +		}
 +		flushed = total;
 +	}
