@@ -801,10 +801,10 @@ index b9d65e4..ac5c302 100644
  _KUNCGetNotificationID
  _KUNCUserNotificationDisplayAlert
 diff --git a/iokit/conf/files.arm64 b/iokit/conf/files.arm64
-index f731d43..0346475 100644
+index f731d43..299aee0 100644
 --- a/iokit/conf/files.arm64
 +++ b/iokit/conf/files.arm64
-@@ -5,3 +5,27 @@ iokit/Kernel/IOPMrootDomain.cpp    					optional iokitcpp
+@@ -5,3 +5,28 @@ iokit/Kernel/IOPMrootDomain.cpp    					optional iokitcpp
  
  # SMP
  iokit/Kernel/arm/AppleARMSMP.cpp    					optional iokitcpp
@@ -815,6 +815,7 @@ index f731d43..0346475 100644
 +iokit/Kernel/arm/SagitUFSStorage.cpp                                optional iokitcpp
 +iokit/Kernel/arm/SweetCPU.cpp                                    optional iokitcpp
 +iokit/Kernel/arm/SweetKeyStore.cpp                               optional iokitcpp
++iokit/Kernel/arm/SagitWatchdog.cpp                               optional iokitcpp
 +iokit/Kernel/arm/SweetEntitlements.cpp                         optional iokitcpp
 +iokit/Kernel/arm/hid/SweetHID.cpp                                optional iokitcpp
 +iokit/Kernel/arm/hid/IOHIDEvent.cpp                              optional iokitcpp
