@@ -1164,10 +1164,10 @@ index 24ed326..17a6dc5 100644
  
  	(void)thread_interrupt_level(wsave);
 diff --git a/osfmk/kern/thread.c b/osfmk/kern/thread.c
-index 384ef23..44f555d 100644
+index 384ef23..4d00e4d 100644
 --- a/osfmk/kern/thread.c
 +++ b/osfmk/kern/thread.c
-@@ -1766,6 +1766,45 @@ main_thread_create_waiting(
+@@ -1766,6 +1766,64 @@ main_thread_create_waiting(
  	           kThreadWaitNone, TH_OPTION_MAINTHREAD, new_thread);
  }
  
@@ -1207,6 +1207,25 @@ index 384ef23..44f555d 100644
 +		printf("SAGIT %s: not in TH_WAIT (state 0x%x)\n", where,
 +		    thread->state);
 +	}
++}
++/*
++ * 0293: one line per thread for the plateau dump in bsd_init.c (which cannot
++ * see struct thread).  Read-only: no clear_wait, no resume.  wait_event /
++ * waitq tell what the thread is blocked on; state tells TH_WAIT/TH_RUN/...;
++ * reason is the AST that caused the block.
++ */
++void
++sagit_thread_probe_line(thread_t thread)
++{
++	if (thread == THREAD_NULL) {
++		return;
++	}
++	printf("SAGIT PT: th=%p tid=%llu state=0x%x susp=%d ev=0x%llx waitq=%p"
++	    " reason=%d wr=%d pri=%d\n",
++	    (void *)thread, (unsigned long long)thread->thread_id,
++	    (unsigned)thread->state, thread->suspend_count,
++	    (unsigned long long)thread->wait_event, (void *)thread->waitq,
++	    (int)thread->reason, (int)thread->wait_result, thread->sched_pri);
 +}
 +#endif /* SAGIT */
 +
