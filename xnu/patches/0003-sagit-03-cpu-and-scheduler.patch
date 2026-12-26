@@ -1164,7 +1164,7 @@ index 24ed326..17a6dc5 100644
  
  	(void)thread_interrupt_level(wsave);
 diff --git a/osfmk/kern/thread.c b/osfmk/kern/thread.c
-index 384ef23..4d00e4d 100644
+index 384ef23..d8ed41a 100644
 --- a/osfmk/kern/thread.c
 +++ b/osfmk/kern/thread.c
 @@ -1766,6 +1766,64 @@ main_thread_create_waiting(
@@ -1224,7 +1224,7 @@ index 384ef23..4d00e4d 100644
 +	    " reason=%d wr=%d pri=%d\n",
 +	    (void *)thread, (unsigned long long)thread->thread_id,
 +	    (unsigned)thread->state, thread->suspend_count,
-+	    (unsigned long long)thread->wait_event, (void *)thread->waitq,
++	    (unsigned long long)thread->wait_event, (void *)thread->waitq.wq_q,
 +	    (int)thread->reason, (int)thread->wait_result, thread->sched_pri);
 +}
 +#endif /* SAGIT */
