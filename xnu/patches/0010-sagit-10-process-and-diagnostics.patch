@@ -153,7 +153,7 @@ index c64e636..6fd3df9 100644
  			break;
  		case 3:
 diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
-index 4df41ba..3958749 100644
+index 4df41ba..54b1e7b 100644
 --- a/bsd/kern/bsd_init.c
 +++ b/bsd/kern/bsd_init.c
 @@ -148,6 +148,24 @@
@@ -1015,11 +1015,11 @@ index 4df41ba..3958749 100644
  
  	ipc_task_enable(get_threadtask(thread));
 +	printf("SAGIT CL U7: ipc_task_enable done\n");
-+
+ 
 +#if defined(SAGIT)
 +	{
 +		extern void sagit_thread_pin_to_boot(thread_t);
- 
++
 +		sagit_thread_pin_to_boot(thread);
 +	}
 +#endif
@@ -1052,7 +1052,7 @@ index 4df41ba..3958749 100644
  }
  
  static void
-@@ -1566,3 +2235,526 @@ netboot_root(void)
+@@ -1566,3 +2235,606 @@ netboot_root(void)
  	return 0;
  }
  #endif
@@ -1523,6 +1523,72 @@ index 4df41ba..3958749 100644
 +	return FALSE;
 +}
 +
++/*
++ * 0293: once nproc stops moving, dump the picture the probe cannot show in one
++ * line: every process (pid:p_stat:name) and, for the handful that decide the
++ * boot, every thread with its wait_event/waitq/state (sagit_thread_probe_line
++ * in osfmk/kern/thread.c -- bsd cannot see struct thread).  The dump runs at
++ * most three times per boot, on the second tick of a new plateau.
++ */
++static int sagit_probe_plateau_nproc = -1;
++static int sagit_probe_plateau_ticks;
++static int sagit_probe_dumped_nproc = -1;
++static int sagit_probe_dumps;
++
++extern void sagit_thread_probe_line(thread_t thread);
++
++static boolean_t
++sagit_probe_interesting(const char *name)
++{
++	static const char *const what[] = {
++		"datamigrator", "backboardd", "SpringBoard", "launchd",
++		"cfprefsd", "watchdogd", "keybagd"
++	};
++
++	for (unsigned int i = 0; i < sizeof(what) / sizeof(what[0]); i++) {
++		if (sagit_probe_name_has(name, what[i])) {
++			return TRUE;
++		}
++	}
++	return FALSE;
++}
++
++static void
++sagit_probe_dump_all(int tick, int nproc)
++{
++	static char names[6144];
++	size_t len = 0;
++	struct proc *p;
++	struct uthread *uth;
++
++	printf("SAGIT PD: plateau nproc=%d t=%d\n", nproc, tick);
++
++	len += (size_t)snprintf(names + len, sizeof(names) - len,
++	    "SAGIT PL:");
++	proc_list_lock();
++	for (p = allproc.lh_first; p != 0; p = p->p_list.le_next) {
++		if (len + 48 < sizeof(names)) {
++			len += (size_t)snprintf(names + len, sizeof(names) - len,
++			    " %d:%d:%s", proc_getpid(p), (int)p->p_stat,
++			    p->p_name);
++		}
++	}
++	proc_list_unlock();
++	printf("%s\n", names);
++
++	proc_list_lock();
++	for (p = allproc.lh_first; p != 0; p = p->p_list.le_next) {
++		if (!sagit_probe_interesting(p->p_name)) {
++			continue;
++		}
++		printf("SAGIT PT: %s pid=%d\n", p->p_name, proc_getpid(p));
++		TAILQ_FOREACH(uth, &p->p_uthlist, uu_list) {
++			sagit_thread_probe_line(get_machthread(uth));
++		}
++	}
++	proc_list_unlock();
++}
++
 +void
 +sagit_migration_probe(int tick)
 +{
@@ -1557,6 +1623,20 @@ index 4df41ba..3958749 100644
 +	}
 +	printf("SAGIT PROBE: scan t=%d nproc=%d sb=%d bb=%d mig=%s\n",
 +	    tick, nproc, nsb, nbb, mig);
++
++	/* 0293: plateau -> dump processes/threads (at most 3 dumps per boot) */
++	if (nproc == sagit_probe_plateau_nproc) {
++		sagit_probe_plateau_ticks++;
++	} else {
++		sagit_probe_plateau_nproc = nproc;
++		sagit_probe_plateau_ticks = 0;
++	}
++	if (sagit_probe_plateau_ticks >= 2 && sagit_probe_dumps < 3 &&
++	    sagit_probe_dumped_nproc != nproc) {
++		sagit_probe_dumped_nproc = nproc;
++		sagit_probe_dumps++;
++		sagit_probe_dump_all(tick, nproc);
++	}
 +
 +	/* 0290: tick 1 is the scan alone; the vnode lookups only start at tick 2,
 +	 * so the process picture is already on disk if a lookup is what hangs */
