@@ -30462,10 +30462,10 @@ index 0000000..403c96b
 +#endif /* SAGIT */
 diff --git a/iokit/Kernel/arm/SweetKeyStore.cpp b/iokit/Kernel/arm/SweetKeyStore.cpp
 new file mode 100644
-index 0000000..a237c0d
+index 0000000..f98da16
 --- /dev/null
 +++ b/iokit/Kernel/arm/SweetKeyStore.cpp
-@@ -0,0 +1,249 @@
+@@ -0,0 +1,253 @@
 +/*
 + * Built-in AppleKeyStore for sagit: a device without a passcode whose system
 + * keybag is always loaded and unlocked.
@@ -30525,7 +30525,9 @@ index 0000000..a237c0d
 +	kAKSGetDeviceState   = 17,
 +	kAKSAssertHold       = 26,
 +	kAKSAssertDrop       = 27,
++	kAKSGetExtDeviceState = 35,     /* aks_get_extended_device_state (0291) */
 +	kAKSUnloadSessionBags = 55,
++	kAKSAssertConsume    = 101,     /* aks_assert_consume (0291) */
 +	kAKSNotifyStateSet   = 102,
 +};
 +
@@ -30671,6 +30673,7 @@ index 0000000..a237c0d
 +	case kAKSLockBag:
 +	case kAKSAssertHold:
 +	case kAKSAssertDrop:
++	case kAKSAssertConsume:
 +	case kAKSUnloadSessionBags:
 +	case kAKSNotifyStateSet:
 +		args->scalarOutputCount = 0;
@@ -30692,6 +30695,7 @@ index 0000000..a237c0d
 +		args->scalarOutputCount = 1;
 +		break;
 +	case kAKSGetDeviceState:
++	case kAKSGetExtDeviceState:
 +		args->scalarOutputCount = 0;
 +		ret = sagit_aks_device_state(args);
 +		break;
