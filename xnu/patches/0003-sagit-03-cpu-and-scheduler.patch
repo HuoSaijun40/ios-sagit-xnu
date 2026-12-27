@@ -1164,10 +1164,10 @@ index 24ed326..17a6dc5 100644
  
  	(void)thread_interrupt_level(wsave);
 diff --git a/osfmk/kern/thread.c b/osfmk/kern/thread.c
-index 384ef23..44f555d 100644
+index 384ef23..8ac43bc 100644
 --- a/osfmk/kern/thread.c
 +++ b/osfmk/kern/thread.c
-@@ -1766,6 +1766,45 @@ main_thread_create_waiting(
+@@ -1766,6 +1766,87 @@ main_thread_create_waiting(
  	           kThreadWaitNone, TH_OPTION_MAINTHREAD, new_thread);
  }
  
@@ -1178,6 +1178,48 @@ index 384ef23..44f555d 100644
 + * cannot see struct thread (or TH_WAIT), so the work happens here.
 + */
 +extern kern_return_t thread_resume(thread_t thread);
++
++/* Read only approximate scheduler counters, never touch wait state or user
++ * memory. Task lock protects queue membership. Print only after dropping it. */
++void sagit_display_threads(task_t task, int tick, int pid, int detail);
++
++void
++sagit_display_threads(task_t task, int tick, int pid, int detail)
++{
++	struct {
++		uint64_t tid;
++		unsigned state, hint, sw, mach, unix_calls;
++	} sample[12];
++	unsigned n = 0, total, waiting = 0, runnable = 0;
++	thread_t th;
++	if (!task || !task_lock_try(task)) {
++		printf("D346 threads t=%d pid=%d skip=busy-or-gone\n", tick, pid);
++		return;
++	}
++	total = task->thread_count;
++	queue_iterate(&task->threads, th, thread_t, task_threads) {
++		unsigned state = th->state;
++		waiting += !!(state & TH_WAIT);
++		runnable += !!(state & TH_RUN);
++		if (n < (detail ? 12u : 1u)) {
++			sample[n].tid = th->thread_id;
++			sample[n].state = state;
++			sample[n].hint = (state & TH_WAIT) ? (unsigned)th->block_hint : 0;
++			sample[n].sw = th->c_switch;
++			sample[n].mach = th->syscalls_mach;
++			sample[n].unix_calls = th->syscalls_unix;
++			n++;
++		}
++	}
++	task_unlock(task);
++	printf("D346 threads t=%d pid=%d total=%u wait=%u run=%u sampled=%u\n",
++	    tick, pid, total, waiting, runnable, n);
++	for (unsigned i = 0; i < n; i++) {
++		printf("D346 pid=%d i=%u tid=%llu st=%x hint=%x sw=%u mach=%u bsd=%u\n",
++		    pid, i, (unsigned long long)sample[i].tid, sample[i].state,
++		    sample[i].hint, sample[i].sw, sample[i].mach, sample[i].unix_calls);
++	}
++}
 +
 +void
 +sagit_thread_report(thread_t thread, const char *where)

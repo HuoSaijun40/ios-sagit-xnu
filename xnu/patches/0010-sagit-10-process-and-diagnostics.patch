@@ -153,7 +153,7 @@ index c64e636..6fd3df9 100644
  			break;
  		case 3:
 diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
-index 4df41ba..72a316f 100644
+index 4df41ba..3974f76 100644
 --- a/bsd/kern/bsd_init.c
 +++ b/bsd/kern/bsd_init.c
 @@ -148,6 +148,24 @@
@@ -1015,11 +1015,11 @@ index 4df41ba..72a316f 100644
  
  	ipc_task_enable(get_threadtask(thread));
 +	printf("SAGIT CL U7: ipc_task_enable done\n");
- 
++
 +#if defined(SAGIT)
 +	{
 +		extern void sagit_thread_pin_to_boot(thread_t);
-+
+ 
 +		sagit_thread_pin_to_boot(thread);
 +	}
 +#endif
@@ -1052,7 +1052,7 @@ index 4df41ba..72a316f 100644
  }
  
  static void
-@@ -1566,3 +2235,523 @@ netboot_root(void)
+@@ -1566,3 +2235,558 @@ netboot_root(void)
  	return 0;
  }
  #endif
@@ -1523,11 +1523,30 @@ index 4df41ba..72a316f 100644
 +	return FALSE;
 +}
 +
++/* Copy PIDs under proc_list_lock, then reacquire a live process reference
++ * outside it. Do not inspect another task's registers or suspend its threads. */
++static void
++sagit_display_sample(int pid, const char *name, int tick, int detail)
++{
++	extern void sagit_display_threads(task_t, int, int, int);
++	if (pid <= 0) {
++		return;
++	}
++	proc_t p = proc_find(pid);
++	if (p) {
++		if (!strcmp(p->p_name, name)) {
++			sagit_display_threads(proc_task(p), tick, pid, detail);
++		}
++		proc_rele(p);
++	}
++}
++
 +void
 +sagit_migration_probe(int tick)
 +{
 +	struct proc *p;
 +	int nproc = 0, nsb = 0, nbb = 0;
++	int bbpid = 0, sbpid = 0;
 +	char mig[96];
 +	size_t miglen = 0;
 +	int sent, migpl, dmpl, bh;
@@ -1538,8 +1557,10 @@ index 4df41ba..72a316f 100644
 +		nproc++;
 +		if (strcmp(p->p_name, "SpringBoard") == 0) {
 +			nsb++;
++			sbpid = proc_getpid(p);
 +		} else if (strcmp(p->p_name, "backboardd") == 0) {
 +			nbb++;
++			bbpid = proc_getpid(p);
 +		} else if (sagit_probe_name_has(p->p_name, "migrat")) {
 +			if (miglen < sizeof(mig) - 40) {
 +				miglen += (size_t)snprintf(mig + miglen,
@@ -1554,6 +1575,20 @@ index 4df41ba..72a316f 100644
 +	}
 +	printf("SAGIT PROBE: scan t=%d nproc=%d sb=%d bb=%d mig=%s\n",
 +	    tick, nproc, nsb, nbb, mig);
++
++	/* Frequent while starting, then once per minute. Keep the original
++	 * first scan free of per-task lookups. */
++	if (tick <= 12 || !(tick % 12)) {
++		extern void sagit_display_report(int, int, int);
++		extern void sagit_frame_report(void);
++		sagit_display_report(tick, bbpid, sbpid);
++		sagit_frame_report();
++		if (tick > 1) {
++			int detail = tick == 2 || tick == 4 || tick == 8 || tick == 12;
++			sagit_display_sample(bbpid, "backboardd", tick, detail);
++			sagit_display_sample(sbpid, "SpringBoard", tick, tick == 4);
++		}
++	}
 +
 +	/* 0290: tick 1 is the scan alone; the vnode lookups only start at tick 2,
 +	 * so the process picture is already on disk if a lookup is what hangs */
@@ -2720,3 +2755,59 @@ index e5b23f2..54fcf5b 100644
  /**
   * Attempt to reserve space for a number of characters in the console ring
   * buffer. Space in the ring buffer must be reserved before new characters can
+diff --git a/bsd/kern/proc_info.c b/bsd/kern/proc_info.c
+index 82607ee..2b72454 100644
+--- a/bsd/kern/proc_info.c
++++ b/bsd/kern/proc_info.c
+@@ -3156,6 +3156,13 @@ proc_setcontrol(int pid, int flavor, uint64_t arg, user_addr_t buffer, uint32_t
+ 
+ 		if (!error) {
+ 			bsd_setthreadname(ut, name_buf);
++#if defined(SAGIT) || defined(ARM64_BOARD_CONFIG_SAGIT)
++			if (!strcmp(name_buf, "com.apple.coreanimation.render-server")) {
++				extern void sagit_display_render(void);
++				sagit_display_render();
++			}
++#endif
++
+ 		}
+ 	}
+ 	break;
+diff --git a/osfmk/ipc/mach_msg.c b/osfmk/ipc/mach_msg.c
+index 9771464..2fe7809 100644
+--- a/osfmk/ipc/mach_msg.c
++++ b/osfmk/ipc/mach_msg.c
+@@ -851,7 +851,33 @@ mach_msg_trap_send(
+ 		return mr;
+ 	}
+ 
++#if defined(SAGIT) || defined(ARM64_BOARD_CONFIG_SAGIT)
++	/* iOS 16.5 CASGetDisplays. Only inspect validated message metadata.
++	 * The send result does not mean the caller consumed the reply. */
++	bool dq = user_header.msgh_id == 40231 && msg_send_size == 36 && desc_count == 0;
++	bool dr = user_header.msgh_id == 40331 &&
++	    ((msg_send_size == 56 && desc_count == 1) ||
++	    (msg_send_size == 36 && desc_count == 0));
++	unsigned dbytes = 0;
++	if (__improbable(dr && desc_count == 1)) {
++		mach_msg_header_t *hdr = ikm_header(kmsg);
++		mach_msg_body_t *body = (mach_msg_body_t *)(hdr + 1);
++		if ((hdr->msgh_bits & MACH_MSGH_BITS_COMPLEX) && body->msgh_descriptor_count == 1) {
++			mach_msg_descriptor_t *dsc = (mach_msg_descriptor_t *)(body + 1);
++			if (dsc->type.type == MACH_MSG_OOL_DESCRIPTOR) {
++				dbytes = dsc->out_of_line.size;
++			}
++		}
++	}
++#endif
+ 	mr = ipc_kmsg_send(kmsg, option64, msg_timeout);
++#if defined(SAGIT) || defined(ARM64_BOARD_CONFIG_SAGIT)
++	if (__improbable(dq || dr)) {
++		extern void sagit_display_cas(unsigned, unsigned, unsigned);
++		sagit_display_cas(dr, dbytes, (unsigned)mr);
++	}
++#endif
++
+ 
+ 	if (mr != MACH_MSG_SUCCESS) {
+ 		/* we still have the kmsg */
