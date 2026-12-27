@@ -29593,13 +29593,13 @@ index 0000000..e1b85ed
 +#endif /* SAGIT */
 diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
 new file mode 100644
-index 0000000..403c96b
+index 0000000..fd0cb0b
 --- /dev/null
 +++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
-@@ -0,0 +1,863 @@
+@@ -0,0 +1,925 @@
 +/*
-+ * Built-in IOMobileFramebuffer for SWEET: the ABL's continuous-splash
-+ * framebuffer (1080x2400 a8r8g8b8 in RAM, the panel scans it out by
++ * Built-in IOMobileFramebuffer for SAGIT: the ABL's continuous-splash
++ * framebuffer (1080x1920 a8r8g8b8 in RAM, the panel scans it out by
 + * itself) as the main display, driven by CoreAnimation's CPU renderer.
 + *
 + * IOMobileFramebuffer.framework (iOS 16.7) counts /arm-io children with
@@ -29619,7 +29619,7 @@ index 0000000..403c96b
 + * Everything else is accepted and logged once.
 + *
 + * SwapEnd copies the enabled layers' surfaces into the panel memory (no
-+ * scaling, CPU copy). Vsync (notification type 5) is a 60 Hz timer that
++ * scaling, CPU copy). Vsync (notification type 5) uses a 60 Hz worker that
 + * sends (count, mach_absolute_time, 0) as 32-bit halves to clients that
 + * enabled it, through the port they registered (IOConnectSetNotificationPort).
 + *
@@ -29641,6 +29641,7 @@ index 0000000..403c96b
 +#include <IOKit/system.h>
 +#include <pexpert/pexpert.h>
 +#include <kern/clock.h>
++#include <kern/thread.h>
 +#include <sys/proc.h>
 +#include <sys/systm.h>
 +
@@ -29678,7 +29679,7 @@ index 0000000..403c96b
 +#define SWEET_FB_LAYERS                 4
 +#define SWEET_FB_NOTIFY_TYPES           8
 +#define SWEET_FB_NOTIFY_VSYNC           5
-+#define SWEET_FB_VSYNC_US               16667
++#define SWEET_FB_VSYNC_NS               (1000000000ULL / 60)
 +#define SWEET_FB_DOT_PITCH              458     /* ppi, as the iPhone X panel */
 +/*
 + * The userland only carries layout data for real iPhone screens, and this is
@@ -29736,14 +29737,16 @@ index 0000000..403c96b
 +	OSDeclareDefaultStructors(AppleCLCD);
 +
 +	IOWorkLoop         *fWorkLoop;
-+	IOTimerEventSource *fVsync;
++	bool                fVsyncRunning;      /* protected by fLock */
 +	IOTimerEventSource *fReport;
 +	static void reportFired(OSObject *owner, IOTimerEventSource *sender);
 +	IOTimerEventSource *fLate;      /* re-prints the bring-up summary later */
 +	uint32_t            fLateCount;
 +	uint64_t            fVsyncCount;
 +
-+	static void vsyncFired(OSObject *owner, IOTimerEventSource *sender);
++	static void vsyncThread(void *arg, wait_result_t result);
++	bool hasVsyncClientLocked() const;
++	uint64_t vsyncCount();
 +	static void lateFired(OSObject *owner, IOTimerEventSource *sender);
 +
 +public:
@@ -29765,6 +29768,7 @@ index 0000000..403c96b
 +	    OSDictionary *properties, IOUserClient **handler) APPLE_KEXT_OVERRIDE;
 +	void addClient(IOMobileFramebufferUserClient *client);
 +	void removeClient(IOMobileFramebufferUserClient *client);
++	IOReturn startVsyncLocked();
 +	void swap(const uint8_t *rec);
 +};
 +
@@ -29865,12 +29869,7 @@ index 0000000..403c96b
 +	fClients = OSArray::withCapacity(4);
 +	fSurface = sweet_surface_create_physical(fPhys, fWidth, fHeight, fRowBytes, SWEET_FB_FORMAT_BGRA);
 +	fPixels = fSurface != NULL ? fSurface->kernelAddress() : 0;
-+	/*
-+	 * Take the platform's work loop when there is one: it is already running.
-+	 * A loop made with IOWorkLoop::workLoop() never got a thread on this
-+	 * kernel -- no vsync tick, no report, nothing -- while swaps (driven from
-+	 * the user client path) kept working, which is what hid it.
-+	 */
++	/* Only the diagnostic timers use the work loop. */
 +	IOWorkLoop *sharedLoop = getWorkLoop();
 +
 +	fWorkLoop = sharedLoop;
@@ -29883,19 +29882,8 @@ index 0000000..403c96b
 +		return false;
 +	}
 +	printf("SWEET FB: work loop %s\n", sharedLoop ? "platform" : "private");
-+	fVsync = IOTimerEventSource::timerEventSource(this, &AppleCLCD::vsyncFired);
-+	if (fVsync == NULL || fWorkLoop->addEventSource(fVsync) != kIOReturnSuccess) {
-+		printf("SWEET FB: no vsync timer\n");
-+		return false;
-+	}
-+	fVsync->setTimeoutUS(SWEET_FB_VSYNC_US);
-+
-+	/*
-+	 * The report timer goes on this work loop, not a fresh one made in the
-+	 * platform expert's start(): that runs before IOKit's threads are up, and
-+	 * a timer armed there never fired (v229 printed no FBSTATE at all).  This
-+	 * loop is the one that already drives the vsync timer.
-+	 */
++	fVsyncRunning = false;
++	fVsyncCount = 0;
 +	fReport = IOTimerEventSource::timerEventSource(this,
 +	    &AppleCLCD::reportFired);
 +	if (fReport != NULL && fWorkLoop->addEventSource(fReport) == kIOReturnSuccess) {
@@ -29966,7 +29954,7 @@ index 0000000..403c96b
 +		if (refresh != NULL) {
 +			UInt64 ticks = 0;
 +
-+			nanoseconds_to_absolutetime(1000000000ULL / 60, &ticks);
++			nanoseconds_to_absolutetime(SWEET_FB_VSYNC_NS, &ticks);
 +			sweet_set_prop_number(refresh, "displayMinRefreshInterval",
 +			    (1ULL << 32) / 60, 32);
 +			sweet_set_prop_number(refresh, "displayMinRefreshIntervalMachTime",
@@ -29982,7 +29970,7 @@ index 0000000..403c96b
 +		}
 +	}
 +
-+	registerService();
++	/* sagit_fb_attach_nub publishes the fully started service synchronously. */
 +	printf("SWEET FB: AppleCLCD %ux%u stride %u at 0x%llx, default surface %u\n",
 +	    fWidth, fHeight, fRowBytes, fPhys, fSurface->id);
 +
@@ -30027,7 +30015,7 @@ index 0000000..403c96b
 +	    "presented as %ux%u, vsyncs %llu\n",
 +	    fb->fWidth, fb->fHeight, fb->fRowBytes, (long long)fb->fPhys,
 +	    fb->fSurface ? fb->fSurface->id : 0, fb->fLogicalW, fb->fLogicalH,
-+	    fb->fVsyncCount);
++	    fb->vsyncCount());
 +
 +	/*
 +	 * Once is never enough on a console that keeps scrolling: repeat a few
@@ -30049,33 +30037,93 @@ index 0000000..403c96b
 +
 +	printf("SAGIT FBSTATE: %d dt=%d str=%d nub=%d open=%d sel=%d vsync=%llu\n",
 +	    sagit_fb_state, sagit_fb_dt_displays, sagit_fb_dtstr,
-+	    sagit_fb_nub, sagit_fb_opens, sagit_fb_sels, fb->fVsyncCount);
++	    sagit_fb_nub, sagit_fb_opens, sagit_fb_sels, fb->vsyncCount());
 +	sender->setTimeoutMS(2000);
 +}
 +
-+void
-+AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
++uint64_t
++AppleCLCD::vsyncCount()
 +{
-+	AppleCLCD *fb = (AppleCLCD *)owner;
-+	uint64_t now = mach_absolute_time();
-+	uint64_t count = ++fb->fVsyncCount;
-+	uint64_t values[6] = {
-+		(uint32_t)count, (uint32_t)(count >> 32),
-+		(uint32_t)now, (uint32_t)(now >> 32),
-+		0, 0,
-+	};
++	IOLockLock(fLock);
++	uint64_t count = fVsyncCount;
++	IOLockUnlock(fLock);
++	return count;
++}
++
++bool
++AppleCLCD::hasVsyncClientLocked() const
++{
++	for (unsigned int i = 0; i < fClients->getCount(); i++) {
++		IOMobileFramebufferUserClient *client =
++		    (IOMobileFramebufferUserClient *)fClients->getObject(i);
++		if (client->fPort != MACH_PORT_NULL && client->fFunc[SWEET_FB_NOTIFY_VSYNC]) {
++			return true;
++		}
++	}
++	return false;
++}
++
++/* Either the notification port or selector 72 can arrive first. */
++IOReturn
++AppleCLCD::startVsyncLocked()
++{
++	if (fVsyncRunning || !hasVsyncClientLocked()) {
++		return kIOReturnSuccess;
++	}
++	thread_t thread;
++	retain();
++	if (kernel_thread_start(&AppleCLCD::vsyncThread, this, &thread) != KERN_SUCCESS) {
++		release();
++		return kIOReturnNoResources;
++	}
++	fVsyncRunning = true;
++	thread_deallocate(thread);
++	return kIOReturnSuccess;
++}
++
++/* No dependence on the work loop or thread calls armed during platform startup. */
++void
++AppleCLCD::vsyncThread(void *arg, __unused wait_result_t result)
++{
++	AppleCLCD *fb = (AppleCLCD *)arg;
++	uint64_t interval;
++	nanoseconds_to_absolutetime(SWEET_FB_VSYNC_NS, &interval);
++	uint64_t deadline = mach_absolute_time() + interval;
 +
 +	IOLockLock(fb->fLock);
-+	for (unsigned int i = 0; i < fb->fClients->getCount(); i++) {
-+		IOMobileFramebufferUserClient *client =
-+		    (IOMobileFramebufferUserClient *)fb->fClients->getObject(i);
-+		client->notify(SWEET_FB_NOTIFY_VSYNC, values, 6);
++	while (fb->hasVsyncClientLocked()) {
++		uint64_t now = mach_absolute_time();
++		if (now < deadline) {
++			/* Releases fLock while waiting. Recheck clients after every wake. */
++			IOLockSleepDeadline(fb->fLock, &fb->fVsyncRunning, deadline, THREAD_UNINT);
++			continue;
++		}
++		uint64_t count = ++fb->fVsyncCount;
++		uint64_t values[6] = {
++			(uint32_t)count, (uint32_t)(count >> 32),
++			(uint32_t)now, (uint32_t)(now >> 32), 0, 0,
++		};
++		for (unsigned int i = 0; i < fb->fClients->getCount(); i++) {
++			IOMobileFramebufferUserClient *client =
++			    (IOMobileFramebufferUserClient *)fb->fClients->getObject(i);
++			client->notify(SWEET_FB_NOTIFY_VSYNC, values, 6);
++		}
++		IOLockUnlock(fb->fLock);
++		if (count == 1 || (count % 120) == 0) {
++			printf("SWEET FB: vsync %llu\n", count);
++		}
++		/* Skip missed periods after a stall instead of sending a burst. */
++		deadline += interval;
++		now = mach_absolute_time();
++		if (deadline <= now) {
++			deadline = now + interval;
++		}
++		IOLockLock(fb->fLock);
 +	}
++	fb->fVsyncRunning = false;
 +	IOLockUnlock(fb->fLock);
-+	if (count == 1 || (count % 120) == 0) {
-+		printf("SWEET FB: vsync %llu\n", count);
-+	}
-+	sender->setTimeoutUS(SWEET_FB_VSYNC_US);
++	fb->release();
++	(void)thread_terminate(current_thread());
 +}
 +
 +void
@@ -30288,6 +30336,12 @@ index 0000000..403c96b
 +	IOLockLock(fFB->fLock);
 +	old = fPort;
 +	fPort = port;
++	IOReturn ret = fFB->startVsyncLocked();
++	if (ret != kIOReturnSuccess) {
++		fPort = old;
++		IOLockUnlock(fFB->fLock);
++		return ret;
++	}
 +	IOLockUnlock(fFB->fLock);
 +	if (old != MACH_PORT_NULL) {
 +		releaseNotificationPort(old);
@@ -30365,8 +30419,16 @@ index 0000000..403c96b
 +		if (args->scalarInputCount >= 3 && args->scalarInput[2] < SWEET_FB_NOTIFY_TYPES) {
 +			uint32_t type = (uint32_t)args->scalarInput[2];
 +			IOLockLock(fFB->fLock);
++			io_user_reference_t oldFunc = fFunc[type], oldRefcon = fRefcon[type];
 +			fFunc[type] = args->scalarInput[0];
 +			fRefcon[type] = args->scalarInput[1];
++			if (type == SWEET_FB_NOTIFY_VSYNC) {
++				ret = fFB->startVsyncLocked();
++				if (ret != kIOReturnSuccess) {
++					fFunc[type] = oldFunc;
++					fRefcon[type] = oldRefcon;
++				}
++			}
 +			IOLockUnlock(fFB->fLock);
 +			char name[32];
 +			proc_selfname(name, sizeof(name));
@@ -30725,12 +30787,12 @@ index 0000000..203bb1c
 +#endif /* SAGIT */
 diff --git a/iokit/Kernel/arm/SweetPlatformExpert.cpp b/iokit/Kernel/arm/SweetPlatformExpert.cpp
 new file mode 100644
-index 0000000..7066142
+index 0000000..0747f38
 --- /dev/null
 +++ b/iokit/Kernel/arm/SweetPlatformExpert.cpp
-@@ -0,0 +1,226 @@
+@@ -0,0 +1,182 @@
 +/*
-+ * Minimal device-tree platform expert for Redmi Note 10 Pro (sagit).
++ * Minimal device-tree platform expert for Xiaomi Mi 6 (sagit).
 + * Uses XNU's normal platform, power-domain and nub initialization. Hardware
 + * interrupt and power-management services are supplied by separate drivers.
 + */
@@ -30808,14 +30870,14 @@ index 0000000..7066142
 +/*
 + * "display-subsystem" arrives from the device tree as OSData (that is how
 + * createNubs() reads it), but once the value has been republished as an
-+ * OSSymbol -- see below -- the same key holds a string.  Accept both, or the
++ * OSString -- see below -- the same key holds a string.  Accept both, or the
 + * attach loop stops finding the display after the rewrite.
 + */
 +static bool
 +sagit_is_display(OSObject *obj)
 +{
 +	OSData   *data = OSDynamicCast(OSData, obj);
-+	OSSymbol *sym = OSDynamicCast(OSSymbol, obj);
++	OSString *sym = OSDynamicCast(OSString, obj);
 +	const char *s = NULL;
 +
 +	if (data != NULL) {
@@ -30845,94 +30907,50 @@ index 0000000..7066142
 +	createNubs(this, IODTFindMatchingEntries(root, kIODTExclusive, excludeList()));
 +
 +	/*
-+	 * Nothing publishes the /arm-io children (no AppleARMIO driver here), so
-+	 * do it from the platform expert: the display lives there and AppleCLCD
-+	 * matches it by IONameMatch.  The GIC is driven by the platform code and
-+	 * gets no nub.
++	 * createNub transfers the entry's DT links, so never create a second
++	 * provider from the old entry. IODTFindMatchingEntries snapshots the
++	 * children before we replace them. The GIC has no platform nub.
 +	 */
 +	IORegistryEntry *armio = root->childFromPath("arm-io", gIODTPlane);
-+
 +	sagit_fb_state = (armio == NULL) ? 1 : 2;
-+	if (armio != NULL) {
-+		/*
-+		 * Say which children exist.  IONameMatch compares the nub's registry
-+		 * name, so the name the display driver has to match is whatever this
-+		 * prints -- not the compatible string.
-+		 */
-+		IORegistryEntry *dispEntry = NULL;
-+		OSIterator *kids = IODTFindMatchingEntries(armio, kIODTExclusive,
-+		    "('gic')");
-+
-+		if (kids != NULL) {
-+			IORegistryEntry *kid;
-+
-+			while ((kid = (IORegistryEntry *)kids->getNextObject()) != NULL) {
-+				printf("SAGIT DT: arm-io child %s\n", kid->getName());
-+				/*
-+				 * Counted here, while arm-io is still in hand: the same count
-+				 * taken from the framebuffer timer started at
-+				 * getRegistryRoot(), which is not the device-tree root, and
-+				 * always came back zero.
-+				 */
-+				if (sagit_is_display(kid->getProperty("device_type"))) {
-+					sagit_fb_dt_displays++;
-+					if (dispEntry == NULL) {
-+						dispEntry = kid;
-+						dispEntry->retain();
-+					}
++	if (armio == NULL) {
++		return;
++	}
++	OSIterator *kids = IODTFindMatchingEntries(armio, kIODTExclusive, "('gic')");
++	if (kids != NULL) {
++		IORegistryEntry *kid;
++		while ((kid = (IORegistryEntry *)kids->getNextObject()) != NULL) {
++			printf("SAGIT DT: arm-io child %s\n", kid->getName());
++			bool display = sagit_is_display(kid->getProperty("device_type"));
++			if (display) {
++				sagit_fb_dt_displays++;
++			}
++			IOService *nub = createNub(kid);
++			if (nub == NULL || !nub->attach(this)) {
++				printf("SAGIT DT: failed to publish %s\n", kid->getName());
++				OSSafeReleaseNULL(nub);
++				continue;
++			}
++			if (display) {
++				/* Keep the native device-tree data unless explicitly requested. */
++				int dtstr = 0;
++				PE_parse_boot_argn("sagitdtstr", &dtstr, sizeof(dtstr));
++				if (dtstr && nub->setProperty("device_type", "display-subsystem")) {
++					sagit_fb_dtstr++;
++					printf("SAGIT DT: %s device_type is now a string\n", nub->getName());
 +				}
 +			}
-+			kids->release();
-+		}
-+		createNubs(this, IODTFindMatchingEntries(armio, kIODTExclusive, "('gic')"));
-+
-+		/*
-+		 * Publish device_type as a string on the very entry the framework
-+		 * counts.  0178 re-iterated arm-io's device-tree children to find it,
-+		 * and never printed its line, so the rewrite very likely did nothing:
-+		 * we already hold the entry, so set the property on it directly.
-+		 *
-+		 * createNubs() above has already copied the OSData form into the nubs
-+		 * it made, so doing this afterwards cannot upset it.
-+		 */
-+		if (dispEntry != NULL) {
-+			int dtstr = 1;          /* sagitdtstr=0 keeps the OSData form */
-+
-+			PE_parse_boot_argn("sagitdtstr", &dtstr, sizeof(dtstr));
-+			if (dtstr) {
-+				dispEntry->setProperty("device_type",
-+				    OSSymbol::withCStringNoCopy("display-subsystem"));
-+				sagit_fb_dtstr++;
-+				printf("SAGIT DT: %s device_type is now a string\n",
-+				    dispEntry->getName());
-+			}
-+		}
-+
-+		/*
-+		 * Attach the display to a nub made from the very entry we just
-+		 * matched, instead of looking for it among our service children:
-+		 * that scan came back empty (SAGIT FBSTATE: 2) even with both
-+		 * property forms accepted, so the nub it was looking for was not
-+		 * there to begin with.  Creating it here cannot miss.
-+		 */
-+		if (dispEntry != NULL) {
-+			IOService *nub = createNub(dispEntry);
-+
-+			if (nub != NULL) {
++			nub->registerService();
++			if (display && !sagit_fb_nub) {
 +				sagit_fb_nub = 1;
-+				nub->attach(this);
-+				nub->registerService();
 +				printf("SAGIT DT: display nub %s\n", nub->getName());
 +				sagit_fb_attach_nub(nub);
-+				nub->release();
-+			} else {
-+				printf("SAGIT DT: createNub failed for %s\n",
-+				    dispEntry->getName());
 +			}
-+			dispEntry->release();
++			nub->release();
 +		}
-+		armio->release();
++		kids->release();
 +	}
++	armio->release();
 +}
 +
 +bool
