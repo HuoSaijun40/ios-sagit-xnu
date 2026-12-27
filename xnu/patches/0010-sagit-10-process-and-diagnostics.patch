@@ -3162,10 +3162,10 @@ index 849316c..9a8a6a7 100644
  	           uap->eventlist, uap->nevents, flags, kectx, retval);
  }
 diff --git a/osfmk/kern/sync_sema.c b/osfmk/kern/sync_sema.c
-index 585f0d0..995146f 100644
+index 585f0d0..7d08578 100644
 --- a/osfmk/kern/sync_sema.c
 +++ b/osfmk/kern/sync_sema.c
-@@ -57,6 +57,167 @@
+@@ -57,6 +57,168 @@
  #include <kern/zalloc.h>
  #include <kern/mach_param.h>
  
@@ -3175,8 +3175,9 @@ index 585f0d0..995146f 100644
 +#include <arm/cpu_data.h>
 +#include <machine/machine_routines.h>
 +#include <vm/vm_shared_region.h>
-+#include <sys/proc.h>
-+#include <libkern/libkern.h>
++/* Keep BSD type definitions out of the Mach build. */
++extern int proc_selfpid(void);
++extern void proc_selfname(char *, int);
 +
 +/* 0300: diagnostic-only snapshots at user trap entry, never under a waitq
 + * lock. Strip the shared cache slide here. Don't export absolute pointers,
@@ -3333,7 +3334,7 @@ index 585f0d0..995146f 100644
  static const uint8_t semaphore_event;
  #define SEMAPHORE_EVENT CAST_EVENT64_T(&semaphore_event)
  
-@@ -533,9 +694,22 @@ semaphore_signal_internal_trap(mach_port_name_t sema_name)
+@@ -533,9 +695,22 @@ semaphore_signal_internal_trap(mach_port_name_t sema_name)
  
  	kr = port_name_to_semaphore(sema_name, &semaphore);
  	if (kr == KERN_SUCCESS) {
@@ -3356,7 +3357,7 @@ index 585f0d0..995146f 100644
  		semaphore_dereference(semaphore);
  		if (kr == KERN_NOT_WAITING) {
  			kr = KERN_SUCCESS;
-@@ -644,6 +818,9 @@ semaphore_wait_continue(void *arg __unused, wait_result_t wr)
+@@ -644,6 +819,9 @@ semaphore_wait_continue(void *arg __unused, wait_result_t wr)
  
  	assert(self->handoff_thread == THREAD_NULL);
  	assert(caller_cont != NULL);
@@ -3366,7 +3367,7 @@ index 585f0d0..995146f 100644
  	(*caller_cont)(semaphore_convert_wait_result(wr));
  }
  
-@@ -769,6 +946,12 @@ semaphore_wait_internal(
+@@ -769,6 +947,12 @@ semaphore_wait_internal(
  		self->sth_waitsemaphore = wait_semaphore;
  		self->sth_signalsemaphore = signal_semaphore;
  
@@ -3379,7 +3380,7 @@ index 585f0d0..995146f 100644
  		thread_handoff_parameter(handoff_thread, semaphore_wait_continue,
  		    NULL, handoff_option);
  	} else {
-@@ -847,10 +1030,16 @@ semaphore_wait_trap_internal(
+@@ -847,10 +1031,16 @@ semaphore_wait_trap_internal(
  
  	kr = port_name_to_semaphore(name, &semaphore);
  	if (kr == KERN_SUCCESS) {
