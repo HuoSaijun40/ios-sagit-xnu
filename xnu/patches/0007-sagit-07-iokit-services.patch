@@ -30975,10 +30975,10 @@ index 0000000..0747f38
 +#endif /* SAGIT */
 diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
 new file mode 100644
-index 0000000..2748b60
+index 0000000..4388669
 --- /dev/null
 +++ b/iokit/Kernel/arm/SweetSurface.cpp
-@@ -0,0 +1,895 @@
+@@ -0,0 +1,896 @@
 +/*
 + * Built-in IOSurface for SWEET.
 + *
@@ -31521,6 +31521,7 @@ index 0000000..2748b60
 +			raced->count++;
 +		}
 +		IOLockUnlock(fLock);
++		/* ref->release below drops the caller's temporary surface user. */
 +		ref->release();
 +		*refOut = raced;
 +		return kIOReturnSuccess;

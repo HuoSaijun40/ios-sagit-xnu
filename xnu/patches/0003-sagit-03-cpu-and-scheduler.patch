@@ -1,9 +1,9 @@
 diff --git a/iokit/Kernel/arm/SweetCPU.cpp b/iokit/Kernel/arm/SweetCPU.cpp
 new file mode 100644
-index 0000000..c397805
+index 0000000..8be1171
 --- /dev/null
 +++ b/iokit/Kernel/arm/SweetCPU.cpp
-@@ -0,0 +1,474 @@
+@@ -0,0 +1,487 @@
 +/* SAGIT PSCI bring-up and Group 1 IPIs via the legacy IOCPU interface. */
 +#include <pexpert/arm64/board_config.h>
 +
@@ -107,6 +107,19 @@ index 0000000..c397805
 +		st->step = 5;
 +		st->start_rc = rc;
 +		IOLog("SAGIT CPU: cpu %u processor_start -> %d\n", i, rc);
++		if (rc == KERN_SUCCESS) {
++			uint64_t deadline;
++			uint32_t bit = 1U << i;
++			nanoseconds_to_deadline(NSEC_PER_SEC, &deadline);
++			while (!(__atomic_load_n(&sagit_ipi_seen, __ATOMIC_ACQUIRE) & bit)) {
++				if (mach_absolute_time() > deadline) {
++					IOLog("SAGIT CPU: SGI%u not observed on cpu %u\n",
++					    (unsigned)SAGIT_IPI_SGI, i);
++					break;
++				}
++				IOSleep(1);
++			}
++		}
 +	}
 +}
 +
