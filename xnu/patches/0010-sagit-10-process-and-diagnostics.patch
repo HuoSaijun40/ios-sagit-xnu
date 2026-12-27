@@ -153,7 +153,7 @@ index c64e636..6fd3df9 100644
  			break;
  		case 3:
 diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
-index 4df41ba..4661da4 100644
+index 4df41ba..2504b50 100644
 --- a/bsd/kern/bsd_init.c
 +++ b/bsd/kern/bsd_init.c
 @@ -148,6 +148,24 @@
@@ -1015,11 +1015,11 @@ index 4df41ba..4661da4 100644
  
  	ipc_task_enable(get_threadtask(thread));
 +	printf("SAGIT CL U7: ipc_task_enable done\n");
- 
++
 +#if defined(SAGIT)
 +	{
 +		extern void sagit_thread_pin_to_boot(thread_t);
-+
+ 
 +		sagit_thread_pin_to_boot(thread);
 +	}
 +#endif
@@ -1052,7 +1052,7 @@ index 4df41ba..4661da4 100644
  }
  
  static void
-@@ -1566,3 +2235,562 @@ netboot_root(void)
+@@ -1566,3 +2235,571 @@ netboot_root(void)
  	return 0;
  }
  #endif
@@ -1546,7 +1546,7 @@ index 4df41ba..4661da4 100644
 +{
 +	struct proc *p;
 +	int nproc = 0, nsb = 0, nbb = 0;
-+	int bbpid = 0, sbpid = 0;
++	int bbpid = 0, sbpid = 0, dmpid = 0;
 +	char mig[96];
 +	size_t miglen = 0;
 +	int sent, migpl, dmpl, bh;
@@ -1562,6 +1562,9 @@ index 4df41ba..4661da4 100644
 +			nbb++;
 +			bbpid = proc_getpid(p);
 +		} else if (sagit_probe_name_has(p->p_name, "migrat")) {
++			if (!strcmp(p->p_name, "com.apple.datamigrator")) {
++				dmpid = proc_getpid(p);
++			}
 +			if (miglen < sizeof(mig) - 40) {
 +				miglen += (size_t)snprintf(mig + miglen,
 +				    sizeof(mig) - miglen, "%s%s:%d",
@@ -1585,12 +1588,18 @@ index 4df41ba..4661da4 100644
 +#if defined(SAGIT)
 +		extern void sagit_hid_report(int, int);
 +		sagit_hid_report(tick, bbpid);
++		extern void sagit_ui_report(int);
++		sagit_ui_report(tick);
 +#endif
 +		sagit_frame_report();
 +		if (tick > 1) {
 +			int detail = tick == 2 || tick == 4 || tick == 8 || tick == 12;
 +			sagit_display_sample(bbpid, "backboardd", tick, detail);
-+			sagit_display_sample(sbpid, "SpringBoard", tick, tick == 4);
++			sagit_display_sample(sbpid, "SpringBoard", tick, tick == 4 || tick == 12);
++			if (dmpid > 0) {
++				printf("D348 migrator t=%d pid=%d\n", tick, dmpid);
++				sagit_display_sample(dmpid, "com.apple.datamigrator", tick, tick == 12);
++			}
 +		}
 +	}
 +
@@ -2778,10 +2787,232 @@ index 82607ee..2b72454 100644
  	}
  	break;
 diff --git a/osfmk/ipc/mach_msg.c b/osfmk/ipc/mach_msg.c
-index 9771464..06a40f9 100644
+index 9771464..08bea15 100644
 --- a/osfmk/ipc/mach_msg.c
 +++ b/osfmk/ipc/mach_msg.c
-@@ -851,7 +851,33 @@ mach_msg_trap_send(
+@@ -754,6 +754,221 @@ mach_msg_copyin_user_header(
+ }
+ #endif /* XNU_TARGET_OS_OSX || XNU_TARGET_OS_IOS */
+ 
++#if defined(SAGIT)
++#include <vm/vm_shared_region.h>
++#include <libkern/copyio.h>
++extern int proc_selfpid(void);
++extern void proc_selfname(char *, int);
++extern unsigned sagit_hid_bt(unsigned *, unsigned, unsigned *);
++void sagit_ui_report(int);
++
++/* 0301. Only the first successful GetDisplays caller per role samples
++ * itself. No output, waits for other threads, or writes to the client in
++ * the receive path. All user reads are fallible and outside IPC locks.
++ * The private layout is specific to the local 16.5 binaries. */
++struct su_fields {
++	int qc, fresh, main, bk, bound, same, disabled, enabled, flip,
++	    demand, active, hw, source, timer;
++};
++struct su_snap {
++	struct su_fields f;
++	unsigned seq, state_seq, changes, blocked, allowed, n, status, send, timed, pc[24];
++};
++struct su_slot {
++	uint64_t tid;
++	unsigned busy, seen, reported;
++	int pid;
++	struct su_snap snap;
++};
++static struct su_slot su_slots[2];
++
++static void
++su_arm(void)
++{
++	char who[32] = {};
++	proc_selfname(who, sizeof(who));
++	int role = !strcmp(who, "backboardd") ? 0 : !strcmp(who, "SpringBoard") ? 1 : -1;
++	if (role < 0) {
++		return;
++	}
++	struct su_slot *slot = &su_slots[role];
++	uint64_t zero = 0;
++	if (__atomic_compare_exchange_n(&slot->tid, &zero, thread_tid(current_thread()),
++	    false, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
++		__atomic_store_n(&slot->pid, proc_selfpid(), __ATOMIC_RELEASE);
++	}
++}
++
++/* Limit pointer walks to aligned, untagged user objects. Never print an
++ * address, a Mach port name, the message contents or unfiltered flags. */
++#define SU_GET(addr, dst) (copyin((user_addr_t)(addr), &(dst), sizeof(dst)) == 0)
++static bool
++su_object(uint64_t p)
++{
++	return p >= 0x100000000ULL && p < 0x8000000000ULL && !(p & 7);
++}
++
++static void
++su_read(struct su_fields *f, bool bb)
++{
++	*f = (struct su_fields){ -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1 };
++	task_t task = current_task();
++	vm_shared_region_t sr = vm_shared_region_get(task);
++	if (!sr) {
++		return;
++	}
++	uint64_t slide = sr->sr_slide;
++	vm_shared_region_deallocate(sr);
++	uint32_t insn, cid = 0, did, count;
++	uint64_t main_obj, impl, info, win, server, display, ptr;
++	uint8_t b, mode;
++	uint16_t bits;
++	bool got_id = false;
++	if (!SU_GET(0x188295474ULL + slide, insn) || insn != 0xf9452d00u ||
++	    !SU_GET(0x1884deb44ULL + slide, insn) || insn != 0x79000109u ||
++	    !SU_GET(0x188373254ULL + slide, insn) || insn != 0x394c3688u) {
++		f->qc = 0;
++		return;
++	}
++	f->qc = 1;
++	if (SU_GET(0x1e1f6c990ULL + slide, b)) {
++		f->fresh = b & 1;
++	}
++	if (SU_GET(0x1e1f6ba58ULL + slide, main_obj)) {
++		f->main = !!main_obj;
++		got_id = su_object(main_obj) && SU_GET(main_obj + 8, impl) &&
++		    su_object(impl) && SU_GET(impl + 0x68, cid);
++	}
++	uint64_t exe = task->mach_header_vm_address;
++	if (!bb || !su_object(exe) || !SU_GET(exe + 0x1bc38, insn) || insn != 0xf9400400u ||
++	    !SU_GET(exe + 0x104ba0, info)) {
++		return;
++	}
++	f->bk = !!info;
++	if (!su_object(info) || !SU_GET(info + 8, win)) {
++		return;
++	}
++	f->bound = !!win;
++	if (!su_object(win) || !SU_GET(win + 8, impl) || !su_object(impl) ||
++	    !SU_GET(impl + 0x40, server) || !su_object(server) ||
++	    !SU_GET(server + 0x60, display) || !su_object(display)) {
++		return;
++	}
++	if (got_id && SU_GET(display + 0x10, did)) {
++		f->same = cid == did;
++	}
++	if (SU_GET(display + 0x251, bits)) {
++		f->disabled = !!(bits & 0x100);
++	}
++	if (SU_GET(display + 0x230, ptr) && SU_GET(display + 0x9f2, b)) {
++		f->enabled = ptr && (b & 3);
++	}
++	if (SU_GET(display + 0x9f5, b)) {
++		f->flip = !!(b & 0x40);
++	}
++	if (SU_GET(server + 0x308, count)) {
++		f->demand = !!count;
++	}
++	if (SU_GET(server + 0x30c, b)) {
++		f->active = !!b;
++	}
++	if (SU_GET(server + 0x30d, mode)) {
++		f->hw = !!(mode & 2);
++	}
++	if (SU_GET(server + 0x268, ptr)) {
++		f->source = !!ptr;
++	}
++	if (SU_GET(server + 0x278, ptr)) {
++		f->timer = !!ptr;
++	}
++}
++#undef SU_GET
++
++static void
++su_receive(mach_msg_option64_t opts)
++{
++	uint64_t tid = thread_tid(current_thread());
++	struct su_slot *slot = su_slots;
++	if (tid != __atomic_load_n(&slot->tid, __ATOMIC_ACQUIRE)) {
++		slot++;
++		if (tid != __atomic_load_n(&slot->tid, __ATOMIC_ACQUIRE)) {
++			return;
++		}
++	}
++	if (!tid || proc_selfpid() != __atomic_load_n(&slot->pid, __ATOMIC_ACQUIRE) ||
++	    !ml_get_interrupts_enabled() || get_preemption_level() != 0) {
++		return;
++	}
++	unsigned seq = __atomic_add_fetch(&slot->seen, 1u, __ATOMIC_RELAXED);
++	if (seq > 2048) {
++		return;
++	}
++	unsigned zero = 0;
++	if (!__atomic_compare_exchange_n(&slot->busy, &zero, 1u, false,
++	    __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
++		return;
++	}
++	struct su_snap *a = &slot->snap;
++	if (!a->state_seq || seq <= 256 || !(seq & 7)) {
++		struct su_fields next;
++		su_read(&next, slot == su_slots);
++		if (a->state_seq && __builtin_memcmp(&next, &a->f, sizeof(next))) {
++			a->changes++;
++		}
++		if (next.disabled == 1 && !a->blocked) {
++			a->blocked = seq;
++		}
++		if (next.disabled == 0 && !a->allowed) {
++			a->allowed = seq;
++		}
++		a->f = next;
++		a->state_seq = seq;
++	}
++	a->seq = seq;
++	a->send = !!(opts & MACH64_SEND_MSG);
++	a->timed = !!(opts & MACH_RCV_TIMEOUT);
++	__builtin_memset(a->pc, 0, sizeof(a->pc));
++	a->n = sagit_hid_bt(a->pc, 24, &a->status);
++	__atomic_store_n(&slot->busy, 0u, __ATOMIC_RELEASE);
++}
++
++void
++sagit_ui_report(int tick)
++{
++	for (unsigned i = 0; i < 2; i++) {
++		struct su_slot *slot = &su_slots[i];
++		uint64_t tid = __atomic_load_n(&slot->tid, __ATOMIC_ACQUIRE);
++		unsigned zero = 0;
++		if (!tid || !__atomic_compare_exchange_n(&slot->busy, &zero, 1u, false,
++		    __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
++			continue;
++		}
++		struct su_snap a = slot->snap;
++		__atomic_store_n(&slot->busy, 0u, __ATOMIC_RELEASE);
++		if (!a.seq) {
++			continue;
++		}
++		struct su_fields f = a.f;
++		printf("D348 t=%d role=%s pid=%d tid=%llu seen=%u seq=%u state=%u changes=%u firstOff=%u firstOn=%u qc=%d fresh=%d main=%d bk=%d bound=%d same=%d disabled=%d enabled=%d bit30=%d demand=%d active=%d hw=%d source=%d timer=%d\n",
++		    tick, i ? "SB" : "BB", __atomic_load_n(&slot->pid, __ATOMIC_ACQUIRE),
++		    (unsigned long long)tid, __atomic_load_n(&slot->seen, __ATOMIC_RELAXED),
++		    a.seq, a.state_seq, a.changes, a.blocked, a.allowed, f.qc, f.fresh, f.main, f.bk, f.bound, f.same,
++		    f.disabled, f.enabled, f.flip, f.demand, f.active, f.hw, f.source, f.timer);
++		if (slot->reported == a.seq) {
++			continue;
++		}
++		slot->reported = a.seq;
++		printf("D348 recv=%llu seq=%u send=%u timed=%u n=%u status=%u\n",
++		    (unsigned long long)tid, a.seq, a.send, a.timed, a.n, a.status);
++		for (unsigned j = 0; j < a.n; j += 8) {
++			const unsigned *v = a.pc + j;
++			printf("D348 bt=%llu at=%u %x %x %x %x %x %x %x %x\n",
++			    (unsigned long long)tid, j, v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]);
++		}
++	}
++}
++#endif
++
+ /*
+  *  Routine:    mach_msg_trap_send [internal]
+  *  Purpose:
+@@ -851,7 +1066,40 @@ mach_msg_trap_send(
  		return mr;
  	}
  
@@ -2799,7 +3030,9 @@ index 9771464..06a40f9 100644
 +		if ((hdr->msgh_bits & MACH_MSGH_BITS_COMPLEX) && body->msgh_descriptor_count == 1) {
 +			mach_msg_descriptor_t *dsc = (mach_msg_descriptor_t *)(body + 1);
 +			if (dsc->type.type == MACH_MSG_OOL_DESCRIPTOR) {
-+				dbytes = dsc->out_of_line.size;
++				/* The LP64 kernel union embeds the 32-bit OOL view.
++				 * After copyin use the native layout as ipc_kmsg.c does. */
++				dbytes = ((mach_msg_ool_descriptor_t *)dsc)->size;
 +			}
 +		}
 +	}
@@ -2809,13 +3042,18 @@ index 9771464..06a40f9 100644
 +	if (__improbable(dq || dr)) {
 +		extern void sagit_display_cas(unsigned, unsigned, unsigned);
 +		sagit_display_cas(dr, dbytes, (unsigned)mr);
++#if defined(SAGIT)
++		if (dq && mr == MACH_MSG_SUCCESS) {
++			su_arm();
++		}
++#endif
 +	}
 +#endif
 +
  
  	if (mr != MACH_MSG_SUCCESS) {
  		/* we still have the kmsg */
-@@ -895,6 +921,14 @@ mach_msg_trap_receive(
+@@ -895,6 +1143,19 @@ mach_msg_trap_receive(
  
  	assert(option64 & MACH64_RCV_MSG);
  
@@ -2825,6 +3063,11 @@ index 9771464..06a40f9 100644
 +	if (__improbable(__atomic_load_n(&sagit_hid_pid, __ATOMIC_RELAXED) > 0) &&
 +	    (!(option64 & MACH_RCV_TIMEOUT) || msg_timeout != 0)) {
 +		sagit_hid_sample(0);
++	}
++	if (__improbable(__atomic_load_n(&su_slots[0].tid, __ATOMIC_RELAXED) ||
++	    __atomic_load_n(&su_slots[1].tid, __ATOMIC_RELAXED)) &&
++	    (!(option64 & MACH_RCV_TIMEOUT) || msg_timeout != 0)) {
++		su_receive(option64);
 +	}
 +#endif
  	mr = ipc_mqueue_copyin(space, rcv_name, &object);
