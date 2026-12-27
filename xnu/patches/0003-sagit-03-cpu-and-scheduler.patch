@@ -1,14 +1,10 @@
 diff --git a/iokit/Kernel/arm/SweetCPU.cpp b/iokit/Kernel/arm/SweetCPU.cpp
 new file mode 100644
-index 0000000..049cb25
+index 0000000..c397805
 --- /dev/null
 +++ b/iokit/Kernel/arm/SweetCPU.cpp
-@@ -0,0 +1,490 @@
-+/*
-+ * Single-CPU bring-up for sagit using XNU's legacy IOCPU interface.
-+ * The architected timer and SGI1 already enter through pe_fiq/sleh_irq.
-+ * Secondary CPU startup and system suspend require separate platform work.
-+ */
+@@ -0,0 +1,474 @@
++/* SAGIT PSCI bring-up and Group 1 IPIs via the legacy IOCPU interface. */
 +#include <pexpert/arm64/board_config.h>
 +
 +#if defined(SAGIT)
@@ -76,6 +72,7 @@ index 0000000..049cb25
 +
 +/* osfmk/kern/processor.c: last waypoint reached in processor_startup(). */
 +extern "C" {
++extern uint32_t sagit_ipi_seen;
 +extern uint32_t sagit_pstart_step[8];
 +extern uint32_t sagit_pstart_flags[8];
 +}
@@ -120,6 +117,8 @@ index 0000000..049cb25
 +extern "C" void
 +sagit_cpu_dump(void)
 +{
++	IOLog("SAGIT CPU: SGI%u delivered mask=0x%x at startup\n",
++	    (unsigned)SAGIT_IPI_SGI, __atomic_load_n(&sagit_ipi_seen, __ATOMIC_ACQUIRE));
 +	IOLog("SAGIT CPUS: processors %d avail %d, secondaries reached stage %u\n",
 +		processor_count, processor_avail_count, sagit_secondary_stage);
 +
@@ -298,9 +297,8 @@ index 0000000..049cb25
 +	registerService();
 +	IOService::publishResource(gIOAllCPUInitializedKey, kOSBooleanTrue);
 +
-+	/* Announce completion only after registration, startup and SGI validation. */
 +	ml_set_max_cpus(topology->max_cpu_id + 1);
-+	IOLog("SAGIT CPU: boot CPU %u registered, SGI1 verified, initialization complete\n",
++	IOLog("SAGIT CPU: boot CPU %u registered, initialization complete\n",
 +	    getCPUNumber());
 +	return true;
 +}
@@ -336,39 +334,25 @@ index 0000000..049cb25
 +	is_boot_cpu = (topology->boot_cpu == NULL) ||
 +		    (getCPUNumber() == topology->boot_cpu->cpu_id);
 +
-+	if (!is_boot_cpu) {
-+		/*
-+		 * Secondary core.  Interrupts are still masked here by design --
-+		 * cpu_machine_init() calls ml_init_interrupt() only after this returns --
-+		 * so nothing on this path may touch the console.
-+		 */
-+		ml_broadcast_cpu_event(CPU_BOOTED, getCPUNumber());
-+		setCPUState(kIOCPUStateRunning);
-+		return;
-+	}
 +	assert(cpu_number() == (int)getCPUNumber());
-+	assert(ml_get_interrupts_enabled());
 +	ml_broadcast_cpu_event(CPU_BOOTED, getCPUNumber());
-+
-+	/* A real GIC interrupt clears SIGPdisabled in cpu_signal_handler. */
-+	uint64_t deadline;
-+	nanoseconds_to_deadline(NSEC_PER_SEC, &deadline);
++	/*
++	 * Every cpu_data starts with SIGPdisabled. Only a delivered SGI
++	 * enables cross-calls. A secondary is still at splsched here, so
++	 * queue its self-IPI and let the startup thread unmask IRQs.
++	 */
 +	signalCPU(this);
-+	while (!ml_cpu_signal_is_enabled()) {
-+		if (mach_absolute_time() > deadline) {
-+#if defined(SAGIT)
-+			/*
-+			 * The port's Group-1 SGI path is not verified yet.  Single-CPU
-+			 * bring-up works without IPIs (cross-calls already fail fast while
-+			 * SIGPdisabled is set), so log and keep booting instead of stalling.
-+			 */
-+			IOLog("SAGIT CPU: SGI1 self-test timed out, continuing without IPIs\n");
-+			break;
-+#else
-+			panic("SWEET CPU: SGI1 self-test timed out");
-+#endif /* SAGIT */
++	if (is_boot_cpu && ml_get_interrupts_enabled()) {
++		uint64_t deadline;
++		nanoseconds_to_deadline(NSEC_PER_SEC, &deadline);
++		while (!ml_cpu_signal_is_enabled()) {
++			if (mach_absolute_time() > deadline) {
++				IOLog("SAGIT CPU: SGI%u self-test timed out on boot CPU\n",
++				    (unsigned)SAGIT_IPI_SGI);
++				break;
++			}
++			__asm__ volatile("yield");
 +		}
-+		__asm__ volatile("yield");
 +	}
 +	setCPUState(kIOCPUStateRunning);
 +}

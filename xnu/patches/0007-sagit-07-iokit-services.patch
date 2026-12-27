@@ -30975,10 +30975,10 @@ index 0000000..0747f38
 +#endif /* SAGIT */
 diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
 new file mode 100644
-index 0000000..e7fc66f
+index 0000000..2748b60
 --- /dev/null
 +++ b/iokit/Kernel/arm/SweetSurface.cpp
-@@ -0,0 +1,873 @@
+@@ -0,0 +1,895 @@
 +/*
 + * Built-in IOSurface for SWEET.
 + *
@@ -31389,8 +31389,8 @@ index 0000000..e7fc66f
 +	OSArray *fRefs;
 +
 +	SweetSurfaceRef *findRef(uint32_t id, unsigned int *index);
-+	IOReturn addRef(SweetSurface *s, SweetSurfaceRef **refOut);
-+	IOReturn returnSurface(SweetSurface *s, IOExternalMethodArguments *args);
++	IOReturn addRef(SweetSurface *s, SweetSurfaceRef **refOut, bool &reuse);
++	IOReturn returnSurface(SweetSurface *s, IOExternalMethodArguments *args, bool fromPort = false);
 +	IOReturn create(IOExternalMethodArguments *args);
 +
 +public:
@@ -31479,12 +31479,17 @@ index 0000000..e7fc66f
 + * task the first time. Takes over the caller's user count on s.
 + */
 +IOReturn
-+IOSurfaceRootUserClient::addRef(SweetSurface *s, SweetSurfaceRef **refOut)
++IOSurfaceRootUserClient::addRef(SweetSurface *s, SweetSurfaceRef **refOut, bool &reuse)
 +{
++	/* Only LookupFromMachPort understands the cached-client sentinel.
++	 * Hold a transient retain across result construction in all paths. */
 +	IOLockLock(fLock);
 +	SweetSurfaceRef *ref = findRef(s->id, NULL);
 +	if (ref != NULL && ref->surface == s) {
-+		ref->count++;
++		ref->retain();
++		if (!reuse) {
++			ref->count++;
++		}
 +		IOLockUnlock(fLock);
 +		sweet_surface_put(s);
 +		*refOut = ref;
@@ -31510,16 +31515,23 @@ index 0000000..e7fc66f
 +	IOLockLock(fLock);
 +	SweetSurfaceRef *raced = findRef(s->id, NULL);
 +	if (raced != NULL && raced->surface == s) {
-+		/* Another thread mapped it meanwhile: count there, drop ours. */
-+		raced->count++;
++		/* The same rules apply when another thread won the insert. */
++		raced->retain();
++		if (!reuse) {
++			raced->count++;
++		}
 +		IOLockUnlock(fLock);
 +		ref->release();
 +		*refOut = raced;
 +		return kIOReturnSuccess;
 +	}
-+	fRefs->setObject(ref);
++	reuse = false;
++	bool inserted = fRefs->setObject(ref);
 +	IOLockUnlock(fLock);
-+	ref->release();         /* fRefs holds it */
++	if (!inserted) {
++		ref->release();
++		return kIOReturnNoMemory;
++	}
 +	*refOut = ref;
 +	return kIOReturnSuccess;
 +}
@@ -31594,10 +31606,11 @@ index 0000000..e7fc66f
 +
 +/* Map s for this client and answer with its lock result. Takes s's user count. */
 +IOReturn
-+IOSurfaceRootUserClient::returnSurface(SweetSurface *s, IOExternalMethodArguments *args)
++IOSurfaceRootUserClient::returnSurface(SweetSurface *s, IOExternalMethodArguments *args, bool fromPort)
 +{
 +	SweetSurfaceRef *ref = NULL;
-+	IOReturn ret = addRef(s, &ref);
++	bool reuse = fromPort;
++	IOReturn ret = addRef(s, &ref, reuse);
 +	if (ret != kIOReturnSuccess) {
 +		return ret;
 +	}
@@ -31606,13 +31619,22 @@ index 0000000..e7fc66f
 +		ret = kIOReturnNoMemory;
 +	} else {
 +		sweet_surface_fill_result(s, ref, out);
++		if (reuse) {
++			/* iOS 16.5 selector 34 reuses the client by id at +0x18. */
++			put64(out, 0, ~0ULL);
++		}
 +		ret = sweet_struct_out(args, out, SWEET_SURFACE_RESULT_SIZE);
 +		IOFreeData(out, SWEET_SURFACE_RESULT_SIZE);
 +	}
-+	if (ret != kIOReturnSuccess) {
-+		/* The caller never learns the id: undo this create/lookup. */
-+		trapRelease((void *)(uintptr_t)s->id, NULL, NULL, NULL, NULL, NULL);
++	if (ret != kIOReturnSuccess && !reuse) {
++		IOLockLock(fLock);
++		unsigned int index;
++		if (findRef(s->id, &index) == ref && --ref->count == 0) {
++			fRefs->removeObject(index);
++		}
++		IOLockUnlock(fLock);
 +	}
++	ref->release();
 +	return ret;
 +}
 +
@@ -31724,7 +31746,7 @@ index 0000000..e7fc66f
 +		IOReturn ret = IOUserClient::copyObjectForPortNameInTask(fTask, (mach_port_name_t)arg0, &obj);
 +		SweetSurface *s = OSDynamicCast(SweetSurface, obj);
 +		if (ret == kIOReturnSuccess) {
-+			ret = (s != NULL && sweet_surface_get(s)) ? returnSurface(s, args) : kIOReturnBadArgument;
++			ret = (s != NULL && sweet_surface_get(s)) ? returnSurface(s, args, true) : kIOReturnBadArgument;
 +		}
 +		OSSafeReleaseNULL(obj);
 +		sweet_surf_log_once("sel", selector);
