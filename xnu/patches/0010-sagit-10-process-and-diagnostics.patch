@@ -153,7 +153,7 @@ index c64e636..6fd3df9 100644
  			break;
  		case 3:
 diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
-index 4df41ba..3958749 100644
+index 4df41ba..72a316f 100644
 --- a/bsd/kern/bsd_init.c
 +++ b/bsd/kern/bsd_init.c
 @@ -148,6 +148,24 @@
@@ -1015,11 +1015,11 @@ index 4df41ba..3958749 100644
  
  	ipc_task_enable(get_threadtask(thread));
 +	printf("SAGIT CL U7: ipc_task_enable done\n");
-+
+ 
 +#if defined(SAGIT)
 +	{
 +		extern void sagit_thread_pin_to_boot(thread_t);
- 
++
 +		sagit_thread_pin_to_boot(thread);
 +	}
 +#endif
@@ -1052,7 +1052,7 @@ index 4df41ba..3958749 100644
  }
  
  static void
-@@ -1566,3 +2235,526 @@ netboot_root(void)
+@@ -1566,3 +2235,523 @@ netboot_root(void)
  	return 0;
  }
  #endif
@@ -1531,9 +1531,6 @@ index 4df41ba..3958749 100644
 +	char mig[96];
 +	size_t miglen = 0;
 +	int sent, migpl, dmpl, bh;
-+
-+	/* 0290: step markers -- the flushed log shows how far the probe gets */
-+	printf("SAGIT PROBE: wake t=%d\n", tick);
 +
 +	mig[0] = 0;
 +	proc_list_lock();
