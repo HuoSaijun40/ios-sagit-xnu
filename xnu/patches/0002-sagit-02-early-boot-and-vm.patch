@@ -1081,7 +1081,7 @@ index 0000000..3f9d60e
 +
 +#endif
 diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
-index 2cc442e..8921f59 100644
+index 2cc442e..6db0029 100644
 --- a/osfmk/arm64/sleh.c
 +++ b/osfmk/arm64/sleh.c
 @@ -32,6 +32,7 @@
@@ -1092,19 +1092,7 @@ index 2cc442e..8921f59 100644
  #include <arm/trap.h> /* for IS_ARM_GDB_TRAP() et al */
  #include <arm64/proc_reg.h>
  #include <arm64/machine_machdep.h>
-@@ -1843,6 +1844,11 @@ handle_simd_trap(arm_saved_state_t *state, uint32_t esr)
- 	__builtin_unreachable();
- }
- 
-+#if defined(SAGIT)
-+/* Read in thread context by sagit_cpu_dump, never print from an IRQ. */
-+uint32_t sagit_ipi_seen;
-+#endif
-+
- void
- sleh_irq(arm_saved_state_t *state)
- {
-@@ -1852,6 +1858,50 @@ sleh_irq(arm_saved_state_t *state)
+@@ -1852,6 +1853,47 @@ sleh_irq(arm_saved_state_t *state)
  #endif
  
  
@@ -1126,20 +1114,17 @@ index 2cc442e..8921f59 100644
 +		rtclock_intr(TRUE);
 +		INTERRUPT_MASKED_DEBUG_END();
 +		__builtin_arm_wsr64("ICC_EOIR1_EL1", iar);
-+	} else if (intid == SAGIT_IPI_SGI) {
++	} else if (intid < 16) {
++		static unsigned int sagit_ipi_logged;
++		if (sagit_ipi_logged < 4) {
++			sagit_ipi_logged++;
++			printf("SAGIT: IPI intid %u dispatched\n", intid);
++		}
 +		sleh_interrupt_handler_prologue(state, DBG_INTR_TYPE_IPI);
 +		/* Ack before handling so an IPI raised meanwhile is not lost */
 +		__builtin_arm_wsr64("ICC_EOIR1_EL1", iar);
 +		__builtin_arm_isb(ISB_SY);
 +		cpu_signal_handler();
-+		uint32_t bit = 1U << cdp->cpu_number;
-+		if (!(os_atomic_load(&sagit_ipi_seen, relaxed) & bit)) {
-+			os_atomic_or(&sagit_ipi_seen, bit, release);
-+		}
-+	} else if (intid < 16) {
-+		/* An unrelated firmware SGI must not enable XNU cross-calls. */
-+		sleh_interrupt_handler_prologue(state, DBG_INTR_TYPE_OTHER);
-+		__builtin_arm_wsr64("ICC_EOIR1_EL1", iar);
 +	} else {
 +		sleh_interrupt_handler_prologue(state, DBG_INTR_TYPE_OTHER);
 +		if (cdp->interrupt_handler) {
@@ -1155,7 +1140,7 @@ index 2cc442e..8921f59 100644
  	sleh_interrupt_handler_prologue(state, DBG_INTR_TYPE_OTHER);
  
  #if USE_APPLEARMSMP
-@@ -1863,6 +1913,7 @@ sleh_irq(arm_saved_state_t *state)
+@@ -1863,6 +1905,7 @@ sleh_irq(arm_saved_state_t *state)
  	    cdp->interrupt_nub,
  	    cdp->interrupt_source);
  #endif
