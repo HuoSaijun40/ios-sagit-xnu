@@ -153,7 +153,7 @@ index c64e636..6fd3df9 100644
  			break;
  		case 3:
 diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
-index 4df41ba..3974f76 100644
+index 4df41ba..4661da4 100644
 --- a/bsd/kern/bsd_init.c
 +++ b/bsd/kern/bsd_init.c
 @@ -148,6 +148,24 @@
@@ -1015,11 +1015,11 @@ index 4df41ba..3974f76 100644
  
  	ipc_task_enable(get_threadtask(thread));
 +	printf("SAGIT CL U7: ipc_task_enable done\n");
-+
+ 
 +#if defined(SAGIT)
 +	{
 +		extern void sagit_thread_pin_to_boot(thread_t);
- 
++
 +		sagit_thread_pin_to_boot(thread);
 +	}
 +#endif
@@ -1052,7 +1052,7 @@ index 4df41ba..3974f76 100644
  }
  
  static void
-@@ -1566,3 +2235,558 @@ netboot_root(void)
+@@ -1566,3 +2235,562 @@ netboot_root(void)
  	return 0;
  }
  #endif
@@ -1582,6 +1582,10 @@ index 4df41ba..3974f76 100644
 +		extern void sagit_display_report(int, int, int);
 +		extern void sagit_frame_report(void);
 +		sagit_display_report(tick, bbpid, sbpid);
++#if defined(SAGIT)
++		extern void sagit_hid_report(int, int);
++		sagit_hid_report(tick, bbpid);
++#endif
 +		sagit_frame_report();
 +		if (tick > 1) {
 +			int detail = tick == 2 || tick == 4 || tick == 8 || tick == 12;
@@ -2774,7 +2778,7 @@ index 82607ee..2b72454 100644
  	}
  	break;
 diff --git a/osfmk/ipc/mach_msg.c b/osfmk/ipc/mach_msg.c
-index 9771464..2fe7809 100644
+index 9771464..06a40f9 100644
 --- a/osfmk/ipc/mach_msg.c
 +++ b/osfmk/ipc/mach_msg.c
 @@ -851,7 +851,33 @@ mach_msg_trap_send(
@@ -2811,3 +2815,584 @@ index 9771464..2fe7809 100644
  
  	if (mr != MACH_MSG_SUCCESS) {
  		/* we still have the kmsg */
+@@ -895,6 +921,14 @@ mach_msg_trap_receive(
+ 
+ 	assert(option64 & MACH64_RCV_MSG);
+ 
++#if defined(SAGIT)
++	extern int sagit_hid_pid;
++	extern void sagit_hid_sample(unsigned);
++	if (__improbable(__atomic_load_n(&sagit_hid_pid, __ATOMIC_RELAXED) > 0) &&
++	    (!(option64 & MACH_RCV_TIMEOUT) || msg_timeout != 0)) {
++		sagit_hid_sample(0);
++	}
++#endif
+ 	mr = ipc_mqueue_copyin(space, rcv_name, &object);
+ 	if (mr != MACH_MSG_SUCCESS) {
+ 		return mr;
+diff --git a/bsd/dev/arm/systemcalls.c b/bsd/dev/arm/systemcalls.c
+index 7fd9be1..04caccf 100644
+--- a/bsd/dev/arm/systemcalls.c
++++ b/bsd/dev/arm/systemcalls.c
+@@ -125,6 +125,14 @@ unix_syscall(
+ 	}
+ 
+ 	uthread->uu_flag |= UT_NOTCANCELPT;
++#if defined(SAGIT)
++	extern int sagit_hid_pid;
++	extern void sagit_hid_sample(unsigned);
++	if (__improbable(uthread->uu_kqr_bound != NULL) && code &&
++	    proc_getpid(proc) == __atomic_load_n(&sagit_hid_pid, __ATOMIC_RELAXED)) {
++		sagit_hid_sample((unsigned)code);
++	}
++#endif
+ 	uthread->syscall_code = code;
+ 
+ 	uthread->uu_rval[0] = 0;
+diff --git a/bsd/kern/kern_event.c b/bsd/kern/kern_event.c
+index 849316c..9a8a6a7 100644
+--- a/bsd/kern/kern_event.c
++++ b/bsd/kern/kern_event.c
+@@ -415,6 +415,217 @@ kqr_kqworkloop(workq_threadreq_t kqr)
+ 	return NULL;
+ }
+ 
++#if defined(SAGIT)
++/* 0300: fixed capacity, single boot, no heap or console operations on
++ * kqueue/worker lock paths. Only probe thread reads the report cursors. */
++extern unsigned sagit_hid_bt(unsigned *, unsigned, unsigned *);
++extern void sagit_hid_sema_report(int);
++int sagit_hid_pid;
++void sagit_hid_report(int, int);
++void sagit_hid_sample(unsigned);
++#define SH_LOOPS 16u
++#define SH_THREADS 20u
++enum sh_op { SH_SUBMIT, SH_REQUEST, SH_REJECT, SH_BIND, SH_BEGIN, SH_END, SH_UNBIND, SH_OPS };
++struct sh_loop {
++	unsigned ready, pid, pri, policy, rc, n, status, pc[16];
++	uint64_t id, last[SH_OPS];
++	unsigned count[SH_OPS], reported;
++};
++struct sh_sample {
++	uint64_t tid;
++	unsigned busy, pid, samples, reported, skipped, logged, focus, background;
++	unsigned tag, op, status, n, pc[16];
++	unsigned hit_tag, hit_op, hit_status, hit_n, hit_pc[16];
++};
++static struct sh_loop sh_loops[SH_LOOPS];
++static struct sh_sample sh_threads[SH_THREADS];
++static unsigned sh_created, sh_overflow;
++
++static void
++sh_create(proc_t p, struct kqueue_workloop_params *params, int error)
++{
++	if (strcmp(p->p_name, "backboardd")) {
++		return;
++	}
++	int pid = proc_getpid(p);
++	__atomic_store_n(&sagit_hid_pid, pid, __ATOMIC_RELAXED);
++	unsigned slot = __atomic_fetch_add(&sh_created, 1u, __ATOMIC_RELAXED);
++	if (slot >= SH_LOOPS) {
++		return;
++	}
++	struct sh_loop *q = sh_loops + slot;
++	q->pid = (unsigned)pid;
++	q->id = params->kqwlp_id;
++	q->pri = (unsigned)params->kqwlp_sched_pri;
++	q->policy = (unsigned)params->kqwlp_sched_pol;
++	q->rc = (unsigned)error;
++	q->n = sagit_hid_bt(q->pc, 16, &q->status);
++	__atomic_store_n(&q->ready, 1u, __ATOMIC_RELEASE);
++}
++
++static struct sh_loop *
++sh_find(proc_t p, uint64_t id)
++{
++	unsigned n = __atomic_load_n(&sh_created, __ATOMIC_RELAXED);
++	if (!n || proc_getpid(p) != __atomic_load_n(&sagit_hid_pid, __ATOMIC_RELAXED)) {
++		return NULL;
++	}
++	for (unsigned i = n > SH_LOOPS ? SH_LOOPS : n; i; i--) {
++		struct sh_loop *q = &sh_loops[i - 1];
++		if (__atomic_load_n(&q->ready, __ATOMIC_ACQUIRE) && !q->rc &&
++		    q->id == id && q->pid == (unsigned)proc_getpid(p)) {
++			return q;
++		}
++	}
++	return NULL;
++}
++
++static void
++sh_event(struct kqworkloop *wl, enum sh_op op, thread_t th)
++{
++	struct sh_loop *q = sh_find(wl->kqwl_p, wl->kqwl_dynamicid);
++	if (q) {
++		__atomic_store_n(&q->last[op], thread_tid(th), __ATOMIC_RELAXED);
++		__atomic_fetch_add(&q->count[op], 1u, __ATOMIC_RELAXED);
++	}
++}
++
++/* op=0 means a potentially blocking Mach receive. Otherwise it is a BSD
++ * syscall on a thread bound to a tracked workloop. Save the first HID
++ * schedule/filter stack separately so later Mach receives don't hide it. */
++void
++sagit_hid_sample(unsigned op)
++{
++	proc_t p = current_proc();
++	if (proc_getpid(p) != __atomic_load_n(&sagit_hid_pid, __ATOMIC_RELAXED) ||
++	    strcmp(p->p_name, "backboardd")) {
++		return;
++	}
++	workq_threadreq_t kqr = current_uthread()->uu_kqr_bound;
++	struct kqworkloop *wl = kqr ? kqr_kqworkloop(kqr) : NULL;
++	struct sh_loop *q = wl ? sh_find(p, wl->kqwl_dynamicid) : NULL;
++	if (op && !q) {
++		return;
++	}
++	uint64_t tid = thread_tid(current_thread());
++	for (unsigned i = 0; i < SH_THREADS; i++) {
++		struct sh_sample *a = &sh_threads[i];
++		uint64_t empty = 0;
++		if (!__atomic_compare_exchange_n(&a->tid, &empty, tid, false,
++		    __ATOMIC_RELAXED, __ATOMIC_RELAXED) && empty != tid) {
++			continue;
++		}
++		unsigned zero = 0;
++		if (!__atomic_compare_exchange_n(&a->busy, &zero, 1u, false,
++		    __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
++			return;
++		}
++		if (a->samples >= 128 || (!q && a->background >= 64)) {
++			a->skipped++;
++			__atomic_store_n(&a->busy, 0u, __ATOMIC_RELEASE);
++			return;
++		}
++		a->samples++;
++		a->background += !q;
++		a->pid = (unsigned)proc_getpid(p);
++		a->tag = q ? (unsigned)(q - sh_loops) + 1 : 0;
++		a->op = op;
++		a->n = sagit_hid_bt(a->pc, 16, &a->status);
++		for (unsigned j = 0; j < a->n; j++) {
++			if (a->pc[j] >= 0xe58e254 && a->pc[j] < 0xe58e650) {
++				a->focus++;
++				if (!a->hit_n) {
++					a->hit_tag = a->tag;
++					a->hit_op = a->op;
++					a->hit_status = a->status;
++					a->hit_n = a->n;
++					memcpy(a->hit_pc, a->pc, sizeof(a->pc));
++				}
++				break;
++			}
++		}
++		__atomic_store_n(&a->busy, 0u, __ATOMIC_RELEASE);
++		return;
++	}
++	__atomic_fetch_add(&sh_overflow, 1u, __ATOMIC_RELAXED);
++}
++
++static void
++sh_frames(const char *kind, uint64_t id, const unsigned *pc, unsigned n)
++{
++	for (unsigned i = 0; i < n; i += 8) {
++		const unsigned *a = pc + i;
++		printf("D347 %s=%llu at=%u %x %x %x %x %x %x %x %x\n",
++		    kind, (unsigned long long)id, i, a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]);
++	}
++}
++
++void
++sagit_hid_report(int tick, int bb)
++{
++	if (bb > 0) {
++		__atomic_store_n(&sagit_hid_pid, bb, __ATOMIC_RELAXED);
++	}
++	sagit_hid_sema_report(tick);
++	printf("D347 wl t=%d bb=%d created=%u cap=%u noSlot=%u\n", tick, bb,
++	    __atomic_load_n(&sh_created, __ATOMIC_RELAXED), SH_LOOPS,
++	    __atomic_load_n(&sh_overflow, __ATOMIC_RELAXED));
++	for (unsigned i = 0; i < SH_LOOPS; i++) {
++		struct sh_loop *q = sh_loops + i;
++		if (!__atomic_load_n(&q->ready, __ATOMIC_ACQUIRE)) {
++			continue;
++		}
++		unsigned c[SH_OPS], sum = 1;
++		for (unsigned j = 0; j < SH_OPS; j++) {
++			c[j] = __atomic_load_n(&q->count[j], __ATOMIC_RELAXED);
++			sum += c[j];
++		}
++		if (sum == q->reported) {
++			continue;
++		}
++		if (!q->reported) {
++			printf("D347 create=%u pid=%u pri=%u policy=%u rc=%u n=%u status=%x\n",
++			    i + 1, q->pid, q->pri, q->policy, q->rc, q->n, q->status);
++			sh_frames("origin", i + 1, q->pc, q->n);
++		}
++		printf("D347 q=%u t=%d sub/req/fail=%u/%u/%u bind/begin/end/out=%u/%u/%u/%u submitter=%llu worker=%llu\n",
++		    i + 1, tick, c[0], c[1], c[2], c[3], c[4], c[5], c[6],
++		    (unsigned long long)__atomic_load_n(&q->last[SH_SUBMIT], __ATOMIC_RELAXED),
++		    (unsigned long long)__atomic_load_n(&q->last[SH_BIND], __ATOMIC_RELAXED));
++		q->reported = sum;
++	}
++	for (unsigned i = 0; i < SH_THREADS; i++) {
++		struct sh_sample *a = &sh_threads[i];
++		uint64_t tid = __atomic_load_n(&a->tid, __ATOMIC_RELAXED);
++		unsigned zero = 0;
++		if (!tid || !__atomic_compare_exchange_n(&a->busy, &zero, 1u, false,
++		    __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
++			continue;
++		}
++		bool show = a->samples && (a->reported != a->samples || (a->skipped && !(a->logged & 2u)));
++		bool hit = show && a->hit_n && !(a->logged & 1u);
++		struct sh_sample copy;
++		if (show) {
++			copy = *a;
++			a->reported = a->samples;
++			a->logged = (a->hit_n ? 1u : 0u) | (a->skipped ? 2u : 0u);
++		}
++		__atomic_store_n(&a->busy, 0u, __ATOMIC_RELEASE);
++		if (show) {
++			printf("D347 sample t=%d pid=%u tid=%llu q=%u op=%u count=%u skip=%u focus=%u n=%u status=%x\n",
++			    tick, copy.pid, (unsigned long long)tid, copy.tag, copy.op,
++			    copy.samples, copy.skipped, copy.focus, copy.n, copy.status);
++			sh_frames("last", tid, copy.pc, copy.n);
++			if (hit) {
++				printf("D347 session tid=%llu q=%u op=%u n=%u status=%x\n",
++				    (unsigned long long)tid, copy.hit_tag, copy.hit_op, copy.hit_n, copy.hit_status);
++				sh_frames("first", tid, copy.hit_pc, copy.hit_n);
++			}
++		}
++	}
++}
++#endif
++
+ static inline kqueue_t
+ kqr_kqueue(proc_t p, workq_threadreq_t kqr)
+ {
+@@ -4380,6 +4591,9 @@ kqworkloop_begin_processing(struct kqworkloop *kqwl, unsigned int kevent_flags)
+ 
+ 	kqlock_held(kq);
+ 
++#if defined(SAGIT)
++	sh_event(kqwl, SH_BEGIN, current_thread());
++#endif
+ 	KDBG_DEBUG(KEV_EVTID(BSD_KEVENT_KQWL_PROCESS_BEGIN) | DBG_FUNC_START,
+ 	    kqwl->kqwl_dynamicid, 0, 0);
+ 
+@@ -4536,6 +4750,9 @@ kqworkloop_end_processing(struct kqworkloop *kqwl, int flags, int kevent_flags)
+ 
+ 	kqlock_held(kq);
+ 
++#if defined(SAGIT)
++	sh_event(kqwl, SH_END, current_thread());
++#endif
+ 	KDBG_DEBUG(KEV_EVTID(BSD_KEVENT_KQWL_PROCESS_END) | DBG_FUNC_START,
+ 	    kqwl->kqwl_dynamicid, 0, 0);
+ 
+@@ -4733,8 +4950,13 @@ kqueue_workloop_ctl(proc_t p, struct kqueue_workloop_ctl_args *uap, int *retval)
+ 		return EINVAL;
+ 	}
+ 
+-	return kqueue_workloop_ctl_internal(p, uap->cmd, uap->options, &params,
+-	           retval);
++	rv = kqueue_workloop_ctl_internal(p, uap->cmd, uap->options, &params, retval);
++#if defined(SAGIT)
++	if (uap->cmd == KQ_WORKLOOP_CREATE) {
++		sh_create(p, &params, rv);
++	}
++#endif
++	return rv;
+ }
+ 
+ static int
+@@ -5003,6 +5225,9 @@ kqueue_threadreq_initiate(kqueue_t kqu, workq_threadreq_t kqr,
+ 		struct kqworkloop *kqwl = kqu.kqwl;
+ 
+ 		assert(kqwl->kqwl_owner == THREAD_NULL);
++#if defined(SAGIT)
++		sh_event(kqwl, SH_REQUEST, current_thread());
++#endif
+ 		KDBG_DEBUG(KEV_EVTID(BSD_KEVENT_KQWL_THREQUEST),
+ 		    kqwl->kqwl_dynamicid, 0, qos, kqwl->kqwl_wakeup_qos);
+ 		ts = kqwl->kqwl_turnstile;
+@@ -5039,6 +5264,11 @@ kqueue_threadreq_initiate(kqueue_t kqu, workq_threadreq_t kqr,
+ 	}
+ 
+ 	if (!workq_kern_threadreq_initiate(kqu.kq->kq_p, kqr, ts, qos, flags)) {
++#if defined(SAGIT)
++		if (kqu.kq->kq_state & KQ_WORKLOOP) {
++			sh_event(kqu.kqwl, SH_REJECT, current_thread());
++		}
++#endif
+ 		/*
+ 		 * Process is shutting down or exec'ing.
+ 		 * All the kqueues are going to be cleaned up
+@@ -5179,6 +5409,9 @@ kqueue_threadreq_bind(struct proc *p, workq_threadreq_t kqr, thread_t thread,
+ 			turnstile_update_inheritor_complete(ts, TURNSTILE_INTERLOCK_HELD);
+ 		}
+ 
++#if defined(SAGIT)
++		sh_event(kqu.kqwl, SH_BIND, thread);
++#endif
+ 		KDBG_DEBUG(KEV_EVTID(BSD_KEVENT_KQWL_BIND), kqu.kqwl->kqwl_dynamicid,
+ 		    thread_tid(thread), kqr->tr_kq_qos_index,
+ 		    (kqr->tr_kq_override_index << 16) | kqwl->kqwl_wakeup_qos);
+@@ -5718,6 +5951,9 @@ kqworkloop_unbind_locked(struct kqworkloop *kqwl, thread_t thread,
+ 	struct uthread *ut = get_bsdthread_info(thread);
+ 	workq_threadreq_t kqr = &kqwl->kqwl_request;
+ 
++#if defined(SAGIT)
++	sh_event(kqwl, SH_UNBIND, thread);
++#endif
+ 	KDBG_DEBUG(KEV_EVTID(BSD_KEVENT_KQWL_UNBIND), kqwl->kqwl_dynamicid,
+ 	    thread_tid(thread), 0, 0);
+ 
+@@ -7715,6 +7951,11 @@ kevent_id(struct proc *p, struct kevent_id_args *uap, int32_t *retval)
+ 		}
+ 	}
+ 
++#if defined(SAGIT)
++	if (uap->nchanges > 0) {
++		sh_event(kqu.kqwl, SH_SUBMIT, current_thread());
++	}
++#endif
+ 	return kevent_modern_internal(kqu, uap->changelist, uap->nchanges,
+ 	           uap->eventlist, uap->nevents, flags, kectx, retval);
+ }
+diff --git a/osfmk/kern/sync_sema.c b/osfmk/kern/sync_sema.c
+index 585f0d0..995146f 100644
+--- a/osfmk/kern/sync_sema.c
++++ b/osfmk/kern/sync_sema.c
+@@ -57,6 +57,167 @@
+ #include <kern/zalloc.h>
+ #include <kern/mach_param.h>
+ 
++#if defined(SAGIT)
++#include <kern/backtrace.h>
++#include <kern/task.h>
++#include <arm/cpu_data.h>
++#include <machine/machine_routines.h>
++#include <vm/vm_shared_region.h>
++#include <sys/proc.h>
++#include <libkern/libkern.h>
++
++/* 0300: diagnostic-only snapshots at user trap entry, never under a waitq
++ * lock. Strip the shared cache slide here. Don't export absolute pointers,
++ * registers, Mach names, or user data. Offsets are iOS 16.5 specific. */
++unsigned sagit_hid_bt(unsigned *, unsigned, unsigned *);
++void sagit_hid_sema_report(int);
++extern int sagit_hid_pid;
++
++unsigned
++sagit_hid_bt(unsigned *frames, unsigned limit, unsigned *status)
++{
++	uintptr_t bt[24];
++	struct backtrace_user_info info = BTUINFO_INIT;
++	*status = 0;
++	if (!ml_get_interrupts_enabled() || get_preemption_level() != 0) {
++		*status = 0x10000;
++		return 0;
++	}
++	vm_shared_region_t sr = vm_shared_region_get(current_task());
++	if (!sr) {
++		*status = 0x20000;
++		return 0;
++	}
++	uintptr_t base = 0x180000000ULL + sr->sr_slide;
++	vm_shared_region_deallocate(sr);
++	unsigned n = backtrace_user(bt, limit < 24 ? limit : 24, NULL, &info);
++	*status = ((unsigned)info.btui_error << 8) | (unsigned)info.btui_info;
++	for (unsigned i = 0; i < n; i++) {
++		uintptr_t delta = bt[i] - base;
++		frames[i] = delta < 0x90000000ULL ? (unsigned)delta : 0;
++	}
++	return n;
++}
++
++#define SH_WAIT_MAX 40
++struct sh_wait {
++	unsigned ready, pid, name, n, status, pc[24];
++	uint64_t tid, signal_tid;
++	unsigned blocked, done, result, signal_result, reported;
++};
++static struct sh_wait sh_waits[SH_WAIT_MAX];
++static unsigned sh_seen, sh_focus, sh_dropped;
++static uint64_t sh_tid_bits;
++
++/* Keep the last eight slots reserved for known HID wait sites. */
++static struct sh_wait *
++sh_wait_start(mach_port_name_t name)
++{
++	char who[32] = {};
++	proc_selfname(who, sizeof(who));
++	if (strcmp(who, "backboardd")) {
++		return NULL;
++	}
++	int pid = proc_selfpid();
++	__atomic_store_n(&sagit_hid_pid, pid, __ATOMIC_RELAXED);
++	unsigned slot = __atomic_fetch_add(&sh_seen, 1u, __ATOMIC_RELAXED);
++	if (slot >= 128) {
++		__atomic_fetch_add(&sh_dropped, 1u, __ATOMIC_RELAXED);
++		return NULL;
++	}
++	unsigned pc[24], status;
++	unsigned n = sagit_hid_bt(pc, 24, &status);
++	if (slot >= SH_WAIT_MAX - 8) {
++		bool hit = false;
++		for (unsigned i = 0; i < n; i++) {
++			hit |= pc[i] == 0xe58d5d4 || pc[i] == 0xe549a38 ||
++			    pc[i] == 0xe570074 || pc[i] == 0xe585994;
++		}
++		if (!hit || (slot = __atomic_fetch_add(&sh_focus, 1u, __ATOMIC_RELAXED)) >= 8) {
++			__atomic_fetch_add(&sh_dropped, 1u, __ATOMIC_RELAXED);
++			return NULL;
++		}
++		slot += SH_WAIT_MAX - 8;
++	}
++	struct sh_wait *w = &sh_waits[slot];
++	w->pid = (unsigned)pid;
++	w->tid = thread_tid(current_thread());
++	w->name = name;
++	w->n = n;
++	w->status = status;
++	for (unsigned i = 0; i < n; i++) {
++		w->pc[i] = pc[i];
++	}
++	__atomic_store_n(&w->ready, 1u, __ATOMIC_RELEASE);
++	__atomic_fetch_or(&sh_tid_bits, 1ULL << (w->tid & 63), __ATOMIC_RELAXED);
++	return w;
++}
++
++/* Only atomic publication here. Do not call into the BSD or VM layers from
++ * the handoff or continuation paths. Identity and stack are immutable once published. */
++static struct sh_wait *
++sh_pending(uint64_t tid, unsigned pid, unsigned name)
++{
++	if (tid && !(__atomic_load_n(&sh_tid_bits, __ATOMIC_RELAXED) & (1ULL << (tid & 63)))) {
++		return NULL;
++	}
++	for (unsigned i = 0; i < SH_WAIT_MAX; i++) {
++		struct sh_wait *w = &sh_waits[i];
++		if (__atomic_load_n(&w->ready, __ATOMIC_ACQUIRE) &&
++		    !__atomic_load_n(&w->done, __ATOMIC_ACQUIRE) &&
++		    (tid ? w->tid == tid : (w->pid == pid && w->name == name))) {
++			return w;
++		}
++	}
++	return NULL;
++}
++
++static void
++sh_finish(struct sh_wait *w, kern_return_t kr)
++{
++	if (w) {
++		w->result = (unsigned)kr;
++		__atomic_store_n(&w->done, 1u, __ATOMIC_RELEASE);
++	}
++}
++
++void
++sagit_hid_sema_report(int tick)
++{
++	unsigned total = 0, pending = 0;
++	for (unsigned i = 0; i < SH_WAIT_MAX; i++) {
++		struct sh_wait *w = &sh_waits[i];
++		if (!__atomic_load_n(&w->ready, __ATOMIC_ACQUIRE)) {
++			continue;
++		}
++		unsigned done = __atomic_load_n(&w->done, __ATOMIC_ACQUIRE);
++		unsigned blocked = __atomic_load_n(&w->blocked, __ATOMIC_ACQUIRE);
++		uint64_t sig = __atomic_load_n(&w->signal_tid, __ATOMIC_ACQUIRE);
++		unsigned state = 1u | (done << 1) | (blocked << 2) | ((sig != 0) << 3);
++		total++;
++		pending += !done;
++		if (w->reported == state) {
++			continue;
++		}
++		printf("D347 wait=%u pid=%u tid=%llu block=%u done=%u rc=%x sig=%llu src=%x n=%u status=%x\n",
++		    i + 1, w->pid, (unsigned long long)w->tid, blocked, done,
++		    done ? w->result : 0, (unsigned long long)sig,
++		    sig ? __atomic_load_n(&w->signal_result, __ATOMIC_RELAXED) : 0, w->n, w->status);
++		if (!w->reported) {
++			for (unsigned j = 0; j < w->n; j += 8) {
++				const unsigned *a = w->pc + j;
++				printf("D347 bt=%u at=%u %x %x %x %x %x %x %x %x\n",
++				    i + 1, j, a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]);
++			}
++		}
++		w->reported = state;
++	}
++	printf("D347 sem t=%d seen=%u saved=%u pending=%u drop=%u\n", tick,
++	    __atomic_load_n(&sh_seen, __ATOMIC_RELAXED), total, pending,
++	    __atomic_load_n(&sh_dropped, __ATOMIC_RELAXED));
++}
++#endif
++
+ static const uint8_t semaphore_event;
+ #define SEMAPHORE_EVENT CAST_EVENT64_T(&semaphore_event)
+ 
+@@ -533,9 +694,22 @@ semaphore_signal_internal_trap(mach_port_name_t sema_name)
+ 
+ 	kr = port_name_to_semaphore(sema_name, &semaphore);
+ 	if (kr == KERN_SUCCESS) {
++#if defined(SAGIT)
++		struct sh_wait *trace = NULL;
++		int watch = __atomic_load_n(&sagit_hid_pid, __ATOMIC_RELAXED);
++		if (watch > 0 && watch == proc_selfpid()) {
++			trace = sh_pending(0, (unsigned)watch, sema_name);
++		}
++#endif
+ 		kr = semaphore_signal_internal(semaphore,
+ 		    THREAD_NULL,
+ 		    SEMAPHORE_SIGNAL_PREPOST);
++#if defined(SAGIT)
++		if (trace) {
++			__atomic_store_n(&trace->signal_result, (unsigned)kr, __ATOMIC_RELAXED);
++			__atomic_store_n(&trace->signal_tid, thread_tid(current_thread()), __ATOMIC_RELEASE);
++		}
++#endif
+ 		semaphore_dereference(semaphore);
+ 		if (kr == KERN_NOT_WAITING) {
+ 			kr = KERN_SUCCESS;
+@@ -644,6 +818,9 @@ semaphore_wait_continue(void *arg __unused, wait_result_t wr)
+ 
+ 	assert(self->handoff_thread == THREAD_NULL);
+ 	assert(caller_cont != NULL);
++#if defined(SAGIT)
++	sh_finish(sh_pending(thread_tid(self), 0, 0), semaphore_convert_wait_result(wr));
++#endif
+ 	(*caller_cont)(semaphore_convert_wait_result(wr));
+ }
+ 
+@@ -769,6 +946,12 @@ semaphore_wait_internal(
+ 		self->sth_waitsemaphore = wait_semaphore;
+ 		self->sth_signalsemaphore = signal_semaphore;
+ 
++#if defined(SAGIT)
++		struct sh_wait *trace = sh_pending(thread_tid(self), 0, 0);
++		if (trace) {
++			__atomic_store_n(&trace->blocked, 1u, __ATOMIC_RELEASE);
++		}
++#endif
+ 		thread_handoff_parameter(handoff_thread, semaphore_wait_continue,
+ 		    NULL, handoff_option);
+ 	} else {
+@@ -847,10 +1030,16 @@ semaphore_wait_trap_internal(
+ 
+ 	kr = port_name_to_semaphore(name, &semaphore);
+ 	if (kr == KERN_SUCCESS) {
++#if defined(SAGIT)
++		struct sh_wait *trace = sh_wait_start(name);
++#endif
+ 		kr = semaphore_wait_internal(semaphore,
+ 		    SEMAPHORE_NULL,
+ 		    0ULL, SEMAPHORE_OPTION_NONE,
+ 		    caller_cont);
++#if defined(SAGIT)
++		sh_finish(trace, kr);
++#endif
+ 		semaphore_dereference(semaphore);
+ 	}
+ 	return kr;
