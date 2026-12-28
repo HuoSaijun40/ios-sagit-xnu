@@ -1005,67 +1005,13 @@ index aad9f3b..272653d 100644
  	assert(result == KERN_SUCCESS);
  #else
 diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
-index 8e29586..061dd0b 100644
+index 8e29586..d2e89ec 100644
 --- a/osfmk/kern/sched_prim.c
 +++ b/osfmk/kern/sched_prim.c
-@@ -1884,6 +1884,61 @@ thread_bind_internal(
+@@ -1884,6 +1884,7 @@ thread_bind_internal(
  	return prev;
  }
  
-+#if defined(SAGIT)
-+/*
-+ * SAGIT: on a single-CPU bring-up process 1's main thread ends up TH_RUN but
-+ * never dispatched, so pin it to the boot processor while it is still waiting.
-+ *
-+ * With a second processor registered that pin is what starves it: the boot
-+ * thread is BASEPRI_VM (91) and the IOKit matching/config threads are
-+ * BASEPRI_KERNEL (81), both above the user task's priority 31, so a thread
-+ * bound to the boot CPU can sit on its runq while every higher-priority
-+ * kernel thread keeps running there.  Leaving it unbound lets the scheduler
-+ * place it on the other core (or after the boot thread blocks in
-+ * processor_start() for the secondary), which is what makes boot reliable.
-+ *
-+ * thread_bind_internal() asserts runq == PROCESSOR_NULL, which is only true
-+ * before the wakeup; it is also static to this file, hence the helper lives
-+ * here.
-+ */
-+void
-+sagit_thread_pin_to_boot(thread_t thread)
-+{
-+	processor_t prev = PROCESSOR_NULL;
-+	processor_t now = PROCESSOR_NULL;
-+	boolean_t bound = FALSE;
-+	unsigned int ncpu;
-+	int pri = 0;
-+	spl_t spl;
-+
-+	spl = splsched();
-+	thread_lock(thread);
-+	pri = thread->sched_pri;
-+	ncpu = processor_count;
-+	if (ncpu <= 1 && thread->runq == PROCESSOR_NULL) {
-+		prev = thread_bind_internal(thread, master_processor);
-+		now = thread->bound_processor;
-+		bound = TRUE;
-+	}
-+	thread_unlock(thread);
-+	splx(spl);
-+
-+	/*
-+	 * Console I/O is refused while interrupts are disabled:
-+	 * osfmk/console/serial_console.c console_io_allowed() panics, so the
-+	 * report is emitted after splx(), never inside the scheduling window.
-+	 */
-+	if (ncpu > 1) {
-+		printf("SAGIT PIN: %u cpus, left unbound, sched_pri %d\n", ncpu, pri);
-+	} else if (bound) {
-+		printf("SAGIT PIN: bound to master %p (was %p), sched_pri %d\n",
-+		    (void *)now, (void *)prev, pri);
-+	} else {
-+		printf("SAGIT PIN: already queued, left alone, sched_pri %d\n", pri);
-+	}
-+}
-+#endif /* SAGIT */
 +
  /*
   * thread_vm_bind_group_add:
@@ -1279,3 +1225,60 @@ index 6ff4ee2..f644bd2 100644
  #else /* XNU_PLATFORM_MacOSX */
  #define ZONE_MAP_MAX            (8ULL << 30)
  #define ZONE_MAP_VA_SIZE        (24ULL << 30)
+diff --git a/osfmk/arm/arm_timer.c b/osfmk/arm/arm_timer.c
+index 72f7209..e6d2200 100644
+--- a/osfmk/arm/arm_timer.c
++++ b/osfmk/arm/arm_timer.c
+@@ -290,3 +290,52 @@ timer_call_get_priority_params(void)
+ {
+ 	return &tcoal_prio_params_init;
+ }
++
++#if defined(SAGIT)
++#include <os/atomic_private.h>
++#include <kern/misc_protos.h>
++#include <kern/locks.h>
++
++/* Read existing counters only. Do not send IPIs to sample another CPU. */
++void sagit_clock_report(int);
++int sagit_timer_owner(timer_call_t);
++void
++sagit_clock_report(int tick)
++{
++	for (unsigned i = 0; i < ml_get_cpu_count() && i < 2; i++) {
++		cpu_data_t *c = cpu_datap((int)i);
++		if (!c) {
++			continue;
++		}
++		uint64_t now = mach_absolute_time();
++		uint64_t deadline = os_atomic_load(&c->rtclock_timer.deadline, relaxed);
++		uint64_t pop = os_atomic_load(&c->rtcPop, relaxed);
++		printf("D352 clk t=%d cpu=%u irq=%llu now=%llu deadline=%llu rtc=%llu sig=0x%x\n",
++		    tick, i, (unsigned long long)os_atomic_load(&c->cpu_stat.timer_cnt, relaxed),
++		    (unsigned long long)now, (unsigned long long)deadline,
++		    (unsigned long long)pop, (unsigned)os_atomic_load(&c->cpu_signal, relaxed));
++	}
++}
++
++/* Called with interrupts masked and the thread-call group locked.
++ * Compare queue identities only, never follow a saved queue pointer. */
++int
++sagit_timer_owner(timer_call_t call)
++{
++	if (!simple_lock_try(&call->tc_lock, LCK_GRP_NULL)) {
++		return -3;
++	}
++	queue_head_t *q = call->tc_queue;
++	simple_unlock(&call->tc_lock);
++	if (!q) {
++		return -1;
++	}
++	for (unsigned i = 0; i < ml_get_cpu_count() && i < 2; i++) {
++		cpu_data_t *c = cpu_datap((int)i);
++		if (c && q == &c->rtclock_timer.queue.head) {
++			return (int)i;
++		}
++	}
++	return -2;
++}
++#endif

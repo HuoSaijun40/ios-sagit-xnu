@@ -153,7 +153,7 @@ index c64e636..6fd3df9 100644
  			break;
  		case 3:
 diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
-index 4df41ba..8b7dbce 100644
+index 4df41ba..944163b 100644
 --- a/bsd/kern/bsd_init.c
 +++ b/bsd/kern/bsd_init.c
 @@ -148,6 +148,24 @@
@@ -786,7 +786,7 @@ index 4df41ba..8b7dbce 100644
  
  	bsd_init_kprintf("calling mountroot_post_hook\n");
  
-@@ -1045,15 +1515,42 @@ bsd_init(void)
+@@ -1045,15 +1515,52 @@ bsd_init(void)
  	 */
  	machine_timeout_bsd_init();
  #endif /* DEVELOPMENT || DEBUG */
@@ -797,6 +797,10 @@ index 4df41ba..8b7dbce 100644
 +#if defined(SAGIT)
 +	sagit_diag_arm_panic_timer();
 +	printf("SAGIT BI 5/8: bsd_init returning\n");
++	{
++		extern void sagit_log_checkpoint(unsigned);
++		sagit_log_checkpoint(5);
++	}
 +#endif
  	bsd_init_kprintf("done\n");
 +#if defined(SAGIT)
@@ -826,10 +830,16 @@ index 4df41ba..8b7dbce 100644
  	proc_t p = current_proc();
  
 +	printf("SAGIT BI 6/8: bsdinit_task entered\n");
++#if defined(SAGIT)
++	{
++		extern void sagit_log_checkpoint(unsigned);
++		sagit_log_checkpoint(6);
++	}
++#endif
  	process_name("init", p);
  
  	/* Set up exception-to-signal reflection */
-@@ -1064,6 +1561,7 @@ bsdinit_task(void)
+@@ -1064,6 +1571,7 @@ bsdinit_task(void)
  #endif
  
  	vm_init_before_launchd();
@@ -837,7 +847,7 @@ index 4df41ba..8b7dbce 100644
  
  #if CONFIG_XNUPOST
  	int result = bsd_list_tests();
-@@ -1075,6 +1573,138 @@ bsdinit_task(void)
+@@ -1075,6 +1583,138 @@ bsdinit_task(void)
  
  	bsd_init_kprintf("bsd_do_post - done");
  
@@ -976,7 +986,7 @@ index 4df41ba..8b7dbce 100644
  	load_init_program(p);
  	lock_trace = 1;
  }
-@@ -1145,14 +1775,17 @@ bsd_utaskbootstrap(void)
+@@ -1145,14 +1785,17 @@ bsd_utaskbootstrap(void)
  	thread_t thread;
  	struct uthread *ut;
  
@@ -994,7 +1004,7 @@ index 4df41ba..8b7dbce 100644
  #if __PROC_INTERNAL_DEBUG
  	if (initproc == PROC_NULL) {
  		panic("bsd_utaskbootstrap: initproc not set");
-@@ -1160,6 +1793,7 @@ bsd_utaskbootstrap(void)
+@@ -1160,6 +1803,7 @@ bsd_utaskbootstrap(void)
  #endif
  
  	zalloc_first_proc_made();
@@ -1002,7 +1012,7 @@ index 4df41ba..8b7dbce 100644
  
  	/*
  	 * Since we aren't going back out the normal way to our parent,
-@@ -1167,14 +1801,49 @@ bsd_utaskbootstrap(void)
+@@ -1167,14 +1811,46 @@ bsd_utaskbootstrap(void)
  	 */
  	proc_signalend(initproc, 0);
  	proc_transend(initproc, 0);
@@ -1015,13 +1025,10 @@ index 4df41ba..8b7dbce 100644
  
  	ipc_task_enable(get_threadtask(thread));
 +	printf("SAGIT CL U7: ipc_task_enable done\n");
-+
-+#if defined(SAGIT)
-+	{
-+		extern void sagit_thread_pin_to_boot(thread_t);
  
-+		sagit_thread_pin_to_boot(thread);
-+	}
++#if defined(SAGIT)
++	/* Leave PID 1 on the normal scheduler path on every topology. */
++	printf("D352 init: no forced binding\n");
 +#endif
  	task_clear_return_wait(get_threadtask(thread), TCRW_CLEAR_ALL_WAIT);
 +	printf("SAGIT CL U8: task_clear_return_wait done\n");
@@ -1052,7 +1059,7 @@ index 4df41ba..8b7dbce 100644
  }
  
  static void
-@@ -1566,3 +2235,601 @@ netboot_root(void)
+@@ -1566,3 +2242,601 @@ netboot_root(void)
  	return 0;
  }
  #endif
@@ -4041,20 +4048,21 @@ index 30406d9..8da8ec8 100644
  			if (thread_call_cancel(&timer->mkt_thread_call)) {
  				timer->active--;
 diff --git a/osfmk/kern/thread_call.c b/osfmk/kern/thread_call.c
-index d59996f..28fd0f1 100644
+index d59996f..0adaf86 100644
 --- a/osfmk/kern/thread_call.c
 +++ b/osfmk/kern/thread_call.c
-@@ -74,6 +74,9 @@ static struct thread_call_group {
+@@ -74,6 +74,10 @@ static struct thread_call_group {
  
  	queue_head_t            pending_queue;
  	uint32_t                pending_count;
 +#if defined(SAGIT)
 +	unsigned sg_started, sg_finished, sg_pops;
++	unsigned sg_arms[TCF_COUNT], sg_fires[TCF_COUNT];
 +#endif
  
  	queue_head_t            delayed_queues[TCF_COUNT];
  	struct priority_queue_deadline_min delayed_pqueues[TCF_COUNT];
-@@ -265,6 +268,56 @@ thread_call_get_group(thread_call_t call)
+@@ -265,6 +269,65 @@ thread_call_get_group(thread_call_t call)
  	return &thread_call_groups[index];
  }
  
@@ -4091,6 +4099,9 @@ index d59996f..28fd0f1 100644
 +void
 +sagit_call_report(int tick)
 +{
++	extern void sagit_clock_report(int);
++	extern int sagit_timer_owner(timer_call_t);
++	sagit_clock_report(tick);
 +	for (unsigned i = 0; i < 2; i++) {
 +		thread_call_group_t g = &thread_call_groups[i ? THREAD_CALL_INDEX_KERNEL_HIGH : THREAD_CALL_INDEX_HIGH];
 +		spl_t s = disable_ints_and_lock(g);
@@ -4101,9 +4112,15 @@ index d59996f..28fd0f1 100644
 +		unsigned absolute = sg_due(g, TCF_ABSOLUTE, mach_absolute_time());
 +		unsigned cont = sg_due(g, TCF_CONTINUOUS, mach_continuous_time());
 +		unsigned pop = g->sg_pops;
++		unsigned aa = g->sg_arms[TCF_ABSOLUTE], ca = g->sg_arms[TCF_CONTINUOUS];
++		unsigned af = g->sg_fires[TCF_ABSOLUTE], cf = g->sg_fires[TCF_CONTINUOUS];
++		int ao = sagit_timer_owner(&g->delayed_timers[TCF_ABSOLUTE]);
++		int co = sagit_timer_owner(&g->delayed_timers[TCF_CONTINUOUS]);
 +		enable_ints_and_unlock(g, s);
 +		printf("D350 q t=%d kh=%u pending=%u active=%u idle=%u blocked=%u pop=%u start=%u done=%u abs=%u cont=%u\n",
 +		    tick, i, pending, active, idle, blocked, pop, start, done, absolute, cont);
++		printf("D352 group t=%d kh=%u absArm=%u absPop=%u absCpu=%d contArm=%u contPop=%u contCpu=%d\n",
++		    tick, i, aa, af, ao, ca, cf, co);
 +	}
 +}
 +#endif
@@ -4111,7 +4128,17 @@ index d59996f..28fd0f1 100644
  /* Lock held */
  static thread_call_flavor_t
  thread_call_get_flavor(thread_call_t call)
-@@ -1791,6 +1844,9 @@ thread_call_thread(
+@@ -859,6 +922,9 @@ _arm_delayed_call_timer(thread_call_t           new_call,
+ 	 */
+ 	uint64_t leeway = call->tc_pqlink.deadline - call->tc_soft_deadline;
+ 
++#if defined(SAGIT)
++	group->sg_arms[flavor]++;
++#endif
+ 	timer_call_enter_with_leeway(&group->delayed_timers[flavor], (timer_call_param_t)flavor,
+ 	    fire_at, leeway,
+ 	    TIMER_CALL_SYS_CRITICAL | TIMER_CALL_LEEWAY,
+@@ -1791,6 +1857,9 @@ thread_call_thread(
  			call->tc_flags |= THREAD_CALL_RUNNING;
  		}
  
@@ -4121,7 +4148,7 @@ index d59996f..28fd0f1 100644
  		thc_state.thc_call = call;
  		thc_state.thc_call_pending_timestamp = call->tc_pending_timestamp;
  		thc_state.thc_call_soft_deadline = call->tc_soft_deadline;
-@@ -1816,6 +1872,9 @@ thread_call_thread(
+@@ -1816,6 +1885,9 @@ thread_call_thread(
  
  		s = disable_ints_and_lock(group);
  
@@ -4131,12 +4158,13 @@ index d59996f..28fd0f1 100644
  		if (needs_finish) {
  			/* Release refcount, may free, may temporarily drop lock */
  			thread_call_finish(call, group, &s);
-@@ -1995,6 +2054,9 @@ thread_call_delayed_timer(timer_call_param_t p0, timer_call_param_t p1)
+@@ -1995,6 +2067,10 @@ thread_call_delayed_timer(timer_call_param_t p0, timer_call_param_t p1)
  	uint64_t        now;
  
  	thread_call_lock_spin(group);
 +#if defined(SAGIT)
 +	group->sg_pops++;
++	group->sg_fires[flavor]++;
 +#endif
  
  	if (flavor == TCF_CONTINUOUS) {

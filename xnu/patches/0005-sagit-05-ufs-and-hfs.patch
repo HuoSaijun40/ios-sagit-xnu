@@ -764,10 +764,10 @@ index 0000000..3bb08bb
 +#endif /* _BSD_DEV_SAGIT_GLINK_H_ */
 diff --git a/bsd/dev/sagit_ufs.c b/bsd/dev/sagit_ufs.c
 new file mode 100644
-index 0000000..439b55c
+index 0000000..84ced48
 --- /dev/null
 +++ b/bsd/dev/sagit_ufs.c
-@@ -0,0 +1,1514 @@
+@@ -0,0 +1,1541 @@
 +/*
 + * SAGIT internal UFS device, following the UFSHCI 2.1 specification.
 + *
@@ -1662,6 +1662,31 @@ index 0000000..439b55c
 +	return error;
 +}
 +
++/* Boot-only callers, outside the UFS lock. Do not depend on a timer
++ * wakeup or wait for a busy shared bounce buffer. Keep panic writes separate. */
++void sagit_log_checkpoint(unsigned);
++void
++sagit_log_checkpoint(unsigned step)
++{
++	extern void sagit_clock_report(int);
++	if (!sagit_log_base) {
++		return;
++	}
++	sagit_clock_report(-(int)step);
++	printf("D352 save step=%u begin\n", step);
++	if (!lck_mtx_try_lock(&sagit_ufs_lock)) {
++		printf("D352 save step=%u busy\n", step);
++		return;
++	}
++	int rc = sagit_log_flush_locked(false, false);
++	uint64_t seq = os_atomic_load(&sagit_log_seq, relaxed);
++	uint64_t bytes = os_atomic_load(&sagit_log_flushed, relaxed);
++	uint64_t sync = os_atomic_load(&sagit_log_sync_errs, relaxed);
++	lck_mtx_unlock(&sagit_ufs_lock);
++	printf("D352 save step=%u rc=%d seq=%llu bytes=%llu syncerr=%llu\n", step, rc,
++	    (unsigned long long)seq, (unsigned long long)bytes, (unsigned long long)sync);
++}
++
 +extern void sagit_console_state(int *used, int *nreserved);
 +extern void sagit_migration_probe(int tick);
 +static int sagit_probe_chan;
@@ -1699,6 +1724,7 @@ index 0000000..439b55c
 +	int ticks = 0;
 +
 +	printf("SAGIT PROBE: thread started\n");
++	sagit_log_checkpoint(2);
 +	for (;;) {
 +		(void)tsleep(&sagit_probe_chan, PZERO, "sagitprobe", hz * 5);
 +		ticks++;
@@ -1805,6 +1831,7 @@ index 0000000..439b55c
 +	printf("SAGIT LOG: console ring %u KiB at cache block 0x%llx (%llu MiB)\n",
 +	    (unsigned int)(SAGIT_LOG_BLOCKS * UFS_BLOCK >> 10),
 +	    (unsigned long long)first, (unsigned long long)(count * UFS_BLOCK >> 20));
++	sagit_log_checkpoint(1);
 +	if (kernel_thread_start(sagit_log_thread, NULL, &thread) == KERN_SUCCESS) {
 +		thread_deallocate(thread);
 +	}
