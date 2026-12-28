@@ -153,7 +153,7 @@ index c64e636..6fd3df9 100644
  			break;
  		case 3:
 diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
-index 4df41ba..2504b50 100644
+index 4df41ba..1263e29 100644
 --- a/bsd/kern/bsd_init.c
 +++ b/bsd/kern/bsd_init.c
 @@ -148,6 +148,24 @@
@@ -1052,7 +1052,7 @@ index 4df41ba..2504b50 100644
  }
  
  static void
-@@ -1566,3 +2235,571 @@ netboot_root(void)
+@@ -1566,3 +2235,599 @@ netboot_root(void)
  	return 0;
  }
  #endif
@@ -1541,12 +1541,25 @@ index 4df41ba..2504b50 100644
 +	}
 +}
 +
++#if defined(SAGIT)
++int sagit_lsd_pid(void);
++int
++sagit_lsd_pid(void)
++{
++	proc_t p = current_proc();
++	return p && p->p_name[0] == 'l' && !strcmp(p->p_name, "lsd") ? proc_getpid(p) : 0;
++}
++#endif
++
 +void
 +sagit_migration_probe(int tick)
 +{
 +	struct proc *p;
 +	int nproc = 0, nsb = 0, nbb = 0;
 +	int bbpid = 0, sbpid = 0, dmpid = 0;
++#if defined(SAGIT)
++	int ls[2] = {}, nls = 0;
++#endif
 +	char mig[96];
 +	size_t miglen = 0;
 +	int sent, migpl, dmpl, bh;
@@ -1561,6 +1574,13 @@ index 4df41ba..2504b50 100644
 +		} else if (strcmp(p->p_name, "backboardd") == 0) {
 +			nbb++;
 +			bbpid = proc_getpid(p);
++#if defined(SAGIT)
++		} else if (!strcmp(p->p_name, "lsd")) {
++			if (nls < 2) {
++				ls[nls] = proc_getpid(p);
++			}
++			nls++;
++#endif
 +		} else if (sagit_probe_name_has(p->p_name, "migrat")) {
 +			if (!strcmp(p->p_name, "com.apple.datamigrator")) {
 +				dmpid = proc_getpid(p);
@@ -1590,6 +1610,14 @@ index 4df41ba..2504b50 100644
 +		sagit_hid_report(tick, bbpid);
 +		extern void sagit_ui_report(int);
 +		sagit_ui_report(tick);
++		extern void sagit_lsd_report(int);
++		printf("D349 lsd t=%d count=%d pids=%d/%d\n", tick, nls, ls[0], ls[1]);
++		sagit_lsd_report(tick);
++		if (tick > 1) {
++			for (int j = 0; j < 2 && j < nls; j++) {
++				sagit_display_sample(ls[j], "lsd", tick, tick == 4 || tick == 8 || tick >= 12);
++			}
++		}
 +#endif
 +		sagit_frame_report();
 +		if (tick > 1) {
@@ -2787,15 +2815,16 @@ index 82607ee..2b72454 100644
  	}
  	break;
 diff --git a/osfmk/ipc/mach_msg.c b/osfmk/ipc/mach_msg.c
-index 9771464..08bea15 100644
+index 9771464..d615819 100644
 --- a/osfmk/ipc/mach_msg.c
 +++ b/osfmk/ipc/mach_msg.c
-@@ -754,6 +754,221 @@ mach_msg_copyin_user_header(
+@@ -754,6 +754,424 @@ mach_msg_copyin_user_header(
  }
  #endif /* XNU_TARGET_OS_OSX || XNU_TARGET_OS_IOS */
  
 +#if defined(SAGIT)
 +#include <vm/vm_shared_region.h>
++#include <kern/clock.h>
 +#include <libkern/copyio.h>
 +extern int proc_selfpid(void);
 +extern void proc_selfname(char *, int);
@@ -2810,7 +2839,14 @@ index 9771464..08bea15 100644
 +	int qc, fresh, main, bk, bound, same, disabled, enabled, flip,
 +	    demand, active, hw, source, timer;
 +};
++struct su_timing {
++	unsigned mk[5], serial, period;
++	int valid, match, linked, future, lag, pending, ticked;
++};
++extern int sagit_timer_sample(mach_port_name_t, unsigned *);
++
 +struct su_snap {
++	struct su_timing timing;
 +	struct su_fields f;
 +	unsigned seq, state_seq, changes, blocked, allowed, n, status, send, timed, pc[24];
 +};
@@ -2849,8 +2885,38 @@ index 9771464..08bea15 100644
 +}
 +
 +static void
-+su_read(struct su_fields *f, bool bb)
++su_timing_read(struct su_timing *t, uint64_t slide, uint64_t server, uint64_t timer)
 +{
++	uint64_t cb, source, interval, deadline, serial, last, gate, target;
++	uint32_t insn, name;
++	if (!su_object(timer) || !SU_GET(0x1883481a4ULL + slide, insn) || insn != 0xf905e501u ||
++	    !SU_GET(0x1882b1874ULL + slide, insn) || insn != 0xf9017296u ||
++	    !SU_GET(0x1882b239cULL + slide, insn) || insn != 0xf9007288u ||
++	    !SU_GET(timer + 0x78, name) || !SU_GET(timer + 0x88, source) ||
++	    !SU_GET(timer + 0x90, cb) || !SU_GET(timer + 0xd8, interval) ||
++	    !SU_GET(timer + 0xe0, deadline) || !SU_GET(0x1dcf3cbc8ULL + slide, serial) ||
++	    !SU_GET(server + 0x2e0, last) || !SU_GET(server + 0x2d8, gate) ||
++	    !SU_GET(server + 0x2b0, target)) {
++		return;
++	}
++	t->valid = 1;
++	t->linked = !!source;
++	t->match = cb == 0x1883480a4ULL + slide;
++	t->period = interval > 0xffffffffULL ? 0xffffffffu : (unsigned)interval;
++	t->serial = (unsigned)serial;
++	t->future = deadline > mach_absolute_time();
++	t->lag = gate > last;
++	t->pending = (target & 0x7ff0000000000000ULL) != 0x7ff0000000000000ULL;
++	t->ticked = !!last;
++	if (sagit_timer_sample(name, t->mk)) {
++		t->valid = 2;
++	}
++}
++
++static void
++su_read(struct su_fields *f, bool bb, struct su_timing *t)
++{
++	*t = (struct su_timing){};
 +	*f = (struct su_fields){ -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1 };
 +	task_t task = current_task();
 +	vm_shared_region_t sr = vm_shared_region_get(task);
@@ -2920,7 +2986,166 @@ index 9771464..08bea15 100644
 +	}
 +	if (SU_GET(server + 0x278, ptr)) {
 +		f->timer = !!ptr;
++		if (ptr) {
++			su_timing_read(t, slide, server, ptr);
++		}
 +	}
++}
++
++/* 0302: lsd may start before the first probe. Only a matching process
++ * samples itself. No message payload, port, session key or address is logged. */
++extern int sagit_lsd_pid(void);
++void sagit_lsd_sample(int);
++void sagit_lsd_report(int);
++struct sl_frame {
++	unsigned seq, n, status, pc[24];
++	int op, sessions, db, seed;
++};
++struct sl_thread {
++	uint64_t tid;
++	unsigned busy, seen, hits, reported, focus_reported, prints;
++	int pid;
++	struct sl_frame last, focus;
++};
++static struct sl_thread sl_threads[48];
++static unsigned sl_full, sl_raced;
++
++static void
++sl_session(struct sl_frame *a)
++{
++	uint64_t map, size, node, session, db, check;
++	uint32_t insn, flags;
++	a->sessions = a->db = a->seed = -1;
++	vm_shared_region_t sr = vm_shared_region_get(current_task());
++	if (!sr) {
++		return;
++	}
++	uint64_t slide = sr->sr_slide;
++	vm_shared_region_deallocate(sr);
++	if (!SU_GET(0x181bed938ULL + slide, insn) || insn != 0xf942d500u ||
++	    !SU_GET(0x181c82c4cULL + slide, insn) || insn != 0xf9400c14u ||
++	    !SU_GET(0x181c834b4ULL + slide, insn) || insn != 0xb9000008u ||
++	    !SU_GET(0x1e1ee65a8ULL + slide, map)) {
++		return;
++	}
++	if (!map) {
++		a->sessions = 0;
++		return;
++	}
++	if (!su_object(map) || !SU_GET(map + 0x18, size)) {
++		return;
++	}
++	/* 2 means multiple. Never infer which session a request belongs to. */
++	a->sessions = size > 1 ? 2 : (int)size;
++	if (size == 1 && SU_GET(map + 0x10, node) && su_object(node) &&
++	    SU_GET(node + 0x18, session) && su_object(session) &&
++	    SU_GET(session, flags) && SU_GET(session + 0x18, db) &&
++	    SU_GET(map + 0x10, check) && check == node &&
++	    SU_GET(map + 0x18, check) && check == 1) {
++		a->seed = !!(flags & 2);
++		a->db = !!db;
++	}
++}
++
++void
++sagit_lsd_sample(int op)
++{
++	int pid = sagit_lsd_pid();
++	if (!pid || !ml_get_interrupts_enabled() || get_preemption_level()) {
++		return;
++	}
++	uint64_t tid = thread_tid(current_thread());
++	for (unsigned i = 0; i < 48; i++) {
++		struct sl_thread *s = &sl_threads[i];
++		uint64_t id = __atomic_load_n(&s->tid, __ATOMIC_RELAXED);
++		if (!id && __atomic_compare_exchange_n(&s->tid, &id, tid, false,
++		    __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
++			id = tid;
++		}
++		if (id != tid) {
++			continue;
++		}
++		unsigned zero = 0;
++		if (!__atomic_compare_exchange_n(&s->busy, &zero, 1u, false,
++		    __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
++			__atomic_fetch_add(&sl_raced, 1u, __ATOMIC_RELAXED);
++			return;
++		}
++		s->pid = pid;
++		unsigned seq = ++s->seen;
++		if (seq <= 1024 || (seq <= 8192 && !(seq & 31))) {
++			struct sl_frame *a = &s->last;
++			*a = (struct sl_frame){ .seq = seq, .op = op };
++			a->n = sagit_hid_bt(a->pc, 24, &a->status);
++			sl_session(a);
++			for (unsigned j = 0; j < a->n; j++) {
++				unsigned pc = a->pc[j];
++				if ((pc >= 0x1bfcac4 && pc < 0x1bfcbe0) ||
++				    (pc >= 0x1ca8a18 && pc < 0x1ca8e7c) ||
++				    (pc >= 0x1c8af3c && pc < 0x1c8b1e0) ||
++				    pc == 0x1c04370 || pc == 0x1cc4990 || pc == 0x1bf67c4) {
++					s->hits++;
++					s->focus = *a;
++					break;
++				}
++			}
++		}
++		__atomic_store_n(&s->busy, 0u, __ATOMIC_RELEASE);
++		return;
++	}
++	__atomic_fetch_add(&sl_full, 1u, __ATOMIC_RELAXED);
++}
++
++static void
++sl_dump(uint64_t tid, const char *kind, const struct sl_frame *a)
++{
++	printf("D349 stack=%llu kind=%s seq=%u op=%d sessions=%d db=%d seeding=%d n=%u status=%u\n",
++	    (unsigned long long)tid, kind, a->seq, a->op, a->sessions, a->db, a->seed, a->n, a->status);
++	for (unsigned j = 0; j < a->n; j += 8) {
++		const unsigned *v = a->pc + j;
++		printf("D349 bt=%llu at=%u %x %x %x %x %x %x %x %x\n",
++		    (unsigned long long)tid, j, v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]);
++	}
++}
++
++void
++sagit_lsd_report(int tick)
++{
++	unsigned used = 0, busy = 0;
++	for (unsigned i = 0; i < 48; i++) {
++		struct sl_thread *s = &sl_threads[i];
++		uint64_t tid = __atomic_load_n(&s->tid, __ATOMIC_RELAXED);
++		if (!tid) {
++			continue;
++		}
++		used++;
++		unsigned zero = 0;
++		if (!__atomic_compare_exchange_n(&s->busy, &zero, 1u, false,
++		    __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
++			busy++;
++			continue;
++		}
++		unsigned seen = s->seen, hits = s->hits;
++		int pid = s->pid;
++		struct sl_frame a = s->last, b = s->focus;
++		__atomic_store_n(&s->busy, 0u, __ATOMIC_RELEASE);
++		if (!a.seq || s->reported == seen || s->prints >= 16) {
++			continue;
++		}
++		s->prints++;
++		printf("D349 ls t=%d pid=%d tid=%llu seen=%u seq=%u hits=%u op=%d sessions=%d db=%d seeding=%d\n",
++		    tick, pid, (unsigned long long)tid, seen, a.seq, hits, a.op, a.sessions, a.db, a.seed);
++		if (b.seq != s->focus_reported && b.seq != a.seq) {
++			sl_dump(tid, "focus", &b);
++		}
++		if (s->reported < a.seq) {
++			sl_dump(tid, "last", &a);
++		}
++		s->reported = seen;
++		s->focus_reported = b.seq;
++	}
++	printf("D349 slots t=%d used=%u full=%u busy=%u race=%u\n", tick, used,
++	    __atomic_load_n(&sl_full, __ATOMIC_RELAXED), busy, __atomic_load_n(&sl_raced, __ATOMIC_RELAXED));
 +}
 +#undef SU_GET
 +
@@ -2951,7 +3176,7 @@ index 9771464..08bea15 100644
 +	struct su_snap *a = &slot->snap;
 +	if (!a->state_seq || seq <= 256 || !(seq & 7)) {
 +		struct su_fields next;
-+		su_read(&next, slot == su_slots);
++		su_read(&next, slot == su_slots, &a->timing);
 +		if (a->state_seq && __builtin_memcmp(&next, &a->f, sizeof(next))) {
 +			a->changes++;
 +		}
@@ -2994,6 +3219,12 @@ index 9771464..08bea15 100644
 +		    (unsigned long long)tid, __atomic_load_n(&slot->seen, __ATOMIC_RELAXED),
 +		    a.seq, a.state_seq, a.changes, a.blocked, a.allowed, f.qc, f.fresh, f.main, f.bk, f.bound, f.same,
 +		    f.disabled, f.enabled, f.flip, f.demand, f.active, f.hw, f.source, f.timer);
++		if (!i) {
++			struct su_timing t = a.timing;
++			printf("D349 clock t=%d state=%u valid=%d cb=%d src=%d period=%u future=%d serial=%u ticked=%d lag=%d finite=%d arm=%u fire=%u fail=%u cancel=%u armed=%u\n",
++			    tick, a.state_seq, t.valid, t.match, t.linked, t.period, t.future, t.serial,
++			    t.ticked, t.lag, t.pending, t.mk[0], t.mk[1], t.mk[2], t.mk[3], t.mk[4]);
++		}
 +		if (slot->reported == a.seq) {
 +			continue;
 +		}
@@ -3012,7 +3243,7 @@ index 9771464..08bea15 100644
  /*
   *  Routine:    mach_msg_trap_send [internal]
   *  Purpose:
-@@ -851,7 +1066,40 @@ mach_msg_trap_send(
+@@ -851,7 +1269,40 @@ mach_msg_trap_send(
  		return mr;
  	}
  
@@ -3053,11 +3284,14 @@ index 9771464..08bea15 100644
  
  	if (mr != MACH_MSG_SUCCESS) {
  		/* we still have the kmsg */
-@@ -895,6 +1143,19 @@ mach_msg_trap_receive(
+@@ -895,6 +1346,22 @@ mach_msg_trap_receive(
  
  	assert(option64 & MACH64_RCV_MSG);
  
 +#if defined(SAGIT)
++	if (!(option64 & MACH_RCV_TIMEOUT) || msg_timeout != 0) {
++		sagit_lsd_sample(0);
++	}
 +	extern int sagit_hid_pid;
 +	extern void sagit_hid_sample(unsigned);
 +	if (__improbable(__atomic_load_n(&sagit_hid_pid, __ATOMIC_RELAXED) > 0) &&
@@ -3074,14 +3308,21 @@ index 9771464..08bea15 100644
  	if (mr != MACH_MSG_SUCCESS) {
  		return mr;
 diff --git a/bsd/dev/arm/systemcalls.c b/bsd/dev/arm/systemcalls.c
-index 7fd9be1..04caccf 100644
+index 7fd9be1..5046119 100644
 --- a/bsd/dev/arm/systemcalls.c
 +++ b/bsd/dev/arm/systemcalls.c
-@@ -125,6 +125,14 @@ unix_syscall(
+@@ -125,6 +125,21 @@ unix_syscall(
  	}
  
  	uthread->uu_flag |= UT_NOTCANCELPT;
 +#if defined(SAGIT)
++	extern void sagit_lsd_sample(int);
++	if (__improbable(proc->p_name[0] == 'l') &&
++	    (code == SYS_ulock_wait || code == SYS_ulock_wait2 ||
++	    code == SYS_psynch_mutexwait || code == SYS_psynch_cvwait ||
++	    code == SYS_kevent_id || code == SYS_kevent_qos || code == SYS_workq_kernreturn)) {
++		sagit_lsd_sample(code);
++	}
 +	extern int sagit_hid_pid;
 +	extern void sagit_hid_sample(unsigned);
 +	if (__improbable(uthread->uu_kqr_bound != NULL) && code &&
@@ -3405,10 +3646,10 @@ index 849316c..9a8a6a7 100644
  	           uap->eventlist, uap->nevents, flags, kectx, retval);
  }
 diff --git a/osfmk/kern/sync_sema.c b/osfmk/kern/sync_sema.c
-index 585f0d0..7d08578 100644
+index 585f0d0..ae7368e 100644
 --- a/osfmk/kern/sync_sema.c
 +++ b/osfmk/kern/sync_sema.c
-@@ -57,6 +57,168 @@
+@@ -57,6 +57,169 @@
  #include <kern/zalloc.h>
  #include <kern/mach_param.h>
  
@@ -3428,6 +3669,7 @@ index 585f0d0..7d08578 100644
 +unsigned sagit_hid_bt(unsigned *, unsigned, unsigned *);
 +void sagit_hid_sema_report(int);
 +extern int sagit_hid_pid;
++extern void sagit_lsd_sample(int);
 +
 +unsigned
 +sagit_hid_bt(unsigned *frames, unsigned limit, unsigned *status)
@@ -3577,7 +3819,7 @@ index 585f0d0..7d08578 100644
  static const uint8_t semaphore_event;
  #define SEMAPHORE_EVENT CAST_EVENT64_T(&semaphore_event)
  
-@@ -533,9 +695,22 @@ semaphore_signal_internal_trap(mach_port_name_t sema_name)
+@@ -533,9 +696,22 @@ semaphore_signal_internal_trap(mach_port_name_t sema_name)
  
  	kr = port_name_to_semaphore(sema_name, &semaphore);
  	if (kr == KERN_SUCCESS) {
@@ -3600,7 +3842,7 @@ index 585f0d0..7d08578 100644
  		semaphore_dereference(semaphore);
  		if (kr == KERN_NOT_WAITING) {
  			kr = KERN_SUCCESS;
-@@ -644,6 +819,9 @@ semaphore_wait_continue(void *arg __unused, wait_result_t wr)
+@@ -644,6 +820,9 @@ semaphore_wait_continue(void *arg __unused, wait_result_t wr)
  
  	assert(self->handoff_thread == THREAD_NULL);
  	assert(caller_cont != NULL);
@@ -3610,7 +3852,7 @@ index 585f0d0..7d08578 100644
  	(*caller_cont)(semaphore_convert_wait_result(wr));
  }
  
-@@ -769,6 +947,12 @@ semaphore_wait_internal(
+@@ -769,6 +948,12 @@ semaphore_wait_internal(
  		self->sth_waitsemaphore = wait_semaphore;
  		self->sth_signalsemaphore = signal_semaphore;
  
@@ -3623,7 +3865,17 @@ index 585f0d0..7d08578 100644
  		thread_handoff_parameter(handoff_thread, semaphore_wait_continue,
  		    NULL, handoff_option);
  	} else {
-@@ -847,10 +1031,16 @@ semaphore_wait_trap_internal(
+@@ -834,6 +1019,9 @@ kern_return_t
+ semaphore_wait_trap(
+ 	struct semaphore_wait_trap_args *args)
+ {
++#if defined(SAGIT)
++	sagit_lsd_sample(-36);
++#endif
+ 	return semaphore_wait_trap_internal(args->wait_name, thread_syscall_return);
+ }
+ 
+@@ -847,10 +1035,16 @@ semaphore_wait_trap_internal(
  
  	kr = port_name_to_semaphore(name, &semaphore);
  	if (kr == KERN_SUCCESS) {
@@ -3640,3 +3892,119 @@ index 585f0d0..7d08578 100644
  		semaphore_dereference(semaphore);
  	}
  	return kr;
+@@ -905,6 +1099,9 @@ kern_return_t
+ semaphore_timedwait_trap(
+ 	struct semaphore_timedwait_trap_args *args)
+ {
++#if defined(SAGIT)
++	sagit_lsd_sample(-38);
++#endif
+ 	return semaphore_timedwait_trap_internal(args->wait_name,
+ 	           args->sec, args->nsec, thread_syscall_return);
+ }
+@@ -978,6 +1175,9 @@ kern_return_t
+ semaphore_wait_signal_trap(
+ 	struct semaphore_wait_signal_trap_args *args)
+ {
++#if defined(SAGIT)
++	sagit_lsd_sample(-37);
++#endif
+ 	return semaphore_wait_signal_trap_internal(args->wait_name,
+ 	           args->signal_name, thread_syscall_return);
+ }
+@@ -1054,6 +1254,9 @@ kern_return_t
+ semaphore_timedwait_signal_trap(
+ 	struct semaphore_timedwait_signal_trap_args *args)
+ {
++#if defined(SAGIT)
++	sagit_lsd_sample(-39);
++#endif
+ 	return semaphore_timedwait_signal_trap_internal(args->wait_name,
+ 	           args->signal_name, args->sec, args->nsec, thread_syscall_return);
+ }
+diff --git a/osfmk/kern/mk_timer.c b/osfmk/kern/mk_timer.c
+index 30406d9..0ec953e 100644
+--- a/osfmk/kern/mk_timer.c
++++ b/osfmk/kern/mk_timer.c
+@@ -53,8 +53,44 @@ struct mk_timer {
+ 	    is_armed:1;
+ 	int                     active;
+ 	ipc_port_t              port;
++#if defined(SAGIT)
++	unsigned sg_arm, sg_fire, sg_fail, sg_cancel;
++#endif
+ };
+ 
++#if defined(SAGIT)
++/* Called by the BB sampling thread, outside ipc locks. Use the same
++ * port -> timer lock order as arm. No stored reference to either object. */
++int sagit_timer_sample(mach_port_name_t, unsigned *);
++int
++sagit_timer_sample(mach_port_name_t name, unsigned *v)
++{
++	ipc_port_t port;
++	if (!MACH_PORT_VALID(name) ||
++	    ipc_port_translate_receive(current_space(), name, &port) != KERN_SUCCESS) {
++		return 0;
++	}
++	if (ip_kotype(port) != IKOT_TIMER) {
++		ip_mq_unlock(port);
++		return 0;
++	}
++	struct mk_timer *timer = ipc_kobject_get_locked(port, IKOT_TIMER);
++	if (!timer) {
++		ip_mq_unlock(port);
++		return 0;
++	}
++	simple_lock(&timer->lock, LCK_GRP_NULL);
++	ip_mq_unlock(port);
++	v[0] = timer->sg_arm;
++	v[1] = timer->sg_fire;
++	v[2] = timer->sg_fail;
++	v[3] = timer->sg_cancel;
++	v[4] = timer->is_armed;
++	simple_unlock(&timer->lock);
++	return 1;
++}
++#endif
++
+ static ZONE_DEFINE_TYPE(mk_timer_zone, "mk_timer",
+     struct mk_timer, ZC_ZFREE_CLEARMEM);
+ 
+@@ -191,9 +227,15 @@ mk_timer_expire(
+ 
+ 		msg.unused[0] = msg.unused[1] = msg.unused[2] = 0;
+ 
+-		(void) mach_msg_send_from_kernel_proper(&msg.header, sizeof(msg));
++		mach_msg_return_t mr = mach_msg_send_from_kernel_proper(&msg.header, sizeof(msg));
+ 
+ 		simple_lock(&timer->lock, LCK_GRP_NULL);
++#if defined(SAGIT)
++		timer->sg_fire++;
++		timer->sg_fail += mr != MACH_MSG_SUCCESS;
++#else
++		(void)mr;
++#endif
+ 	}
+ 
+ 	if (--timer->active == 0 && timer->is_dead) {
+@@ -282,6 +324,9 @@ mk_timer_arm_trap_internal(mach_port_name_t name, uint64_t expire_time, uint64_t
+ 
+ 		if (!timer->is_dead) {
+ 			timer->is_armed = TRUE;
++#if defined(SAGIT)
++			timer->sg_arm++;
++#endif
+ 
+ 			if (expire_time > mach_absolute_time()) {
+ 				uint32_t tcflags = THREAD_CALL_DELAY_USER_NORMAL;
+@@ -363,6 +408,9 @@ mk_timer_cancel_trap(
+ 		ip_mq_unlock(port);
+ 
+ 		if (timer->is_armed) {
++#if defined(SAGIT)
++			timer->sg_cancel++;
++#endif
+ 			armed_time = thread_call_get_armed_deadline(&timer->mkt_thread_call);
+ 			if (thread_call_cancel(&timer->mkt_thread_call)) {
+ 				timer->active--;
