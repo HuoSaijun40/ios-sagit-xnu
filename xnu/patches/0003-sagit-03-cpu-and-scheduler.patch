@@ -1226,10 +1226,10 @@ index 6ff4ee2..f644bd2 100644
  #define ZONE_MAP_MAX            (8ULL << 30)
  #define ZONE_MAP_VA_SIZE        (24ULL << 30)
 diff --git a/osfmk/arm/arm_timer.c b/osfmk/arm/arm_timer.c
-index 72f7209..e6d2200 100644
+index 72f7209..9a2682d 100644
 --- a/osfmk/arm/arm_timer.c
 +++ b/osfmk/arm/arm_timer.c
-@@ -290,3 +290,52 @@ timer_call_get_priority_params(void)
+@@ -290,3 +290,77 @@ timer_call_get_priority_params(void)
  {
  	return &tcoal_prio_params_init;
  }
@@ -1242,6 +1242,7 @@ index 72f7209..e6d2200 100644
 +/* Read existing counters only. Do not send IPIs to sample another CPU. */
 +void sagit_clock_report(int);
 +int sagit_timer_owner(timer_call_t);
++int sagit_clock_peer(uint64_t, uint64_t *);
 +void
 +sagit_clock_report(int tick)
 +{
@@ -1258,6 +1259,30 @@ index 72f7209..e6d2200 100644
 +		    (unsigned long long)now, (unsigned long long)deadline,
 +		    (unsigned long long)pop, (unsigned)os_atomic_load(&c->cpu_signal, relaxed));
 +	}
++}
++
++/* Called at splsched. Only supply a live IRQ count if timer_queue_assign()
++ * would use CPU1 locally and CPU0 has never serviced its expired clock. */
++int
++sagit_clock_peer(uint64_t now, uint64_t *irq)
++{
++	*irq = 0;
++	if (ml_get_cpu_count() != 2) {
++		return -1;
++	}
++	cpu_data_t *boot = cpu_datap(0);
++	cpu_data_t *peer = cpu_datap(1);
++	if (!boot || !peer || !peer->cpu_running) {
++		return -1;
++	}
++	if (getCpuDatap() != peer) {
++		return 0;
++	}
++	uint64_t deadline = os_atomic_load(&boot->rtclock_timer.deadline, relaxed);
++	if (deadline && deadline <= now && os_atomic_load(&boot->cpu_stat.timer_cnt, relaxed) == 0) {
++		*irq = os_atomic_load(&peer->cpu_stat.timer_cnt, relaxed);
++	}
++	return 1;
 +}
 +
 +/* Called with interrupts masked and the thread-call group locked.

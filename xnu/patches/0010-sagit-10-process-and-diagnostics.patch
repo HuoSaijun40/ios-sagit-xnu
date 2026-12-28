@@ -4048,7 +4048,7 @@ index 30406d9..8da8ec8 100644
  			if (thread_call_cancel(&timer->mkt_thread_call)) {
  				timer->active--;
 diff --git a/osfmk/kern/thread_call.c b/osfmk/kern/thread_call.c
-index d59996f..0adaf86 100644
+index d59996f..0c31a20 100644
 --- a/osfmk/kern/thread_call.c
 +++ b/osfmk/kern/thread_call.c
 @@ -74,6 +74,10 @@ static struct thread_call_group {
@@ -4062,12 +4062,12 @@ index d59996f..0adaf86 100644
  
  	queue_head_t            delayed_queues[TCF_COUNT];
  	struct priority_queue_deadline_min delayed_pqueues[TCF_COUNT];
-@@ -265,6 +269,65 @@ thread_call_get_group(thread_call_t call)
+@@ -265,6 +269,129 @@ thread_call_get_group(thread_call_t call)
  	return &thread_call_groups[index];
  }
  
 +#if defined(SAGIT)
-+/* 0303: snapshots only. Counter reads and writes use the same group lock. */
++/* Counters and the 0307 HIGH watch use the corresponding group lock. */
 +void sagit_call_report(int);
 +void sagit_call_sample(thread_call_t, unsigned *);
 +
@@ -4096,11 +4096,46 @@ index d59996f..0adaf86 100644
 +	return !c ? 0 : c->tc_pqlink.deadline <= now ? 2 : 1;
 +}
 +
++static bool _arm_delayed_call_timer(thread_call_t, thread_call_group_t, thread_call_flavor_t);
++
++/* 0307: only HIGH/absolute, the group used by mk_timer. Keep KERNEL_HIGH
++ * and continuous queues as controls. Never retain a thread_call pointer.
++ * Require two distinct probe rounds on a ticking CPU1 with the same overdue
++ * head deadline, timer generation and pop count on a silent CPU0. */
++static struct {
++	uint64_t deadline, irq;
++	unsigned arms, pops, moves, moved_at_pop;
++	int tick;
++} sg_high_watch;
++
++static bool
++sg_high_stalled(int tick, int owner, uint64_t irq, uint64_t deadline,
++    uint64_t now, unsigned arms, unsigned pops)
++{
++	if (owner != 0 || !irq || !deadline || deadline > now || tick <= 0) {
++		sg_high_watch.irq = 0;
++		return false;
++	}
++	if (sg_high_watch.irq && tick <= sg_high_watch.tick) {
++		return false;
++	}
++	bool stalled = sg_high_watch.irq && irq > sg_high_watch.irq &&
++	    sg_high_watch.deadline == deadline && sg_high_watch.arms == arms &&
++	    sg_high_watch.pops == pops;
++	sg_high_watch.deadline = deadline;
++	sg_high_watch.irq = irq;
++	sg_high_watch.tick = tick;
++	sg_high_watch.arms = arms;
++	sg_high_watch.pops = pops;
++	return stalled;
++}
++
 +void
 +sagit_call_report(int tick)
 +{
 +	extern void sagit_clock_report(int);
 +	extern int sagit_timer_owner(timer_call_t);
++	extern int sagit_clock_peer(uint64_t, uint64_t *);
 +	sagit_clock_report(tick);
 +	for (unsigned i = 0; i < 2; i++) {
 +		thread_call_group_t g = &thread_call_groups[i ? THREAD_CALL_INDEX_KERNEL_HIGH : THREAD_CALL_INDEX_HIGH];
@@ -4109,18 +4144,47 @@ index d59996f..0adaf86 100644
 +		unsigned active = g->active_count, blocked = g->blocked_count;
 +		unsigned start = g->sg_started;
 +		unsigned done = g->sg_finished;
-+		unsigned absolute = sg_due(g, TCF_ABSOLUTE, mach_absolute_time());
++		uint64_t now = mach_absolute_time();
++		unsigned absolute = sg_due(g, TCF_ABSOLUTE, now);
 +		unsigned cont = sg_due(g, TCF_CONTINUOUS, mach_continuous_time());
 +		unsigned pop = g->sg_pops;
 +		unsigned aa = g->sg_arms[TCF_ABSOLUTE], ca = g->sg_arms[TCF_CONTINUOUS];
 +		unsigned af = g->sg_fires[TCF_ABSOLUTE], cf = g->sg_fires[TCF_CONTINUOUS];
 +		int ao = sagit_timer_owner(&g->delayed_timers[TCF_ABSOLUTE]);
 +		int co = sagit_timer_owner(&g->delayed_timers[TCF_CONTINUOUS]);
++		int here = -1, after = ao;
++		uint64_t irq = 0, deadline = 0;
++		unsigned stalled = 0, rearm = 0, moves = 0;
++		if (g == &thread_call_groups[THREAD_CALL_INDEX_HIGH]) {
++			thread_call_t head = priority_queue_min(&g->delayed_pqueues[TCF_ABSOLUTE],
++			    struct thread_call, tc_pqlink);
++			deadline = head ? head->tc_pqlink.deadline : 0;
++			here = sagit_clock_peer(now, &irq);
++			stalled = sg_high_stalled(tick, ao, irq, deadline, now, aa, af);
++			/* One rearm per stall. Require real callback progress before
++			 * another move, with a hard limit for this experiment. */
++			if (stalled && sg_high_watch.moves < 3 &&
++			    (!sg_high_watch.moves || sg_high_watch.moved_at_pop != af)) {
++				rearm = _arm_delayed_call_timer(NULL, g, TCF_ABSOLUTE);
++				if (rearm) {
++					sg_high_watch.moves++;
++					sg_high_watch.moved_at_pop = af;
++					sg_high_watch.irq = 0;
++					after = sagit_timer_owner(&g->delayed_timers[TCF_ABSOLUTE]);
++				}
++			}
++			moves = sg_high_watch.moves;
++		}
 +		enable_ints_and_unlock(g, s);
 +		printf("D350 q t=%d kh=%u pending=%u active=%u idle=%u blocked=%u pop=%u start=%u done=%u abs=%u cont=%u\n",
 +		    tick, i, pending, active, idle, blocked, pop, start, done, absolute, cont);
 +		printf("D352 group t=%d kh=%u absArm=%u absPop=%u absCpu=%d contArm=%u contPop=%u contCpu=%d\n",
 +		    tick, i, aa, af, ao, ca, cf, co);
++		if (!i) {
++			printf("D353 high t=%d here=%d irq=%llu head=%llu stalled=%u rearm=%u before=%d after=%d moves=%u\n",
++			    tick, here, (unsigned long long)irq, (unsigned long long)deadline,
++			    stalled, rearm, ao, after, moves);
++		}
 +	}
 +}
 +#endif
@@ -4128,7 +4192,7 @@ index d59996f..0adaf86 100644
  /* Lock held */
  static thread_call_flavor_t
  thread_call_get_flavor(thread_call_t call)
-@@ -859,6 +922,9 @@ _arm_delayed_call_timer(thread_call_t           new_call,
+@@ -859,6 +986,9 @@ _arm_delayed_call_timer(thread_call_t           new_call,
  	 */
  	uint64_t leeway = call->tc_pqlink.deadline - call->tc_soft_deadline;
  
@@ -4138,7 +4202,7 @@ index d59996f..0adaf86 100644
  	timer_call_enter_with_leeway(&group->delayed_timers[flavor], (timer_call_param_t)flavor,
  	    fire_at, leeway,
  	    TIMER_CALL_SYS_CRITICAL | TIMER_CALL_LEEWAY,
-@@ -1791,6 +1857,9 @@ thread_call_thread(
+@@ -1791,6 +1921,9 @@ thread_call_thread(
  			call->tc_flags |= THREAD_CALL_RUNNING;
  		}
  
@@ -4148,7 +4212,7 @@ index d59996f..0adaf86 100644
  		thc_state.thc_call = call;
  		thc_state.thc_call_pending_timestamp = call->tc_pending_timestamp;
  		thc_state.thc_call_soft_deadline = call->tc_soft_deadline;
-@@ -1816,6 +1885,9 @@ thread_call_thread(
+@@ -1816,6 +1949,9 @@ thread_call_thread(
  
  		s = disable_ints_and_lock(group);
  
@@ -4158,7 +4222,7 @@ index d59996f..0adaf86 100644
  		if (needs_finish) {
  			/* Release refcount, may free, may temporarily drop lock */
  			thread_call_finish(call, group, &s);
-@@ -1995,6 +2067,10 @@ thread_call_delayed_timer(timer_call_param_t p0, timer_call_param_t p1)
+@@ -1995,6 +2131,10 @@ thread_call_delayed_timer(timer_call_param_t p0, timer_call_param_t p1)
  	uint64_t        now;
  
  	thread_call_lock_spin(group);
