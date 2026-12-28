@@ -153,7 +153,7 @@ index c64e636..6fd3df9 100644
  			break;
  		case 3:
 diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
-index 4df41ba..1263e29 100644
+index 4df41ba..8b7dbce 100644
 --- a/bsd/kern/bsd_init.c
 +++ b/bsd/kern/bsd_init.c
 @@ -148,6 +148,24 @@
@@ -1052,7 +1052,7 @@ index 4df41ba..1263e29 100644
  }
  
  static void
-@@ -1566,3 +2235,599 @@ netboot_root(void)
+@@ -1566,3 +2235,601 @@ netboot_root(void)
  	return 0;
  }
  #endif
@@ -1613,6 +1613,8 @@ index 4df41ba..1263e29 100644
 +		extern void sagit_lsd_report(int);
 +		printf("D349 lsd t=%d count=%d pids=%d/%d\n", tick, nls, ls[0], ls[1]);
 +		sagit_lsd_report(tick);
++		extern void sagit_call_report(int);
++		sagit_call_report(tick);
 +		if (tick > 1) {
 +			for (int j = 0; j < 2 && j < nls; j++) {
 +				sagit_display_sample(ls[j], "lsd", tick, tick == 4 || tick == 8 || tick >= 12);
@@ -2815,10 +2817,10 @@ index 82607ee..2b72454 100644
  	}
  	break;
 diff --git a/osfmk/ipc/mach_msg.c b/osfmk/ipc/mach_msg.c
-index 9771464..d615819 100644
+index 9771464..03d1b3c 100644
 --- a/osfmk/ipc/mach_msg.c
 +++ b/osfmk/ipc/mach_msg.c
-@@ -754,6 +754,424 @@ mach_msg_copyin_user_header(
+@@ -754,6 +754,430 @@ mach_msg_copyin_user_header(
  }
  #endif /* XNU_TARGET_OS_OSX || XNU_TARGET_OS_IOS */
  
@@ -2839,8 +2841,9 @@ index 9771464..d615819 100644
 +	int qc, fresh, main, bk, bound, same, disabled, enabled, flip,
 +	    demand, active, hw, source, timer;
 +};
++/* mk[]: arm, enter, send, return, fail, cancel, armed, kh, queue, due, pending ticks. */
 +struct su_timing {
-+	unsigned mk[5], serial, period;
++	unsigned mk[11], serial, period;
 +	int valid, match, linked, future, lag, pending, ticked;
 +};
 +extern int sagit_timer_sample(mach_port_name_t, unsigned *);
@@ -3223,7 +3226,12 @@ index 9771464..d615819 100644
 +			struct su_timing t = a.timing;
 +			printf("D349 clock t=%d state=%u valid=%d cb=%d src=%d period=%u future=%d serial=%u ticked=%d lag=%d finite=%d arm=%u fire=%u fail=%u cancel=%u armed=%u\n",
 +			    tick, a.state_seq, t.valid, t.match, t.linked, t.period, t.future, t.serial,
-+			    t.ticked, t.lag, t.pending, t.mk[0], t.mk[1], t.mk[2], t.mk[3], t.mk[4]);
++			    t.ticked, t.lag, t.pending, t.mk[0], t.mk[3], t.mk[4], t.mk[5], t.mk[6]);
++		}
++		if (!i && a.timing.valid == 2) {
++			const unsigned *v = a.timing.mk;
++			printf("D350 timer t=%d state=%u enter=%u send=%u returned=%u fail=%u kh=%u queue=%u due=%u pendingTicks=%u\n",
++			    tick, a.state_seq, v[1], v[2], v[3], v[4], v[7], v[8], v[9], v[10]);
 +		}
 +		if (slot->reported == a.seq) {
 +			continue;
@@ -3243,7 +3251,7 @@ index 9771464..d615819 100644
  /*
   *  Routine:    mach_msg_trap_send [internal]
   *  Purpose:
-@@ -851,7 +1269,40 @@ mach_msg_trap_send(
+@@ -851,7 +1275,40 @@ mach_msg_trap_send(
  		return mr;
  	}
  
@@ -3284,7 +3292,7 @@ index 9771464..d615819 100644
  
  	if (mr != MACH_MSG_SUCCESS) {
  		/* we still have the kmsg */
-@@ -895,6 +1346,22 @@ mach_msg_trap_receive(
+@@ -895,6 +1352,22 @@ mach_msg_trap_receive(
  
  	assert(option64 & MACH64_RCV_MSG);
  
@@ -3923,15 +3931,15 @@ index 585f0d0..ae7368e 100644
  	           args->signal_name, args->sec, args->nsec, thread_syscall_return);
  }
 diff --git a/osfmk/kern/mk_timer.c b/osfmk/kern/mk_timer.c
-index 30406d9..0ec953e 100644
+index 30406d9..8da8ec8 100644
 --- a/osfmk/kern/mk_timer.c
 +++ b/osfmk/kern/mk_timer.c
-@@ -53,8 +53,44 @@ struct mk_timer {
+@@ -53,8 +53,48 @@ struct mk_timer {
  	    is_armed:1;
  	int                     active;
  	ipc_port_t              port;
 +#if defined(SAGIT)
-+	unsigned sg_arm, sg_fire, sg_fail, sg_cancel;
++	unsigned sg_arm, sg_enter, sg_send, sg_return, sg_fail, sg_cancel;
 +#endif
  };
  
@@ -3959,10 +3967,14 @@ index 30406d9..0ec953e 100644
 +	simple_lock(&timer->lock, LCK_GRP_NULL);
 +	ip_mq_unlock(port);
 +	v[0] = timer->sg_arm;
-+	v[1] = timer->sg_fire;
-+	v[2] = timer->sg_fail;
-+	v[3] = timer->sg_cancel;
-+	v[4] = timer->is_armed;
++	v[1] = timer->sg_enter;
++	v[2] = timer->sg_send;
++	v[3] = timer->sg_return;
++	v[4] = timer->sg_fail;
++	v[5] = timer->sg_cancel;
++	v[6] = timer->is_armed;
++	extern void sagit_call_sample(thread_call_t, unsigned *);
++	sagit_call_sample(&timer->mkt_thread_call, v + 7);
 +	simple_unlock(&timer->lock);
 +	return 1;
 +}
@@ -3971,7 +3983,27 @@ index 30406d9..0ec953e 100644
  static ZONE_DEFINE_TYPE(mk_timer_zone, "mk_timer",
      struct mk_timer, ZC_ZFREE_CLEARMEM);
  
-@@ -191,9 +227,15 @@ mk_timer_expire(
+@@ -165,6 +205,9 @@ mk_timer_expire(
+ 	struct mk_timer* timer = p0;
+ 
+ 	simple_lock(&timer->lock, LCK_GRP_NULL);
++#if defined(SAGIT)
++	timer->sg_enter++;
++#endif
+ 
+ 	if (timer->active > 1) {
+ 		timer->active--;
+@@ -180,6 +223,9 @@ mk_timer_expire(
+ 		mk_timer_expire_msg_t           msg;
+ 
+ 		timer->is_armed = FALSE;
++#if defined(SAGIT)
++		timer->sg_send++;
++#endif
+ 		simple_unlock(&timer->lock);
+ 
+ 		msg.header.msgh_bits =
+@@ -191,9 +237,15 @@ mk_timer_expire(
  
  		msg.unused[0] = msg.unused[1] = msg.unused[2] = 0;
  
@@ -3980,7 +4012,7 @@ index 30406d9..0ec953e 100644
  
  		simple_lock(&timer->lock, LCK_GRP_NULL);
 +#if defined(SAGIT)
-+		timer->sg_fire++;
++		timer->sg_return++;
 +		timer->sg_fail += mr != MACH_MSG_SUCCESS;
 +#else
 +		(void)mr;
@@ -3988,7 +4020,7 @@ index 30406d9..0ec953e 100644
  	}
  
  	if (--timer->active == 0 && timer->is_dead) {
-@@ -282,6 +324,9 @@ mk_timer_arm_trap_internal(mach_port_name_t name, uint64_t expire_time, uint64_t
+@@ -282,6 +334,9 @@ mk_timer_arm_trap_internal(mach_port_name_t name, uint64_t expire_time, uint64_t
  
  		if (!timer->is_dead) {
  			timer->is_armed = TRUE;
@@ -3998,7 +4030,7 @@ index 30406d9..0ec953e 100644
  
  			if (expire_time > mach_absolute_time()) {
  				uint32_t tcflags = THREAD_CALL_DELAY_USER_NORMAL;
-@@ -363,6 +408,9 @@ mk_timer_cancel_trap(
+@@ -363,6 +418,9 @@ mk_timer_cancel_trap(
  		ip_mq_unlock(port);
  
  		if (timer->is_armed) {
@@ -4008,3 +4040,114 @@ index 30406d9..0ec953e 100644
  			armed_time = thread_call_get_armed_deadline(&timer->mkt_thread_call);
  			if (thread_call_cancel(&timer->mkt_thread_call)) {
  				timer->active--;
+diff --git a/osfmk/kern/thread_call.c b/osfmk/kern/thread_call.c
+index d59996f..13e4438 100644
+--- a/osfmk/kern/thread_call.c
++++ b/osfmk/kern/thread_call.c
+@@ -45,6 +45,9 @@
+ #include <kern/timer_call.h>
+ 
+ #include <libkern/OSAtomic.h>
++#if defined(SAGIT)
++#include <libkern/libkern.h>
++#endif
+ #include <kern/timer_queue.h>
+ 
+ #include <sys/kdebug.h>
+@@ -74,6 +77,9 @@ static struct thread_call_group {
+ 
+ 	queue_head_t            pending_queue;
+ 	uint32_t                pending_count;
++#if defined(SAGIT)
++	unsigned sg_started, sg_finished, sg_pops;
++#endif
+ 
+ 	queue_head_t            delayed_queues[TCF_COUNT];
+ 	struct priority_queue_deadline_min delayed_pqueues[TCF_COUNT];
+@@ -265,6 +271,56 @@ thread_call_get_group(thread_call_t call)
+ 	return &thread_call_groups[index];
+ }
+ 
++#if defined(SAGIT)
++/* 0303: snapshots only. Counter reads and writes use the same group lock. */
++void sagit_call_report(int);
++void sagit_call_sample(thread_call_t, unsigned *);
++
++/* Caller owns the mk_timer lock. Match the lock order of cancel/arm. */
++void
++sagit_call_sample(thread_call_t call, unsigned *v)
++{
++	thread_call_group_t g = thread_call_get_group(call);
++	spl_t s = disable_ints_and_lock(g);
++	uint64_t now = mach_absolute_time();
++	v[0] = g == &thread_call_groups[THREAD_CALL_INDEX_KERNEL_HIGH];
++	v[1] = call->tc_queue == &g->pending_queue ? 2 :
++	    call->tc_queue == &g->delayed_queues[TCF_ABSOLUTE] ? 1 : 0;
++	v[2] = v[1] == 1 && call->tc_pqlink.deadline <= now;
++	/* Age in absolute ticks, saturated. Do not read stale timestamps off queue. */
++	uint64_t age = v[1] == 2 && call->tc_pending_timestamp < now ?
++	    now - call->tc_pending_timestamp : 0;
++	v[3] = age > UINT32_MAX ? UINT32_MAX : (unsigned)age;
++	enable_ints_and_unlock(g, s);
++}
++
++static unsigned
++sg_due(thread_call_group_t g, thread_call_flavor_t flavor, uint64_t now)
++{
++	thread_call_t c = priority_queue_min(&g->delayed_pqueues[flavor], struct thread_call, tc_pqlink);
++	return !c ? 0 : c->tc_pqlink.deadline <= now ? 2 : 1;
++}
++
++void
++sagit_call_report(int tick)
++{
++	for (unsigned i = 0; i < 2; i++) {
++		thread_call_group_t g = &thread_call_groups[i ? THREAD_CALL_INDEX_KERNEL_HIGH : THREAD_CALL_INDEX_HIGH];
++		spl_t s = disable_ints_and_lock(g);
++		unsigned pending = g->pending_count, idle = g->idle_count;
++		unsigned active = g->active_count, blocked = g->blocked_count;
++		unsigned start = g->sg_started;
++		unsigned done = g->sg_finished;
++		unsigned absolute = sg_due(g, TCF_ABSOLUTE, mach_absolute_time());
++		unsigned cont = sg_due(g, TCF_CONTINUOUS, mach_continuous_time());
++		unsigned pop = g->sg_pops;
++		enable_ints_and_unlock(g, s);
++		printf("D350 q t=%d kh=%u pending=%u active=%u idle=%u blocked=%u pop=%u start=%u done=%u abs=%u cont=%u\n",
++		    tick, i, pending, active, idle, blocked, pop, start, done, absolute, cont);
++	}
++}
++#endif
++
+ /* Lock held */
+ static thread_call_flavor_t
+ thread_call_get_flavor(thread_call_t call)
+@@ -1791,6 +1847,9 @@ thread_call_thread(
+ 			call->tc_flags |= THREAD_CALL_RUNNING;
+ 		}
+ 
++#if defined(SAGIT)
++		group->sg_started++;
++#endif
+ 		thc_state.thc_call = call;
+ 		thc_state.thc_call_pending_timestamp = call->tc_pending_timestamp;
+ 		thc_state.thc_call_soft_deadline = call->tc_soft_deadline;
+@@ -1816,6 +1875,9 @@ thread_call_thread(
+ 
+ 		s = disable_ints_and_lock(group);
+ 
++#if defined(SAGIT)
++		group->sg_finished++;
++#endif
+ 		if (needs_finish) {
+ 			/* Release refcount, may free, may temporarily drop lock */
+ 			thread_call_finish(call, group, &s);
+@@ -1995,6 +2057,9 @@ thread_call_delayed_timer(timer_call_param_t p0, timer_call_param_t p1)
+ 	uint64_t        now;
+ 
+ 	thread_call_lock_spin(group);
++#if defined(SAGIT)
++	group->sg_pops++;
++#endif
+ 
+ 	if (flavor == TCF_CONTINUOUS) {
+ 		now = mach_continuous_time();
