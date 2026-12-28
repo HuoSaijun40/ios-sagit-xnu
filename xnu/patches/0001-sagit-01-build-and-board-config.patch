@@ -991,7 +991,7 @@ index c40d57b..b76aea9 100644
  osfmk/arm/io_map.c		standard
  osfmk/arm64/loose_ends.c	standard
 diff --git a/pexpert/arm/pe_fiq.c b/pexpert/arm/pe_fiq.c
-index 3ad743f..996d821 100644
+index 3ad743f..1adc806 100644
 --- a/pexpert/arm/pe_fiq.c
 +++ b/pexpert/arm/pe_fiq.c
 @@ -3,6 +3,7 @@
@@ -1002,7 +1002,17 @@ index 3ad743f..996d821 100644
  #include <arm64/proc_reg.h>
  #include <kern/clock.h>
  #include <mach/mach_time.h>
-@@ -16,6 +17,11 @@
+@@ -10,12 +11,21 @@
+ #include <machine/machine_routines.h>
+ #include <pexpert/device_tree.h>
+ #include <pexpert/arm64/board_config.h>
++#if defined(SAGIT)
++#include <pexpert/pexpert.h>
++#include <libkern/libkern.h>
++#endif
+ 
+ 
+ #if HAS_GIC_V3
  #define GICR_WAKE_TIMEOUT_NS (1000000000ULL) // timeout for redistributor wakeup (default 1s)
  MACHINE_TIMEOUT(gicr_wake_timeout_ns, "gicr-wake-timeout", GICR_WAKE_TIMEOUT_NS, MACHINE_TIMEOUT_UNIT_NSEC, NULL);
  
@@ -1014,7 +1024,112 @@ index 3ad743f..996d821 100644
  static vm_offset_t gicd_base;
  static vm_offset_t gicr_base;
  static vm_offset_t gicr_size;
-@@ -96,6 +102,23 @@ pe_init_fiq()
+@@ -44,6 +54,104 @@ _gic_write32(vm_offset_t addr, uint32_t value)
+ #define gicr_write32(offset, data) (_gic_write32(gicr_pe_base + (offset), (data)))
+ #define gicr_read64(offset) (_gic_read64(gicr_pe_base + (offset)))
+ 
++#if defined(SAGIT)
++#define SG_PEND          0x10200
++#define SG_ACT           0x10300
++#define SG_CLEAR_ACT     0x10380
++#define SG_CFG1          0x10c04
++
++/* Written once by the boot PE, before releasing the secondary. */
++static struct {
++	vm_offset_t boot_base;
++	uint32_t phone, requested, changed;
++	uint32_t initial_active, initial_waker;
++	uint32_t pribits, apr, rpr;
++} sagit_gic;
++
++/*
++ * The boot PE may inherit an active timer or running Group 1 priority.
++ * Only reset observed state on the first masked boot when explicitly
++ * requested. Leave SGIs, pending state, Group 0 and the peer alone.
++ * The common path enables Group 1 after programming PMR and BPR.
++ */
++static void
++sagit_gic_handoff(vm_offset_t gicr_pe_base)
++{
++	uint32_t vt = 1U << sagit_vtimer_intid;
++	uint32_t bits = ((__builtin_arm_rsr64("ICC_CTLR_EL1") >> 8) & 7) + 1;
++	sagit_gic.pribits = bits;
++	sagit_gic.rpr = (uint32_t)__builtin_arm_rsr64("ICC_RPR_EL1");
++	if (bits < 4 || bits > 8) {
++		return;
++	}
++	uint32_t apr = (uint32_t)__builtin_arm_rsr64("ICC_AP1R0_EL1");
++	if (bits >= 6) {
++		apr |= (uint32_t)__builtin_arm_rsr64("ICC_AP1R1_EL1");
++	}
++	if (bits >= 7) {
++		apr |= (uint32_t)__builtin_arm_rsr64("ICC_AP1R2_EL1");
++		apr |= (uint32_t)__builtin_arm_rsr64("ICC_AP1R3_EL1");
++	}
++	sagit_gic.apr = apr;
++	bool active = (gicr_read32(SG_ACT) & vt) != 0;
++	if (!sagit_gic.requested || (!active && !apr) ||
++	    !(__builtin_arm_rsr("DAIF") & DAIF_IRQF)) {
++		return;
++	}
++	__builtin_arm_wsr64("ICC_IGRPEN1_EL1", 0);
++	__builtin_arm_isb(ISB_SY);
++	if (active) {
++		gicr_write32(SG_CLEAR_ACT, vt);
++		__builtin_arm_dsb(DSB_SY);
++		sagit_gic.changed |= 1;
++	}
++	if (apr) {
++		if (bits >= 7) {
++			__builtin_arm_wsr64("ICC_AP1R3_EL1", 0);
++			__builtin_arm_wsr64("ICC_AP1R2_EL1", 0);
++		}
++		if (bits >= 6) {
++			__builtin_arm_wsr64("ICC_AP1R1_EL1", 0);
++		}
++		__builtin_arm_wsr64("ICC_AP1R0_EL1", 0);
++		__builtin_arm_isb(ISB_SY);
++		sagit_gic.changed |= 2;
++	}
++}
++
++/* Never read IAR for diagnostics: it would acknowledge the interrupt.
++ * Stages 0 (after self-SGI) and -1 (before CPU_ON) run on the boot PE.
++ * Later probes can run anywhere and read only the saved boot GICR frame. */
++void sagit_gic_report(int);
++void
++sagit_gic_report(int tick)
++{
++	vm_offset_t gicr_pe_base = sagit_gic.boot_base;
++	if (!gicr_pe_base) {
++		return;
++	}
++	if (tick == 0) {
++		printf("D354 init p0=%u changed=%u bits=%u aprOr=0x%x rpr=0x%x act=0x%x wake=0x%x\n",
++		    sagit_gic.requested, sagit_gic.changed, sagit_gic.pribits,
++		    sagit_gic.apr, sagit_gic.rpr, sagit_gic.initial_active, sagit_gic.initial_waker);
++	}
++	if (tick <= 0) {
++		printf("D354 local t=%d aff=0x%x daif=0x%x isr=0x%x ctl=0x%x tval=%d pmr=0x%x rpr=0x%x hpp=%u grp=%u bpr=%u\n",
++		    tick, (unsigned)__builtin_arm_rsr64("MPIDR_EL1") & 0xffffff,
++		    (unsigned)__builtin_arm_rsr("DAIF"), (unsigned)__builtin_arm_rsr64("ISR_EL1"),
++		    (unsigned)__builtin_arm_rsr64("CNTV_CTL_EL0"), (int)__builtin_arm_rsr64("CNTV_TVAL_EL0"),
++		    (unsigned)__builtin_arm_rsr64("ICC_PMR_EL1"), (unsigned)__builtin_arm_rsr64("ICC_RPR_EL1"),
++		    (unsigned)__builtin_arm_rsr64("ICC_HPPIR1_EL1") & 0xffffff,
++		    (unsigned)__builtin_arm_rsr64("ICC_IGRPEN1_EL1"), (unsigned)__builtin_arm_rsr64("ICC_BPR1_EL1"));
++	}
++	printf("D354 gic t=%d cpu=0 dist=0x%x wake=0x%x en=0x%x pend=0x%x act=0x%x cfg=0x%x vtpri=0x%x sgpri=0x%x\n",
++	    tick, gicd_read32(GICD_CTLR), gicr_read32(GICR_WAKER), gicr_read32(GICR_ISENABLER0),
++	    gicr_read32(SG_PEND), gicr_read32(SG_ACT), gicr_read32(SG_CFG1),
++	    (gicr_read32(GICR_IPRIORITYR0 + 16) >> 24) & 0xff,
++	    (gicr_read32(GICR_IPRIORITYR0) >> (SAGIT_IPI_SGI * 8)) & 0xff);
++}
++#endif
++
+ static vm_offset_t
+ find_gicr_pe_base()
+ {
+@@ -96,6 +204,23 @@ pe_init_fiq()
  			panic("%s: incorrect reg property size in GIC DT node; expecting 32 bytes but got %u bytes", __func__, prop_size);
  		}
  
@@ -1038,7 +1153,37 @@ index 3ad743f..996d821 100644
  		vm_offset_t soc_base_phys = pe_arm_get_soc_base_phys();
  
  		uint64_t const gicd_base_prop = ((uint64_t const *) prop)[0];
-@@ -141,11 +164,25 @@ pe_init_fiq()
+@@ -118,10 +243,29 @@ pe_init_fiq()
+ 		}
+ 
+ 		gicr_size = gicr_size_prop;
++#if defined(SAGIT)
++		/* Keep the phone experiment off virt and off secondary CPUs. */
++		if (soc_base_phys + gicr_base_prop == 0x17b00000ULL &&
++		    sagit_vtimer_intid == 19) {
++			int arg = 0;
++			sagit_gic.phone = 1;
++			sagit_gic.requested = PE_parse_boot_argn("sagit_p0", &arg, sizeof(arg)) && arg == 1;
++		}
++#endif
+ 	}
+ 
+ 	// Find the redistributor for this processor
+ 	vm_offset_t gicr_pe_base = find_gicr_pe_base();
++#if defined(SAGIT)
++	bool first_boot = sagit_gic.phone && !sagit_gic.boot_base &&
++	    (__builtin_arm_rsr64("MPIDR_EL1") & 0xffffff) == 0 &&
++	    (gicr_read64(GICR_TYPER) >> GICR_TYPER_AFFINITY_VALUE_SHIFT) == 0;
++	if (first_boot) {
++		sagit_gic.boot_base = gicr_pe_base;
++		sagit_gic.initial_active = gicr_read32(SG_ACT);
++		sagit_gic.initial_waker = gicr_read32(GICR_WAKER);
++	}
++#endif
+ 
+ 	// Mark this PE to be awake
+ 	uint32_t gicr_waker = gicr_read32(GICR_WAKER);
+@@ -141,11 +285,25 @@ pe_init_fiq()
  		}
  	}
  
@@ -1064,11 +1209,14 @@ index 3ad743f..996d821 100644
  
  	// Enable system register access
  	uint64_t icc_sre = __builtin_arm_rsr64("ICC_SRE_EL1");
-@@ -153,8 +190,12 @@ pe_init_fiq()
+@@ -153,8 +311,15 @@ pe_init_fiq()
  	__builtin_arm_wsr64("ICC_SRE_EL1", icc_sre);
  	__builtin_arm_isb(ISB_SY);
  
 +#if defined(SAGIT)
++	if (first_boot && (__builtin_arm_rsr64("ICC_SRE_EL1") & ICC_SRE_SRE)) {
++		sagit_gic_handoff(gicr_pe_base);
++	}
 +	__builtin_arm_wsr64("ICC_BPR1_EL1", 0);
 +#else
  	// Set priority masks and binary point for group 0
@@ -1077,7 +1225,7 @@ index 3ad743f..996d821 100644
  	__builtin_arm_wsr64("ICC_PMR_EL1", 0xFF);
  
  	// Set EOI mode of this processor
-@@ -162,12 +203,24 @@ pe_init_fiq()
+@@ -162,12 +327,24 @@ pe_init_fiq()
  	icc_ctlr &= ~ICC_CTLR_EOIMODE;
  	__builtin_arm_wsr64("ICC_CTLR_EL1", icc_ctlr);
  

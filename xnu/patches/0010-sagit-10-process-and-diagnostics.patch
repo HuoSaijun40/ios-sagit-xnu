@@ -153,7 +153,7 @@ index c64e636..6fd3df9 100644
  			break;
  		case 3:
 diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
-index 4df41ba..944163b 100644
+index 4df41ba..cc08fa5 100644
 --- a/bsd/kern/bsd_init.c
 +++ b/bsd/kern/bsd_init.c
 @@ -148,6 +148,24 @@
@@ -1059,7 +1059,7 @@ index 4df41ba..944163b 100644
  }
  
  static void
-@@ -1566,3 +2242,601 @@ netboot_root(void)
+@@ -1566,3 +2242,609 @@ netboot_root(void)
  	return 0;
  }
  #endif
@@ -1565,7 +1565,7 @@ index 4df41ba..944163b 100644
 +	int nproc = 0, nsb = 0, nbb = 0;
 +	int bbpid = 0, sbpid = 0, dmpid = 0;
 +#if defined(SAGIT)
-+	int ls[2] = {}, nls = 0;
++	int ls[2] = {}, nls = 0, media_pid = 0;
 +#endif
 +	char mig[96];
 +	size_t miglen = 0;
@@ -1582,6 +1582,8 @@ index 4df41ba..944163b 100644
 +			nbb++;
 +			bbpid = proc_getpid(p);
 +#if defined(SAGIT)
++		} else if (!strcmp(p->p_name, "mediaserverd")) {
++			media_pid = proc_getpid(p);
 +		} else if (!strcmp(p->p_name, "lsd")) {
 +			if (nls < 2) {
 +				ls[nls] = proc_getpid(p);
@@ -1622,6 +1624,12 @@ index 4df41ba..944163b 100644
 +		sagit_lsd_report(tick);
 +		extern void sagit_call_report(int);
 +		sagit_call_report(tick);
++		extern void sagit_media_report(int, int);
++		extern void sagit_gic_report(int);
++		sagit_media_report(tick, media_pid);
++		if (tick == 1 || tick == 2 || tick == 12 || tick == 24 || tick % 60 == 0) {
++			sagit_gic_report(tick);
++		}
 +		if (tick > 1) {
 +			for (int j = 0; j < 2 && j < nls; j++) {
 +				sagit_display_sample(ls[j], "lsd", tick, tick == 4 || tick == 8 || tick >= 12);
