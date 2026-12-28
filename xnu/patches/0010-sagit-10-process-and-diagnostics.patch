@@ -4041,20 +4041,10 @@ index 30406d9..8da8ec8 100644
  			if (thread_call_cancel(&timer->mkt_thread_call)) {
  				timer->active--;
 diff --git a/osfmk/kern/thread_call.c b/osfmk/kern/thread_call.c
-index d59996f..13e4438 100644
+index d59996f..28fd0f1 100644
 --- a/osfmk/kern/thread_call.c
 +++ b/osfmk/kern/thread_call.c
-@@ -45,6 +45,9 @@
- #include <kern/timer_call.h>
- 
- #include <libkern/OSAtomic.h>
-+#if defined(SAGIT)
-+#include <libkern/libkern.h>
-+#endif
- #include <kern/timer_queue.h>
- 
- #include <sys/kdebug.h>
-@@ -74,6 +77,9 @@ static struct thread_call_group {
+@@ -74,6 +74,9 @@ static struct thread_call_group {
  
  	queue_head_t            pending_queue;
  	uint32_t                pending_count;
@@ -4064,7 +4054,7 @@ index d59996f..13e4438 100644
  
  	queue_head_t            delayed_queues[TCF_COUNT];
  	struct priority_queue_deadline_min delayed_pqueues[TCF_COUNT];
-@@ -265,6 +271,56 @@ thread_call_get_group(thread_call_t call)
+@@ -265,6 +268,56 @@ thread_call_get_group(thread_call_t call)
  	return &thread_call_groups[index];
  }
  
@@ -4121,7 +4111,7 @@ index d59996f..13e4438 100644
  /* Lock held */
  static thread_call_flavor_t
  thread_call_get_flavor(thread_call_t call)
-@@ -1791,6 +1847,9 @@ thread_call_thread(
+@@ -1791,6 +1844,9 @@ thread_call_thread(
  			call->tc_flags |= THREAD_CALL_RUNNING;
  		}
  
@@ -4131,7 +4121,7 @@ index d59996f..13e4438 100644
  		thc_state.thc_call = call;
  		thc_state.thc_call_pending_timestamp = call->tc_pending_timestamp;
  		thc_state.thc_call_soft_deadline = call->tc_soft_deadline;
-@@ -1816,6 +1875,9 @@ thread_call_thread(
+@@ -1816,6 +1872,9 @@ thread_call_thread(
  
  		s = disable_ints_and_lock(group);
  
@@ -4141,7 +4131,7 @@ index d59996f..13e4438 100644
  		if (needs_finish) {
  			/* Release refcount, may free, may temporarily drop lock */
  			thread_call_finish(call, group, &s);
-@@ -1995,6 +2057,9 @@ thread_call_delayed_timer(timer_call_param_t p0, timer_call_param_t p1)
+@@ -1995,6 +2054,9 @@ thread_call_delayed_timer(timer_call_param_t p0, timer_call_param_t p1)
  	uint64_t        now;
  
  	thread_call_lock_spin(group);
