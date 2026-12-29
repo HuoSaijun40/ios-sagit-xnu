@@ -779,7 +779,7 @@ index f64d8c6..993a890 100644
  	void *dir_pos;
  	void *dir_end;
 diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
-index 2bbba03..efae30a 100644
+index 2bbba03..94b4792 100644
 --- a/bsd/vfs/vfs_syscalls.c
 +++ b/bsd/vfs/vfs_syscalls.c
 @@ -125,6 +125,9 @@
@@ -929,7 +929,63 @@ index 2bbba03..efae30a 100644
  
  	/* Start by copying in fsearchblock parameter list */
  	if (IS_64BIT_PROCESS(p)) {
-@@ -12906,7 +12989,7 @@ getxattr(proc_t p, struct getxattr_args *uap, user_ssize_t *retval)
+@@ -12890,6 +12973,55 @@ xattr_entitlement_check(const char *attrname, vfs_context_t ctx, bool setting)
+ 	return EPERM;
+ }
+ 
++#if defined(SAGIT)
++/*
++ * 20F66: a failed URL backup exclusion during service startup precedes
++ * SpringBoard's synchronous wait. Never copy user attribute values or
++ * print paths. Observe only the two backup keys for this process.
++ */
++static unsigned int sagit_backup_events;
++
++static __attribute__((noinline)) void
++sagit_backup_event(proc_t p, vfs_context_t ctx, vnode_t vp, const char *key,
++    const char *op, int error, int options, uint64_t bytes)
++{
++	if (strcmp(p->p_name, "mobileactivationd")) {
++		return;
++	}
++	int modern = !strcmp(key, "com.apple.metadata:com_apple_backup_excludeItem");
++	if (!modern && strcmp(key, "com.apple.MobileBackup")) {
++		return;
++	}
++	unsigned n = os_atomic_inc_orig(&sagit_backup_events, relaxed);
++	if (n >= 96) {
++		return;
++	}
++	int pid = proc_getpid(p);
++	printf("D356 xa n=%u pid=%d op=%s key=%d err=%d opt=0x%x size=%llu\n",
++	    n + 1, pid, op, modern, error, (unsigned)options, (unsigned long long)bytes);
++	if (vp == NULLVP || !error || strcmp(op, "set")) {
++		return;
++	}
++
++	struct vnode_attr va;
++	VATTR_INIT(&va);
++	VATTR_WANTED(&va, va_uid);
++	VATTR_WANTED(&va, va_gid);
++	VATTR_WANTED(&va, va_mode);
++	VATTR_WANTED(&va, va_flags);
++	int rc = vnode_getattr(vp, &va, ctx);
++	kauth_cred_t cr = vfs_context_ucred(ctx);
++	printf("D356 dir n=%u pid=%d uid=%u gid=%u type=%d mnt=0x%x stat=%d "
++	    "owner=%d group=%d mode=%d flags=0x%x\n",
++	    n + 1, pid, (unsigned)kauth_cred_getuid(cr), (unsigned)kauth_cred_getgid(cr),
++	    (int)vnode_vtype(vp), (unsigned)vfs_flags(vnode_mount(vp)), rc,
++	    !rc && VATTR_IS_SUPPORTED(&va, va_uid) ? (int)va.va_uid : -1,
++	    !rc && VATTR_IS_SUPPORTED(&va, va_gid) ? (int)va.va_gid : -1,
++	    !rc && VATTR_IS_SUPPORTED(&va, va_mode) ? (int)(va.va_mode & 07777) : -1,
++	    !rc && VATTR_IS_SUPPORTED(&va, va_flags) ? (unsigned)va.va_flags : ~0U);
++}
++#endif
++
+ /*
+  *  Retrieve the data of an extended attribute.
+  */
+@@ -12906,7 +13038,7 @@ getxattr(proc_t p, struct getxattr_args *uap, user_ssize_t *retval)
  	size_t namelen;
  	u_int32_t nameiflags;
  	int error;
@@ -938,7 +994,19 @@ index 2bbba03..efae30a 100644
  
  	if (uap->options & (XATTR_NOSECURITY | XATTR_NODEFAULT)) {
  		return EINVAL;
-@@ -12990,7 +13073,7 @@ fgetxattr(proc_t p, struct fgetxattr_args *uap, user_ssize_t *retval)
+@@ -12964,6 +13096,11 @@ getxattr(proc_t p, struct getxattr_args *uap, user_ssize_t *retval)
+ 	}
+ no_uio:
+ 	error = vn_getxattr(vp, attrname, auio, &attrsize, uap->options, ctx);
++#if defined(SAGIT)
++	if (p->p_name[0] == 'm') {
++		sagit_backup_event(p, ctx, vp, attrname, "get", error, uap->options, attrsize);
++	}
++#endif
+ out:
+ 	vnode_put(vp);
+ 
+@@ -12990,7 +13127,7 @@ fgetxattr(proc_t p, struct fgetxattr_args *uap, user_ssize_t *retval)
  	size_t attrsize = 0;
  	size_t namelen;
  	int error;
@@ -947,7 +1015,7 @@ index 2bbba03..efae30a 100644
  
  	if (uap->options & (XATTR_NOFOLLOW | XATTR_NOSECURITY | XATTR_NODEFAULT)) {
  		return EINVAL;
-@@ -13038,7 +13121,7 @@ out:
+@@ -13038,7 +13175,7 @@ out:
  struct setxattr_ctx {
  	struct nameidata nd;
  	char attrname[XATTR_MAXNAMELEN + 1];
@@ -956,7 +1024,33 @@ index 2bbba03..efae30a 100644
  };
  
  /*
-@@ -13134,7 +13217,7 @@ fsetxattr(proc_t p, struct fsetxattr_args *uap, int *retval)
+@@ -13093,6 +13230,12 @@ setxattr(proc_t p, struct setxattr_args *uap, int *retval)
+ #endif
+ 	NDINIT(&sactx->nd, LOOKUP, OP_SETXATTR, nameiflags, spacetype, uap->path, ctx);
+ 	if ((error = namei(&sactx->nd))) {
++#if defined(SAGIT)
++		if (p->p_name[0] == 'm') {
++			sagit_backup_event(p, ctx, NULLVP, sactx->attrname, "lookup", error,
++			    uap->options, uap->size);
++		}
++#endif
+ 		goto out;
+ 	}
+ 	vp = sactx->nd.ni_vp;
+@@ -13107,6 +13250,12 @@ setxattr(proc_t p, struct setxattr_args *uap, int *retval)
+ 	uio_addiov(auio, uap->value, uap->size);
+ 
+ 	error = vn_setxattr(vp, sactx->attrname, auio, uap->options, ctx);
++#if defined(SAGIT)
++	if (p->p_name[0] == 'm') {
++		sagit_backup_event(p, ctx, vp, sactx->attrname, "set", error,
++		    uap->options, uap->size);
++	}
++#endif
+ #if CONFIG_FSE
+ 	if (error == 0) {
+ 		add_fsevent(FSE_XATTR_MODIFIED, ctx,
+@@ -13134,7 +13283,7 @@ fsetxattr(proc_t p, struct fsetxattr_args *uap, int *retval)
  	int spacetype = IS_64BIT_PROCESS(p) ? UIO_USERSPACE64 : UIO_USERSPACE32;
  	size_t namelen;
  	int error;
@@ -965,7 +1059,7 @@ index 2bbba03..efae30a 100644
  
  	if (uap->options & (XATTR_NOFOLLOW | XATTR_NOSECURITY | XATTR_NODEFAULT)) {
  		return EINVAL;
-@@ -13311,7 +13394,7 @@ listxattr(proc_t p, struct listxattr_args *uap, user_ssize_t *retval)
+@@ -13311,7 +13460,7 @@ listxattr(proc_t p, struct listxattr_args *uap, user_ssize_t *retval)
  	size_t attrsize = 0;
  	u_int32_t nameiflags;
  	int error;
@@ -974,7 +1068,7 @@ index 2bbba03..efae30a 100644
  
  	if (uap->options & (XATTR_NOSECURITY | XATTR_NODEFAULT)) {
  		return EINVAL;
-@@ -13353,7 +13436,7 @@ flistxattr(proc_t p, struct flistxattr_args *uap, user_ssize_t *retval)
+@@ -13353,7 +13502,7 @@ flistxattr(proc_t p, struct flistxattr_args *uap, user_ssize_t *retval)
  	int spacetype = proc_is64bit(p) ? UIO_USERSPACE64 : UIO_USERSPACE32;
  	size_t attrsize = 0;
  	int error;
@@ -996,3 +1090,83 @@ index 5b51e9c..3a94ed4 100644
  
  	context.vc_thread = current_thread();
  	context.vc_ucred = cred;
+diff --git a/bsd/vfs/vfs_xattr.c b/bsd/vfs/vfs_xattr.c
+index 8dfd4e4..e111b18 100644
+--- a/bsd/vfs/vfs_xattr.c
++++ b/bsd/vfs/vfs_xattr.c
+@@ -48,6 +48,9 @@
+ #include <sys/vnode.h>
+ #include <sys/vnode_internal.h>
+ #include <sys/xattr.h>
++#if defined(SAGIT)
++#include <os/atomic_private.h>
++#endif
+ 
+ #include <libkern/OSByteOrder.h>
+ #include <vm/vm_kern.h>
+@@ -180,6 +183,9 @@ int
+ vn_setxattr(vnode_t vp, const char *name, uio_t uio, int options, vfs_context_t context)
+ {
+ 	int error;
++#if defined(SAGIT)
++	const char *stage = "validate";
++#endif
+ 
+ 	if (!XATTR_VNODE_SUPPORTED(vp)) {
+ 		return EPERM;
+@@ -199,11 +205,17 @@ vn_setxattr(vnode_t vp, const char *name, uio_t uio, int options, vfs_context_t
+ 	}
+ 	if (!(options & XATTR_NOSECURITY)) {
+ #if CONFIG_MACF
++#if defined(SAGIT)
++		stage = "mac";
++#endif
+ 		error = mac_vnode_check_setextattr(context, vp, name, uio);
+ 		if (error) {
+ 			goto out;
+ 		}
+ #endif /* MAC */
++#if defined(SAGIT)
++		stage = "auth";
++#endif
+ 		error = vnode_authorize(vp, NULL, KAUTH_VNODE_WRITE_EXTATTRIBUTES, context);
+ 		if (error) {
+ 			goto out;
+@@ -216,6 +228,9 @@ vn_setxattr(vnode_t vp, const char *name, uio_t uio, int options, vfs_context_t
+ 		goto out;
+ 	}
+ 
++#if defined(SAGIT)
++	stage = "fs";
++#endif
+ 	error = VNOP_SETXATTR(vp, name, uio, options, context);
+ #ifdef DUAL_EAS
+ 	/*
+@@ -254,6 +269,9 @@ vn_setxattr(vnode_t vp, const char *name, uio_t uio, int options, vfs_context_t
+ 		/*
+ 		 * A filesystem may keep some EAs natively and return ENOTSUP for others.
+ 		 */
++#if defined(SAGIT)
++		stage = "fallback";
++#endif
+ 		error = default_setxattr(vp, name, uio, options, context);
+ 	}
+ #if CONFIG_MACF
+@@ -265,6 +283,17 @@ vn_setxattr(vnode_t vp, const char *name, uio_t uio, int options, vfs_context_t
+ 	}
+ #endif
+ out:
++#if defined(SAGIT)
++	if (error && !(options & XATTR_NOSECURITY) && name &&
++	    !strcmp(name, "com.apple.metadata:com_apple_backup_excludeItem")) {
++		proc_t actor = vfs_context_proc(context);
++		static unsigned int failures;
++		if (actor && !strcmp(actor->p_name, "mobileactivationd") &&
++		    os_atomic_inc_orig(&failures, relaxed) < 16) {
++			printf("D356 fail pid=%d stage=%s err=%d\n", proc_getpid(actor), stage, error);
++		}
++	}
++#endif
+ 	return error;
+ }
+ 

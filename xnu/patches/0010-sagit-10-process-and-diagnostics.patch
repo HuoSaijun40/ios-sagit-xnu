@@ -2310,7 +2310,7 @@ index ae4a5f3..a469bce 100644
  		bsd_init_done = 1;
  		bsdinit_task();
 diff --git a/bsd/uxkern/ux_exception.c b/bsd/uxkern/ux_exception.c
-index 1780c2a..12c2ba0 100644
+index 1780c2a..edb2e43 100644
 --- a/bsd/uxkern/ux_exception.c
 +++ b/bsd/uxkern/ux_exception.c
 @@ -45,6 +45,14 @@
@@ -2328,7 +2328,7 @@ index 1780c2a..12c2ba0 100644
  /*
   * Translate Mach exceptions to UNIX signals.
   *
-@@ -107,6 +115,351 @@ ux_exception(int                        exception,
+@@ -107,6 +115,359 @@ ux_exception(int                        exception,
  	return 0;
  }
  
@@ -2451,7 +2451,7 @@ index 1780c2a..12c2ba0 100644
 + * player (a path, a service name, an ObjC class via its isa).
 + */
 +static void
-+sagit_fault_dump_regs(thread_t thread)
++sagit_fault_dump_regs(thread_t thread, int backup_site)
 +{
 +	arm_thread_state64_t	state;
 +	mach_msg_type_number_t	count = ARM_THREAD_STATE64_COUNT;
@@ -2462,6 +2462,11 @@ index 1780c2a..12c2ba0 100644
 +	if (machine_thread_get_state(thread, ARM_THREAD_STATE64,
 +	    (thread_state_t)&state, &count) != KERN_SUCCESS) {
 +		return;
++	}
++
++	/* Only this 20F66 cold path preserves the container index in x26. */
++	if (backup_site && state.x[26] < 4) {
++		printf("D356 backup slot=%u\n", (unsigned)state.x[26]);
 +	}
 +
 +	printf("SAGIT FAULT: regs x0 0x%llx x1 0x%llx x2 0x%llx x3 0x%llx "
@@ -2635,7 +2640,10 @@ index 1780c2a..12c2ba0 100644
 +	}
 +	printf("\n");
 +
-+	sagit_fault_dump_regs(thread);
++	sagit_fault_dump_regs(thread, exception == EXC_BREAKPOINT &&
++	    eb == 0 && ea == 0 && (at & 0x3fff) == 0x3cc4 &&
++	    after[0] == 0xd4200020 && before[SAGIT_CODE_BEFORE - 1] == 0x97fa4561 &&
++	    before[SAGIT_CODE_BEFORE - 2] == 0x940001c5);
 +
 +	if (eb == 0 && sagit_fault_dump_literals(at, before,
 +	    SAGIT_CODE_BEFORE) == 0) {
@@ -2680,7 +2688,7 @@ index 1780c2a..12c2ba0 100644
  /*
   * Sends the corresponding UNIX signal to a thread that has triggered a Mach exception.
   */
-@@ -124,6 +477,58 @@ handle_ux_exception(thread_t                    thread,
+@@ -124,6 +485,58 @@ handle_ux_exception(thread_t                    thread,
  		return KERN_FAILURE;
  	}
  
