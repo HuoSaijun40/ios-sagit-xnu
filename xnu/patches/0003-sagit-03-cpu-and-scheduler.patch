@@ -1,13 +1,13 @@
 diff --git a/iokit/Kernel/arm/SweetCPU.cpp b/iokit/Kernel/arm/SweetCPU.cpp
 new file mode 100644
-index 0000000..a82655d
+index 0000000..98d9049
 --- /dev/null
 +++ b/iokit/Kernel/arm/SweetCPU.cpp
-@@ -0,0 +1,497 @@
+@@ -0,0 +1,511 @@
 +/*
-+ * Single-CPU bring-up for sagit using XNU's legacy IOCPU interface.
-+ * The architected timer and SGI1 already enter through pe_fiq/sleh_irq.
-+ * Secondary CPU startup and system suspend require separate platform work.
++ * Dual-core bring-up for sagit using XNU's legacy IOCPU interface.
++ * The architected timer and SGI1 enter through pe_fiq/sleh_irq.
++ * System suspend is not supported.
 + */
 +#include <pexpert/arm64/board_config.h>
 +
@@ -79,6 +79,9 @@ index 0000000..a82655d
 +extern uint32_t sagit_pstart_step[8];
 +extern uint32_t sagit_pstart_flags[8];
 +void sagit_gic_report(int);
++void sagit_gic_check_boot(unsigned);
++bool sagit_gic_peer_self(void);
++extern uint32_t sagit_sgi1_tx[2][2];
 +}
 +
 +static struct sagit_cpu_status *
@@ -96,6 +99,7 @@ index 0000000..a82655d
 +extern "C" void
 +sagit_cpu_start_pending(void)
 +{
++	sagit_gic_check_boot(1);
 +	sagit_gic_report(-1); /* before releasing the secondary */
 +	for (unsigned int i = 0; i < SAGIT_MAX_CPU_STATUS; i++) {
 +		struct sagit_cpu_status *st = &sagit_cpu_status[i];
@@ -122,6 +126,7 @@ index 0000000..a82655d
 +extern "C" void
 +sagit_cpu_dump(void)
 +{
++	sagit_gic_report(-2); /* No wait if CPU1 is still starting. */
 +	IOLog("SAGIT CPUS: processors %d avail %d, secondaries reached stage %u\n",
 +		processor_count, processor_avail_count, sagit_secondary_stage);
 +
@@ -345,6 +350,10 @@ index 0000000..a82655d
 +		 * so nothing on this path may touch the console.
 +		 */
 +		ml_broadcast_cpu_event(CPU_BOOTED, getCPUNumber());
++		if (getCPUNumber() == 1 && sagit_gic_peer_self()) {
++			/* No wait or console here. The first real IRQ enables signals. */
++			signalCPU(this);
++		}
 +		setCPUState(kIOCPUStateRunning);
 +		return;
 +	}
@@ -352,6 +361,7 @@ index 0000000..a82655d
 +	assert(ml_get_interrupts_enabled());
 +	ml_broadcast_cpu_event(CPU_BOOTED, getCPUNumber());
 +
++	sagit_gic_check_boot(0);
 +	/* A real GIC interrupt clears SIGPdisabled in cpu_signal_handler. */
 +	uint64_t deadline;
 +	nanoseconds_to_deadline(NSEC_PER_SEC, &deadline);
@@ -361,9 +371,8 @@ index 0000000..a82655d
 +		if (mach_absolute_time() > deadline) {
 +#if defined(SAGIT)
 +			/*
-+			 * The port's Group-1 SGI path is not verified yet.  Single-CPU
-+			 * bring-up works without IPIs (cross-calls already fail fast while
-+			 * SIGPdisabled is set), so log and keep booting instead of stalling.
++			 * A target with SIGPdisabled rejects cross-calls. Preserve
++			 * that protection and allow early log checkpoints to run.
 +			 */
 +			timed_out = true;
 +			IOLog("SAGIT CPU: SGI1 self-test timed out, continuing without IPIs\n");
@@ -415,6 +424,11 @@ index 0000000..a82655d
 +	    (((mpidr >> 16) & 0xff) << 32) |
 +	    (((mpidr >> 8) & 0xff) << 16) |
 +	    ((uint64_t)SAGIT_IPI_SGI << 24) | (1ULL << aff0);
++	unsigned int src = (unsigned int)__builtin_arm_rsr64("MPIDR_EL1") & 0xffffff;
++	unsigned int dst = (unsigned int)mpidr & 0xffffff;
++	if (src < 2 && dst < 2) {
++		__atomic_fetch_add(&sagit_sgi1_tx[src][dst], 1U, __ATOMIC_RELAXED);
++	}
 +	__builtin_arm_dsb(DSB_ISHST);
 +	__builtin_arm_wsr64("ICC_SGI1R_EL1", sgi);
 +	__builtin_arm_isb(ISB_SY);
@@ -1320,3 +1334,21 @@ index 72f7209..990337b 100644
 +	return -2;
 +}
 +#endif
+diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
+index 94e9130..f0267ba 100644
+--- a/osfmk/arm64/cpu.c
++++ b/osfmk/arm64/cpu.c
+@@ -494,6 +494,13 @@ cpu_idle(void)
+ 		idle_disallowed = true;
+ 	}
+ 
++#if defined(SAGIT)
++	/* A self-SGI alone does not prove the local timer can wake WFE/WFI. */
++	extern bool sagit_gic_idle_ok(unsigned);
++	if (!idle_disallowed && !sagit_gic_idle_ok((unsigned)cpu_data_ptr->cpu_number)) {
++		idle_disallowed = true;
++	}
++#endif
+ 	if (__improbable(idle_disallowed)) {
+ 		Idle_load_context();
+ 	}

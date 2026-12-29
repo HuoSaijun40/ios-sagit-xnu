@@ -991,7 +991,7 @@ index c40d57b..b76aea9 100644
  osfmk/arm/io_map.c		standard
  osfmk/arm64/loose_ends.c	standard
 diff --git a/pexpert/arm/pe_fiq.c b/pexpert/arm/pe_fiq.c
-index 3ad743f..3bc1ef7 100644
+index 3ad743f..027552e 100644
 --- a/pexpert/arm/pe_fiq.c
 +++ b/pexpert/arm/pe_fiq.c
 @@ -3,6 +3,7 @@
@@ -1023,11 +1023,17 @@ index 3ad743f..3bc1ef7 100644
  static vm_offset_t gicd_base;
  static vm_offset_t gicr_base;
  static vm_offset_t gicr_size;
-@@ -44,6 +53,104 @@ _gic_write32(vm_offset_t addr, uint32_t value)
+@@ -44,6 +53,343 @@ _gic_write32(vm_offset_t addr, uint32_t value)
  #define gicr_write32(offset, data) (_gic_write32(gicr_pe_base + (offset), (data)))
  #define gicr_read64(offset) (_gic_read64(gicr_pe_base + (offset)))
  
 +#if defined(SAGIT)
++static inline void
++_gic_write8(vm_offset_t addr, uint8_t value)
++{
++	*((volatile uint8_t *)addr) = value;
++}
++
 +#define SG_PEND          0x10200
 +#define SG_ACT           0x10300
 +#define SG_CLEAR_ACT     0x10380
@@ -1092,6 +1098,222 @@ index 3ad743f..3bc1ef7 100644
 +	}
 +}
 +
++/* On this board the boot PE alone can run before Group 1 is routed.
++ * Mode 2 orders the distributor before the local enables. Mode 1 keeps
++ * the old startup sequence through the first log save and only retries
++ * the missing boot timer before CPU_ON. Neither option clears a source. */
++#define SG_RD_RWP        (1U << 3)
++#define SG_DIST_READY    (GICD_CTLR_ARE_NS | GICD_CTLR_ENABLEGRP1A)
++#define SG_BOTH          ((1U << sagit_vtimer_intid) | (1U << SAGIT_IPI_SGI))
++#define SG_BOOT_LATE     1U
++#define SG_BOOT_ROUTE    2U
++
++struct sg_rd_sample {
++	uint32_t en, pri;
++};
++
++struct sg_rd_init {
++	uint32_t valid, offset, aff, type, dist_in, dist_out, retry, fault;
++	struct sg_rd_sample before, programmed, final;
++};
++
++static struct sg_rd_init sg_rd[2];
++static uint32_t sg_irqfix;
++static uint32_t sg_peer_allowed, sg_peer_queued;
++static uint32_t sg_printed[2];
++extern uint32_t sagit_sgi1_rx[2], sagit_ppi_rx[2];
++/* Each row counts explicit SGI1 requests from the corresponding PE.
++ * Local self-tests and real cross-CPU sends are separately observable. */
++extern uint32_t sagit_sgi1_tx[2][2];
++uint32_t sagit_sgi1_tx[2][2];
++
++static struct sg_rd_sample
++sg_sample(vm_offset_t gicr_pe_base)
++{
++	struct sg_rd_sample s;
++	s.en = gicr_read32(GICR_ISENABLER0);
++	/* High byte = CNTV, low byte = SGI1. The phone guard requires PPI19. */
++	s.pri = ((gicr_read32(GICR_IPRIORITYR0 + 16) >> 24) << 8) |
++	    ((gicr_read32(GICR_IPRIORITYR0) >> (SAGIT_IPI_SGI * 8)) & 0xff);
++	return s;
++}
++
++/* Do not depend on an interrupt, a running timer queue or the console.
++ * RWP covers only certain writes. Verify enable and priority separately. */
++static bool
++sg_wait_rwp(vm_offset_t address, uint32_t mask)
++{
++	__builtin_arm_dsb(DSB_SY);
++	for (unsigned n = 0; n < 100000; n++) {
++		if (!(_gic_read32(address) & mask)) {
++			return true;
++		}
++		__asm__ volatile("yield");
++	}
++	return false;
++}
++
++static bool
++sg_dist_set(uint32_t value)
++{
++	gicd_write32(GICD_CTLR, value);
++	return sg_wait_rwp(gicd_base + GICD_CTLR, GICD_CTLR_RWP);
++}
++
++/* First masked boot PE only. Never toggle affinity routing on a live
++ * distributor. The device has the two-security-state NS register view. */
++static bool
++sg_route_first(uint32_t ctl)
++{
++	if (ctl & ((1U << 6) | GICD_CTLR_RWP)) {
++		return false;
++	}
++	if (!(ctl & GICD_CTLR_ARE_NS)) {
++		uint32_t original = ctl;
++		if ((ctl & 3U) && !sg_dist_set(ctl & ~3U)) {
++			return false;
++		}
++		ctl = gicd_read32(GICD_CTLR);
++		if ((ctl & 3U) || !sg_dist_set(ctl | GICD_CTLR_ARE_NS)) {
++			return false;
++		}
++		ctl = gicd_read32(GICD_CTLR);
++		if (!(ctl & GICD_CTLR_ARE_NS)) {
++			/* If ARE_NS was read-only, restore any previous group
++			 * enables in the unchanged register view. */
++			if ((original & 3U) && !(ctl & GICD_CTLR_RWP)) {
++				(void)sg_dist_set(original);
++			}
++			return false;
++		}
++	}
++	if (!(ctl & GICD_CTLR_ENABLEGRP1A) &&
++	    !sg_dist_set(ctl | GICD_CTLR_ENABLEGRP1A | GICD_CTLR_ENABLEGRP1)) {
++		return false;
++	}
++	return (gicd_read32(GICD_CTLR) & SG_DIST_READY) == SG_DIST_READY;
++}
++
++/* With the observed PMR of 0xf0, 0 is a valid high priority.
++ * Never demote a deliverable, enabled interrupt just to match 0xa0. */
++static uint32_t
++sg_blocked(uint32_t pri)
++{
++	return ((pri >> 8) >= 0xf0 ? (1U << sagit_vtimer_intid) : 0) |
++	       ((pri & 0xff) >= 0xf0 ? (1U << SAGIT_IPI_SGI) : 0);
++}
++
++/* Return the bits whose priority or enable we actually wrote. Only
++ * touch the two target bytes and use W1S only for missing enables. */
++static uint32_t
++sg_retry_missing(vm_offset_t gicr_pe_base, uint32_t want)
++{
++	uint32_t mask = want & SG_BOTH;
++	if (!mask || !sagit_gic.phone || !gicr_pe_base || gicr_pe_base != sagit_gic.boot_base ||
++	    (__builtin_arm_rsr64("MPIDR_EL1") & 0xffffff) ||
++	    !(__builtin_arm_rsr("DAIF") & DAIF_IRQF) ||
++	    (gicr_read64(GICR_TYPER) >> GICR_TYPER_AFFINITY_VALUE_SHIFT) != 0 ||
++	    (gicd_read32(GICD_CTLR) & (SG_DIST_READY | GICD_CTLR_RWP)) != SG_DIST_READY ||
++	    (gicr_read32(GICR_WAKER) &
++	    (GICR_WAKER_PROCESSORSLEEP | GICR_WAKER_CHILDRENASLEEP)) ||
++	    !sg_wait_rwp(gicr_pe_base, SG_RD_RWP)) {
++		return 0;
++	}
++	mask &= ~gicr_read32(SG_ACT);
++	struct sg_rd_sample before = sg_sample(gicr_pe_base);
++	uint32_t enable = mask & ~before.en;
++	mask = enable | (sg_irqfix == SG_BOOT_ROUTE ? (mask & sg_blocked(before.pri)) : 0);
++	if (!mask) {
++		return 0;
++	}
++	if (mask & (1U << sagit_vtimer_intid)) {
++		_gic_write8(gicr_pe_base + GICR_IPRIORITYR0 + sagit_vtimer_intid, 0xa0);
++	}
++	if (mask & (1U << SAGIT_IPI_SGI)) {
++		_gic_write8(gicr_pe_base + GICR_IPRIORITYR0 + SAGIT_IPI_SGI, 0xa0);
++	}
++	__builtin_arm_dsb(DSB_SY);
++	if (enable) {
++		gicr_write32(GICR_ISENABLER0, enable);
++		__builtin_arm_dsb(DSB_SY);
++	}
++	__builtin_arm_isb(ISB_SY);
++	return mask;
++}
++
++/* Called before the boot self-SGI and again before starting CPU1. Save
++ * and restore the caller's interrupt mask. Print only after restoring it. */
++void sagit_gic_check_boot(unsigned);
++void
++sagit_gic_check_boot(unsigned phase)
++{
++	vm_offset_t gicr_pe_base = sagit_gic.boot_base;
++	if (!gicr_pe_base || phase > 1 || (__builtin_arm_rsr64("MPIDR_EL1") & 0xffffff)) {
++		return;
++	}
++	uint32_t want = sg_irqfix == SG_BOOT_ROUTE ? SG_BOTH :
++	    ((sg_irqfix == SG_BOOT_LATE && phase) ? (1U << sagit_vtimer_intid) : 0);
++	boolean_t was_enabled = ml_set_interrupts_enabled(FALSE);
++	struct sg_rd_sample in = sg_sample(gicr_pe_base);
++	uint32_t written = want ? sg_retry_missing(gicr_pe_base, want) : 0;
++	bool ready = sg_wait_rwp(gicr_pe_base, SG_RD_RWP);
++	struct sg_rd_sample out = sg_sample(gicr_pe_base);
++	ml_set_interrupts_enabled(was_enabled);
++	if (phase && sg_irqfix == SG_BOOT_ROUTE && ready &&
++	    (out.en & SG_BOTH) == SG_BOTH && !sg_blocked(out.pri) &&
++	    ml_cpu_signal_is_enabled() &&
++	    __atomic_load_n(&sagit_sgi1_rx[0], __ATOMIC_RELAXED) &&
++	    __atomic_load_n(&sagit_ppi_rx[0], __ATOMIC_RELAXED)) {
++		__atomic_store_n(&sg_peer_allowed, 1U, __ATOMIC_RELEASE);
++	}
++	printf("D355 check phase=%u mode=%u in=0x%x pri=0x%x write=0x%x out=0x%x finalpri=0x%x ready=%u\n",
++	    phase, sg_irqfix, in.en, in.pri, written, out.en, out.pri, (unsigned)ready);
++}
++
++/* A single nonblocking secondary self-SGI is safe to queue only when
++ * CPU0 received a timer and SGI1 and CPU1 configured its own frame.
++ * Never set the software signal flags here. */
++bool sagit_gic_peer_self(void);
++bool
++sagit_gic_peer_self(void)
++{
++	if (!__atomic_load_n(&sg_peer_allowed, __ATOMIC_ACQUIRE) ||
++	    (__builtin_arm_rsr64("MPIDR_EL1") & 0xffffff) != 1 ||
++	    !__atomic_load_n(&sg_rd[1].valid, __ATOMIC_ACQUIRE) ||
++	    sg_rd[1].fault || (sg_rd[1].final.en & SG_BOTH) != SG_BOTH ||
++	    (sg_rd[1].dist_out & SG_DIST_READY) != SG_DIST_READY) {
++		return false;
++	}
++	return !__atomic_exchange_n(&sg_peer_queued, 1U, __ATOMIC_ACQ_REL);
++}
++
++/* A self-SGI can open SIGPdisabled before the first timer. Keep the
++ * existing non-sleeping idle fallback until both sources have fired on
++ * this CPU. Never use the software timer or signal counters as proof. */
++bool sagit_gic_idle_ok(unsigned);
++bool
++sagit_gic_idle_ok(unsigned cpu)
++{
++	return sg_irqfix != SG_BOOT_ROUTE || cpu >= 2 ||
++	       (__atomic_load_n(&sagit_ppi_rx[cpu], __ATOMIC_RELAXED) &&
++	       __atomic_load_n(&sagit_sgi1_rx[cpu], __ATOMIC_RELAXED));
++}
++
++static void
++sg_print_setup(unsigned cpu)
++{
++	const struct sg_rd_init *p = &sg_rd[cpu];
++	if (!__atomic_load_n(&p->valid, __ATOMIC_ACQUIRE) ||
++	    __atomic_exchange_n(&sg_printed[cpu], 1U, __ATOMIC_RELAXED)) {
++		return;
++	}
++	printf("D355 setup cpu=%u mode=%u off=0x%x aff=0x%x type=0x%x d0=0x%x d1=0x%x retry=0x%x fault=0x%x\n",
++	    cpu, sg_irqfix, p->offset, p->aff, p->type, p->dist_in, p->dist_out, p->retry, p->fault);
++	printf("D355 banks cpu=%u en0=0x%x pri0=0x%x en1=0x%x pri1=0x%x en2=0x%x pri2=0x%x\n",
++	    cpu, p->before.en, p->before.pri, p->programmed.en, p->programmed.pri,
++	    p->final.en, p->final.pri);
++}
++
 +/* Never read IAR for diagnostics: it would acknowledge the interrupt.
 + * Stages 0 (after self-SGI) and -1 (before CPU_ON) run on the boot PE.
 + * Later probes can run anywhere and read only the saved boot GICR frame. */
@@ -1104,11 +1326,28 @@ index 3ad743f..3bc1ef7 100644
 +		return;
 +	}
 +	if (tick == 0) {
++		sg_print_setup(0);
++	} else if (tick == -2 || tick > 0) {
++		sg_print_setup(1);
++	}
++	printf("D355 sgi t=%d allow=%u queued=%u rx0=%u rx1=%u\n", tick,
++	    __atomic_load_n(&sg_peer_allowed, __ATOMIC_ACQUIRE),
++	    __atomic_load_n(&sg_peer_queued, __ATOMIC_ACQUIRE),
++	    __atomic_load_n(&sagit_sgi1_rx[0], __ATOMIC_RELAXED),
++	    __atomic_load_n(&sagit_sgi1_rx[1], __ATOMIC_RELAXED));
++	printf("D355 line t=%d vt0=%u vt1=%u self0=%u self1=%u tx01=%u tx10=%u\n", tick,
++	    __atomic_load_n(&sagit_ppi_rx[0], __ATOMIC_RELAXED),
++	    __atomic_load_n(&sagit_ppi_rx[1], __ATOMIC_RELAXED),
++	    __atomic_load_n(&sagit_sgi1_tx[0][0], __ATOMIC_RELAXED),
++	    __atomic_load_n(&sagit_sgi1_tx[1][1], __ATOMIC_RELAXED),
++	    __atomic_load_n(&sagit_sgi1_tx[0][1], __ATOMIC_RELAXED),
++	    __atomic_load_n(&sagit_sgi1_tx[1][0], __ATOMIC_RELAXED));
++	if (tick == 0) {
 +		printf("D354 init p0=%u changed=%u bits=%u aprOr=0x%x rpr=0x%x act=0x%x wake=0x%x\n",
 +		    sagit_gic.requested, sagit_gic.changed, sagit_gic.pribits,
 +		    sagit_gic.apr, sagit_gic.rpr, sagit_gic.initial_active, sagit_gic.initial_waker);
 +	}
-+	if (tick <= 0) {
++	if (tick == 0 || tick == -1) {
 +		printf("D354 local t=%d aff=0x%x daif=0x%x isr=0x%x ctl=0x%x tval=%d pmr=0x%x rpr=0x%x hpp=%u grp=%u bpr=%u\n",
 +		    tick, (unsigned)__builtin_arm_rsr64("MPIDR_EL1") & 0xffffff,
 +		    (unsigned)__builtin_arm_rsr("DAIF"), (unsigned)__builtin_arm_rsr64("ISR_EL1"),
@@ -1128,7 +1367,7 @@ index 3ad743f..3bc1ef7 100644
  static vm_offset_t
  find_gicr_pe_base()
  {
-@@ -96,6 +203,23 @@ pe_init_fiq()
+@@ -96,6 +442,23 @@ pe_init_fiq()
  			panic("%s: incorrect reg property size in GIC DT node; expecting 32 bytes but got %u bytes", __func__, prop_size);
  		}
  
@@ -1152,17 +1391,24 @@ index 3ad743f..3bc1ef7 100644
  		vm_offset_t soc_base_phys = pe_arm_get_soc_base_phys();
  
  		uint64_t const gicd_base_prop = ((uint64_t const *) prop)[0];
-@@ -118,10 +242,29 @@ pe_init_fiq()
+@@ -118,10 +481,62 @@ pe_init_fiq()
  		}
  
  		gicr_size = gicr_size_prop;
 +#if defined(SAGIT)
-+		/* Keep the phone experiment off virt and off secondary CPUs. */
-+		if (soc_base_phys + gicr_base_prop == 0x17b00000ULL &&
-+		    sagit_vtimer_intid == 19) {
++		/* Only accept these options on the measured phone GIC layout. */
++		if (soc_base_phys + gicd_base_prop == 0x17a00000ULL &&
++		    soc_base_phys + gicr_base_prop == 0x17b00000ULL &&
++		    gicr_size_prop >= 2 * GICR_PE_SIZE && sagit_vtimer_intid == 19) {
 +			int arg = 0;
 +			sagit_gic.phone = 1;
-+			sagit_gic.requested = PE_parse_boot_argn("sagit_p0", &arg, sizeof(arg)) && arg == 1;
++			if (PE_parse_boot_argn("sagit_irqfix", &arg, sizeof(arg)) &&
++			    (arg == SG_BOOT_LATE || arg == SG_BOOT_ROUTE)) {
++				sg_irqfix = (uint32_t)arg;
++			}
++			if (!sg_irqfix) {
++				sagit_gic.requested = PE_parse_boot_argn("sagit_p0", &arg, sizeof(arg)) && arg == 1;
++			}
 +		}
 +#endif
  	}
@@ -1173,6 +1419,32 @@ index 3ad743f..3bc1ef7 100644
 +	bool first_boot = sagit_gic.phone && !sagit_gic.boot_base &&
 +	    (__builtin_arm_rsr64("MPIDR_EL1") & 0xffffff) == 0 &&
 +	    (gicr_read64(GICR_TYPER) >> GICR_TYPER_AFFINITY_VALUE_SHIFT) == 0;
++	uint32_t aff = (uint32_t)__builtin_arm_rsr64("MPIDR_EL1") & 0xffffff;
++	struct sg_rd_init *rd = NULL;
++	bool restore_irq = false;
++	if (sagit_gic.phone && aff < 2 && !__atomic_load_n(&sg_rd[aff].valid, __ATOMIC_RELAXED)) {
++		uint64_t type = gicr_read64(GICR_TYPER);
++		if ((type >> GICR_TYPER_AFFINITY_VALUE_SHIFT) == aff) {
++			rd = &sg_rd[aff];
++			rd->offset = (uint32_t)(gicr_pe_base - gicr_base);
++			rd->aff = aff;
++			rd->type = (uint32_t)type;
++			rd->dist_in = gicd_read32(GICD_CTLR);
++			if (first_boot && sg_irqfix == SG_BOOT_ROUTE) {
++				/* Normally masked by the reset path. If entered with
++				 * IRQs enabled, restore only I after local setup. */
++				restore_irq = !(__builtin_arm_rsr("DAIF") & DAIF_IRQF);
++				if (restore_irq) {
++					__builtin_arm_wsr64("DAIFSet", DAIFSC_IRQF);
++					__builtin_arm_isb(ISB_SY);
++				}
++				if (!sg_wait_rwp(gicd_base + GICD_CTLR, GICD_CTLR_RWP) ||
++				    !sg_route_first(gicd_read32(GICD_CTLR))) {
++					rd->fault |= 1;
++				}
++			}
++		}
++	}
 +	if (first_boot) {
 +		sagit_gic.boot_base = gicr_pe_base;
 +		sagit_gic.initial_active = gicr_read32(SG_ACT);
@@ -1182,7 +1454,7 @@ index 3ad743f..3bc1ef7 100644
  
  	// Mark this PE to be awake
  	uint32_t gicr_waker = gicr_read32(GICR_WAKER);
-@@ -141,11 +284,25 @@ pe_init_fiq()
+@@ -141,11 +556,34 @@ pe_init_fiq()
  		}
  	}
  
@@ -1193,11 +1465,20 @@ index 3ad743f..3bc1ef7 100644
 +	 * and arrives as an IRQ (see sleh_irq). GICR_IGROUPR0 reads as zero
 +	 * from the non-secure side even after this write; delivery still works.
 +	 */
++	if (rd) {
++		rd->before = sg_sample(gicr_pe_base);
++	}
 +	gicr_write32(GICR_IGROUPR0, 0xFFFFFFFF);
 +	for (unsigned int i = 0; i < 32; i += 4) {
 +		gicr_write32(GICR_IPRIORITYR0 + i, 0xA0A0A0A0);
 +	}
-+	gicr_write32(GICR_ISENABLER0, (1U << sagit_vtimer_intid) | (1U << SAGIT_IPI_SGI));
++	gicr_write32(GICR_ISENABLER0, SG_BOTH);
++	if (rd) {
++		if (!sg_wait_rwp(gicr_pe_base, SG_RD_RWP)) {
++			rd->fault |= 2;
++		}
++		rd->programmed = sg_sample(gicr_pe_base);
++	}
 +#else
  	// Configure timers and legacy FIQ to be group 0
  	gicr_write32(GICR_IGROUPR0, 0x81FFFFFF);
@@ -1208,7 +1489,7 @@ index 3ad743f..3bc1ef7 100644
  
  	// Enable system register access
  	uint64_t icc_sre = __builtin_arm_rsr64("ICC_SRE_EL1");
-@@ -153,8 +310,15 @@ pe_init_fiq()
+@@ -153,8 +591,15 @@ pe_init_fiq()
  	__builtin_arm_wsr64("ICC_SRE_EL1", icc_sre);
  	__builtin_arm_isb(ISB_SY);
  
@@ -1224,20 +1505,45 @@ index 3ad743f..3bc1ef7 100644
  	__builtin_arm_wsr64("ICC_PMR_EL1", 0xFF);
  
  	// Set EOI mode of this processor
-@@ -162,12 +326,24 @@ pe_init_fiq()
+@@ -162,12 +607,49 @@ pe_init_fiq()
  	icc_ctlr &= ~ICC_CTLR_EOIMODE;
  	__builtin_arm_wsr64("ICC_CTLR_EL1", icc_ctlr);
  
 +#if defined(SAGIT)
-+	// ABL leaves only ARE_NS set; Linux writes ARE_NS | EnableGrp1A | EnableGrp1
-+	uint32_t gicd_ctlr = gicd_read32(GICD_CTLR);
-+	gicd_ctlr |= GICD_CTLR_ARE_NS | GICD_CTLR_ENABLEGRP1A | GICD_CTLR_ENABLEGRP1;
-+	gicd_write32(GICD_CTLR, gicd_ctlr);
-+	while (gicd_read32(GICD_CTLR) & GICD_CTLR_RWP) {
-+		;
++	/* Only CPU0 can configure the distributor in mode 2. A late
++	 * secondary must not rewrite it under a running boot CPU. */
++	if (sg_irqfix != SG_BOOT_ROUTE) {
++		uint32_t ctl = gicd_read32(GICD_CTLR);
++		if (!sg_dist_set(ctl | SG_DIST_READY | GICD_CTLR_ENABLEGRP1) && rd) {
++			rd->fault |= 4;
++		}
++	}
++	if (rd) {
++		rd->dist_out = gicd_read32(GICD_CTLR);
++		if ((rd->dist_out & (SG_DIST_READY | GICD_CTLR_RWP)) != SG_DIST_READY) {
++			rd->fault |= 4;
++		}
++		if (first_boot && sg_irqfix == SG_BOOT_ROUTE) {
++			rd->retry = sg_retry_missing(gicr_pe_base, SG_BOTH);
++		}
++		if (!sg_wait_rwp(gicr_pe_base, SG_RD_RWP)) {
++			rd->fault |= 8;
++		}
++		rd->final = sg_sample(gicr_pe_base);
++		if ((rd->final.en & SG_BOTH) != SG_BOTH) {
++			rd->fault |= 16;
++		}
++		if (sg_blocked(rd->final.pri)) {
++			rd->fault |= 32;
++		}
++		__atomic_store_n(&rd->valid, 1U, __ATOMIC_RELEASE);
 +	}
 +	__builtin_arm_wsr64("ICC_IGRPEN1_EL1", 1);
 +	__builtin_arm_isb(ISB_SY);
++	if (restore_irq) {
++		__builtin_arm_wsr64("DAIFClr", DAIFSC_IRQF);
++		__builtin_arm_isb(ISB_SY);
++	}
 +#else
  	// Enable the forwarding of the vtimer interrupt
  	uint32_t gicd_ctlr = gicd_read32(GICD_CTLR);
