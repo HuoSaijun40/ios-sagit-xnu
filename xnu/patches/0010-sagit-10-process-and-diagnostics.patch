@@ -153,7 +153,7 @@ index c64e636..6fd3df9 100644
  			break;
  		case 3:
 diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
-index 4df41ba..8b7dbce 100644
+index 4df41ba..9c6482b 100644
 --- a/bsd/kern/bsd_init.c
 +++ b/bsd/kern/bsd_init.c
 @@ -148,6 +148,24 @@
@@ -1052,7 +1052,7 @@ index 4df41ba..8b7dbce 100644
  }
  
  static void
-@@ -1566,3 +2235,601 @@ netboot_root(void)
+@@ -1566,3 +2235,605 @@ netboot_root(void)
  	return 0;
  }
  #endif
@@ -1615,6 +1615,10 @@ index 4df41ba..8b7dbce 100644
 +		sagit_lsd_report(tick);
 +		extern void sagit_call_report(int);
 +		sagit_call_report(tick);
++		if (tick == 1 || tick == 2 || tick == 12 || tick == 24 || tick % 60 == 0) {
++			extern void sagit_gic_report(int);
++			sagit_gic_report(tick);
++		}
 +		if (tick > 1) {
 +			for (int j = 0; j < 2 && j < nls; j++) {
 +				sagit_display_sample(ls[j], "lsd", tick, tick == 4 || tick == 8 || tick >= 12);
