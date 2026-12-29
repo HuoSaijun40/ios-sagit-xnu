@@ -779,7 +779,7 @@ index f64d8c6..993a890 100644
  	void *dir_pos;
  	void *dir_end;
 diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
-index 2bbba03..94b4792 100644
+index 2bbba03..58d29bd 100644
 --- a/bsd/vfs/vfs_syscalls.c
 +++ b/bsd/vfs/vfs_syscalls.c
 @@ -125,6 +125,9 @@
@@ -823,7 +823,7 @@ index 2bbba03..94b4792 100644
  	if (mounton_vp) {
  		// Get the mounton's inode number.
  		error = vn_stat(mounton_vp, &sb, NULL, 1, 0, vctx);
-@@ -4502,6 +4529,55 @@ fg_vn_data_free(void *fgvndata)
+@@ -4502,6 +4529,110 @@ fg_vn_data_free(void *fgvndata)
  	kfree_type(struct fd_vn_data, fvdata);
  }
  
@@ -867,6 +867,61 @@ index 2bbba03..94b4792 100644
 +	return true;
 +}
 +
++/* Record completed vnode opens, never cache contents or arbitrary paths.
++ * Separate limits keep other catalog lookups from hiding the target. */
++static __attribute__((noinline)) void
++sagit_art_open(proc_t p, vnode_t vp, int flags)
++{
++	static unsigned counters[3];
++	if (vnode_vtype(vp) != VREG ||
++	    (p->p_name[0] != 'S' && p->p_name[0] != 'M')) {
++		return;
++	}
++	bool sb = !strcmp(p->p_name, "SpringBoard");
++	if (!sb && strcmp(p->p_name, "MobileGestaltHelper")) {
++		return;
++	}
++	const char *leaf = vnode_getname(vp);
++	if (!leaf) {
++		return;
++	}
++	bool car = sb && !strcmp(leaf, "Assets.car");
++	bool mg = !strcmp(leaf, "com.apple.MobileGestalt.plist");
++	vnode_putname(leaf);
++	if (!car && !mg) {
++		return;
++	}
++	unsigned bucket = car ? 0 : sb ? 1 : 2;
++	if (os_atomic_load(&counters[bucket], relaxed) >= 16) {
++		return;
++	}
++	char path[192];
++	int len = sizeof(path);
++	if (vn_getpath(vp, path, &len)) {
++		return;
++	}
++	if (car) {
++		const char suffix[] = "/UIKitCore.framework/BoundingPathData.bundle/Assets.car";
++		size_t size = strlen(path);
++		if (size < sizeof(suffix) - 1 ||
++		    strcmp(path + (size - (sizeof(suffix) - 1)), suffix)) {
++			return;
++		}
++	} else {
++		const char suffix[] = "/Library/Caches/com.apple.MobileGestalt.plist";
++		size_t size = strlen(path);
++		if (size < sizeof(suffix) - 1 ||
++		    strcmp(path + (size - (sizeof(suffix) - 1)), suffix)) {
++			return;
++		}
++	}
++	if (os_atomic_inc_orig(&counters[bucket], relaxed) < 16) {
++		printf("D358 open pid=%d sb=%d file=%s read=%d write=%d bytes=%lld\n",
++		    proc_getpid(p), sb, car ? "bitmap" : "mgcache", !!(flags & FREAD),
++		    !!(flags & FWRITE), (long long)ubc_getsize(vp));
++	}
++}
++
 +void sagit_media_report(int, int);
 +void
 +sagit_media_report(int tick, int pid)
@@ -879,7 +934,7 @@ index 2bbba03..94b4792 100644
  /*
   * Check permissions, allocate an open file structure,
   * and call the device open routine if any.
-@@ -4608,6 +4684,13 @@ open1(vfs_context_t ctx, struct nameidata *ndp, int uflags,
+@@ -4608,6 +4739,13 @@ open1(vfs_context_t ctx, struct nameidata *ndp, int uflags,
  	fp->fp_glob->fg_ops = &vnops;
  	fp_set_data(fp, vp);
  
@@ -893,7 +948,17 @@ index 2bbba03..94b4792 100644
  #if CONFIG_FILE_LEASES
  	/*
  	 * If we are creating a file or open with truncate, we need to break the
-@@ -7261,7 +7344,7 @@ readlinkat_internal(vfs_context_t ctx, int fd, vnode_t lnk_vp, user_addr_t path,
+@@ -4775,6 +4913,9 @@ open1(vfs_context_t ctx, struct nameidata *ndp, int uflags,
+ 	}
+ #endif /* CONFIG_SECLUDED_MEMORY */
+ 
++#if defined(SAGIT)
++	sagit_art_open(p, vp, flags);
++#endif
+ 	vnode_put(vp);
+ 
+ 	/*
+@@ -7261,7 +7402,7 @@ readlinkat_internal(vfs_context_t ctx, int fd, vnode_t lnk_vp, user_addr_t path,
  	uio_t auio;
  	int error;
  	struct nameidata nd;
@@ -902,7 +967,7 @@ index 2bbba03..94b4792 100644
  	bool put_vnode;
  
  	if (bufsize > INT32_MAX) {
-@@ -10314,7 +10397,7 @@ getdirentries_common(int fd, user_addr_t bufp, user_size_t bufsize, ssize_t *byt
+@@ -10314,7 +10455,7 @@ getdirentries_common(int fd, user_addr_t bufp, user_size_t bufsize, ssize_t *byt
  	int spacetype = proc_is64bit(vfs_context_proc(&context)) ? UIO_USERSPACE64 : UIO_USERSPACE32;
  	off_t loff;
  	int error, numdirent;
@@ -911,7 +976,7 @@ index 2bbba03..94b4792 100644
  
  get_from_fd:
  	error = fp_getfvp(vfs_context_proc(&context), fd, &fp, &vp);
-@@ -10613,7 +10696,7 @@ getdirentriesattr(proc_t p, struct getdirentriesattr_args *uap, int32_t *retval)
+@@ -10613,7 +10754,7 @@ getdirentriesattr(proc_t p, struct getdirentriesattr_args *uap, int32_t *retval)
  	struct attrlist attributelist;
  	vfs_context_t ctx = vfs_context_current();
  	int fd = uap->fd;
@@ -920,7 +985,7 @@ index 2bbba03..94b4792 100644
  	kauth_action_t action;
  
  	AUDIT_ARG(fd, fd);
-@@ -10954,7 +11037,7 @@ searchfs(proc_t p, struct searchfs_args *uap, __unused int32_t *retval)
+@@ -10954,7 +11095,7 @@ searchfs(proc_t p, struct searchfs_args *uap, __unused int32_t *retval)
  	size_t mallocsize;
  	uint32_t nameiflags;
  	vfs_context_t ctx = vfs_context_current();
@@ -929,7 +994,7 @@ index 2bbba03..94b4792 100644
  
  	/* Start by copying in fsearchblock parameter list */
  	if (IS_64BIT_PROCESS(p)) {
-@@ -12890,6 +12973,55 @@ xattr_entitlement_check(const char *attrname, vfs_context_t ctx, bool setting)
+@@ -12890,6 +13031,55 @@ xattr_entitlement_check(const char *attrname, vfs_context_t ctx, bool setting)
  	return EPERM;
  }
  
@@ -985,7 +1050,7 @@ index 2bbba03..94b4792 100644
  /*
   *  Retrieve the data of an extended attribute.
   */
-@@ -12906,7 +13038,7 @@ getxattr(proc_t p, struct getxattr_args *uap, user_ssize_t *retval)
+@@ -12906,7 +13096,7 @@ getxattr(proc_t p, struct getxattr_args *uap, user_ssize_t *retval)
  	size_t namelen;
  	u_int32_t nameiflags;
  	int error;
@@ -994,7 +1059,7 @@ index 2bbba03..94b4792 100644
  
  	if (uap->options & (XATTR_NOSECURITY | XATTR_NODEFAULT)) {
  		return EINVAL;
-@@ -12964,6 +13096,11 @@ getxattr(proc_t p, struct getxattr_args *uap, user_ssize_t *retval)
+@@ -12964,6 +13154,11 @@ getxattr(proc_t p, struct getxattr_args *uap, user_ssize_t *retval)
  	}
  no_uio:
  	error = vn_getxattr(vp, attrname, auio, &attrsize, uap->options, ctx);
@@ -1006,7 +1071,7 @@ index 2bbba03..94b4792 100644
  out:
  	vnode_put(vp);
  
-@@ -12990,7 +13127,7 @@ fgetxattr(proc_t p, struct fgetxattr_args *uap, user_ssize_t *retval)
+@@ -12990,7 +13185,7 @@ fgetxattr(proc_t p, struct fgetxattr_args *uap, user_ssize_t *retval)
  	size_t attrsize = 0;
  	size_t namelen;
  	int error;
@@ -1015,7 +1080,7 @@ index 2bbba03..94b4792 100644
  
  	if (uap->options & (XATTR_NOFOLLOW | XATTR_NOSECURITY | XATTR_NODEFAULT)) {
  		return EINVAL;
-@@ -13038,7 +13175,7 @@ out:
+@@ -13038,7 +13233,7 @@ out:
  struct setxattr_ctx {
  	struct nameidata nd;
  	char attrname[XATTR_MAXNAMELEN + 1];
@@ -1024,7 +1089,7 @@ index 2bbba03..94b4792 100644
  };
  
  /*
-@@ -13093,6 +13230,12 @@ setxattr(proc_t p, struct setxattr_args *uap, int *retval)
+@@ -13093,6 +13288,12 @@ setxattr(proc_t p, struct setxattr_args *uap, int *retval)
  #endif
  	NDINIT(&sactx->nd, LOOKUP, OP_SETXATTR, nameiflags, spacetype, uap->path, ctx);
  	if ((error = namei(&sactx->nd))) {
@@ -1037,7 +1102,7 @@ index 2bbba03..94b4792 100644
  		goto out;
  	}
  	vp = sactx->nd.ni_vp;
-@@ -13107,6 +13250,12 @@ setxattr(proc_t p, struct setxattr_args *uap, int *retval)
+@@ -13107,6 +13308,12 @@ setxattr(proc_t p, struct setxattr_args *uap, int *retval)
  	uio_addiov(auio, uap->value, uap->size);
  
  	error = vn_setxattr(vp, sactx->attrname, auio, uap->options, ctx);
@@ -1050,7 +1115,7 @@ index 2bbba03..94b4792 100644
  #if CONFIG_FSE
  	if (error == 0) {
  		add_fsevent(FSE_XATTR_MODIFIED, ctx,
-@@ -13134,7 +13283,7 @@ fsetxattr(proc_t p, struct fsetxattr_args *uap, int *retval)
+@@ -13134,7 +13341,7 @@ fsetxattr(proc_t p, struct fsetxattr_args *uap, int *retval)
  	int spacetype = IS_64BIT_PROCESS(p) ? UIO_USERSPACE64 : UIO_USERSPACE32;
  	size_t namelen;
  	int error;
@@ -1059,7 +1124,7 @@ index 2bbba03..94b4792 100644
  
  	if (uap->options & (XATTR_NOFOLLOW | XATTR_NOSECURITY | XATTR_NODEFAULT)) {
  		return EINVAL;
-@@ -13311,7 +13460,7 @@ listxattr(proc_t p, struct listxattr_args *uap, user_ssize_t *retval)
+@@ -13311,7 +13518,7 @@ listxattr(proc_t p, struct listxattr_args *uap, user_ssize_t *retval)
  	size_t attrsize = 0;
  	u_int32_t nameiflags;
  	int error;
@@ -1068,7 +1133,7 @@ index 2bbba03..94b4792 100644
  
  	if (uap->options & (XATTR_NOSECURITY | XATTR_NODEFAULT)) {
  		return EINVAL;
-@@ -13353,7 +13502,7 @@ flistxattr(proc_t p, struct flistxattr_args *uap, user_ssize_t *retval)
+@@ -13353,7 +13560,7 @@ flistxattr(proc_t p, struct flistxattr_args *uap, user_ssize_t *retval)
  	int spacetype = proc_is64bit(p) ? UIO_USERSPACE64 : UIO_USERSPACE32;
  	size_t attrsize = 0;
  	int error;

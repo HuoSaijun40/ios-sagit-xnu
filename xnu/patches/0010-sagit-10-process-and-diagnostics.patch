@@ -1,8 +1,8 @@
 diff --git a/bsd/dev/mem.c b/bsd/dev/mem.c
-index c64e636..6fd3df9 100644
+index c64e636..ab41cca 100644
 --- a/bsd/dev/mem.c
 +++ b/bsd/dev/mem.c
-@@ -112,6 +112,135 @@ int mmwrite(dev_t dev, struct uio *uio);
+@@ -112,6 +112,147 @@ int mmwrite(dev_t dev, struct uio *uio);
  int mmioctl(dev_t dev, u_long cmd, caddr_t data, int flag, struct proc *p);
  int mmrw(dev_t dev, struct uio *uio, enum uio_rw rw);
  
@@ -131,6 +131,18 @@ index c64e636..6fd3df9 100644
 +	sagit_null_lines++;
 +	printf("|%s| %s", name, buf);
 +	sagit_null_keep(buf, n);
++	/* Sample in the failing task, once per matching assertion chunk.
++	 * Never alter the console payload or the write result. */
++	if (!strcmp(name, "SpringBoard")) {
++		static const char match[] = "_loadBitmapForScreen:type:";
++		for (size_t i = 0; i + sizeof(match) - 1 <= n; i++) {
++			if (buf[i] == '_' && !memcmp(buf + i, match, sizeof(match) - 1)) {
++				extern void sagit_art_assertion(void);
++				sagit_art_assertion();
++				break;
++			}
++		}
++	}
 +	return TRUE;
 +}
 +#endif
@@ -138,7 +150,7 @@ index c64e636..6fd3df9 100644
  int
  mmread(dev_t dev, struct uio *uio)
  {
-@@ -217,7 +346,12 @@ mmrw(dev_t dev, struct uio *uio, enum uio_rw rw)
+@@ -217,7 +358,12 @@ mmrw(dev_t dev, struct uio *uio, enum uio_rw rw)
  				return 0;
  			}
  			c = uio_curriovlen(uio);
@@ -2840,10 +2852,10 @@ index 82607ee..2b72454 100644
  	}
  	break;
 diff --git a/osfmk/ipc/mach_msg.c b/osfmk/ipc/mach_msg.c
-index 9771464..03d1b3c 100644
+index 9771464..3b8f008 100644
 --- a/osfmk/ipc/mach_msg.c
 +++ b/osfmk/ipc/mach_msg.c
-@@ -754,6 +754,430 @@ mach_msg_copyin_user_header(
+@@ -754,6 +754,471 @@ mach_msg_copyin_user_header(
  }
  #endif /* XNU_TARGET_OS_OSX || XNU_TARGET_OS_IOS */
  
@@ -2904,6 +2916,47 @@ index 9771464..03d1b3c 100644
 +/* Limit pointer walks to aligned, untagged user objects. Never print an
 + * address, a Mach port name, the message contents or unfiltered flags. */
 +#define SU_GET(addr, dst) (copyin((user_addr_t)(addr), &(dst), sizeof(dst)) == 0)
++/* 20F66: fixed, scalar CoreUI artwork settings only. Called by the
++ * console tee on a SpringBoard bitmap assertion, not on the IPC path.
++ * Check both images and dispatch_once before interpreting the globals.
++ * Do not emit pointers, raw flags, a shared-cache slide or user bytes. */
++void sagit_art_assertion(void);
++void
++sagit_art_assertion(void)
++{
++	static unsigned samples;
++	unsigned n = __atomic_fetch_add(&samples, 1u, __ATOMIC_RELAXED);
++	if (n >= 12) {
++		return;
++	}
++	int stage = 0, ready = -1, idiom = -1, subtype = -1;
++	vm_shared_region_t sr = vm_shared_region_get(current_task());
++	if (sr) {
++		uint64_t slide = sr->sr_slide;
++		vm_shared_region_deallocate(sr);
++		uint32_t op;
++		uint64_t token, kind, sub;
++		stage = 1;
++		if (SU_GET(0x18908076cULL + slide, op) && op == 0x528028c5u &&
++		    SU_GET(0x19ee54504ULL + slide, op) && op == 0xf946c503u &&
++		    SU_GET(0x19ee5d214ULL + slide, op) && op == 0xf906c728u) {
++			stage = 2;
++			if (SU_GET(0x1e1f77da8ULL + slide, token)) {
++				ready = token == ~0ULL;
++				stage = 3;
++				if (ready && SU_GET(0x1e1f77d88ULL + slide, kind) &&
++				    SU_GET(0x1e1f77d98ULL + slide, sub)) {
++					idiom = kind <= 7 ? (int)kind : -2;
++					subtype = sub <= 65535 ? (int)sub : -2;
++					stage = 4;
++				}
++			}
++		}
++	}
++	printf("D358 art pid=%d stage=%d ready=%d idiom=%d subtype=%d\n",
++	    proc_selfpid(), stage, ready, idiom, subtype);
++}
++
 +static bool
 +su_object(uint64_t p)
 +{
@@ -3274,7 +3327,7 @@ index 9771464..03d1b3c 100644
  /*
   *  Routine:    mach_msg_trap_send [internal]
   *  Purpose:
-@@ -851,7 +1275,40 @@ mach_msg_trap_send(
+@@ -851,7 +1316,40 @@ mach_msg_trap_send(
  		return mr;
  	}
  
@@ -3315,7 +3368,7 @@ index 9771464..03d1b3c 100644
  
  	if (mr != MACH_MSG_SUCCESS) {
  		/* we still have the kmsg */
-@@ -895,6 +1352,22 @@ mach_msg_trap_receive(
+@@ -895,6 +1393,22 @@ mach_msg_trap_receive(
  
  	assert(option64 & MACH64_RCV_MSG);
  

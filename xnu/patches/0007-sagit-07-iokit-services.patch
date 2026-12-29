@@ -30813,10 +30813,10 @@ index 0000000..203bb1c
 +#endif /* SAGIT */
 diff --git a/iokit/Kernel/arm/SweetPlatformExpert.cpp b/iokit/Kernel/arm/SweetPlatformExpert.cpp
 new file mode 100644
-index 0000000..0747f38
+index 0000000..db2232a
 --- /dev/null
 +++ b/iokit/Kernel/arm/SweetPlatformExpert.cpp
-@@ -0,0 +1,182 @@
+@@ -0,0 +1,193 @@
 +/*
 + * Minimal device-tree platform expert for Xiaomi Mi 6 (sagit).
 + * Uses XNU's normal platform, power-domain and nub initialization. Hardware
@@ -30931,6 +30931,17 @@ index 0000000..0747f38
 +		cpus->release();
 +	}
 +	createNubs(this, IODTFindMatchingEntries(root, kIODTExclusive, excludeList()));
++
++	/* Verify the property after the DT entries have become nubs. */
++	IORegistryEntry *art = root->childFromPath("product", gIODTPlane);
++	bool phone = false;
++	if (art) {
++		OSData *value = OSDynamicCast(OSData, art->getProperty("artwork-device-idiom"));
++		phone = value && value->getLength() == sizeof("phone") &&
++		    !memcmp(value->getBytesNoCopy(), "phone", sizeof("phone"));
++	}
++	printf("D358 tree node=%d phone=%d\n", art != NULL, phone);
++	OSSafeReleaseNULL(art);
 +
 +	/*
 +	 * createNub transfers the entry's DT links, so never create a second
@@ -32170,7 +32181,7 @@ index 5219fb0..4ac1d98 100644
  
  	kern_return_t ret = amfi->OSEntitlements.copyEntitlementAsOSObjectWithProc(
 diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
-index 07aa0be..9358d5b 100644
+index 07aa0be..1a24fc5 100644
 --- a/iokit/Kernel/IOUserClient.cpp
 +++ b/iokit/Kernel/IOUserClient.cpp
 @@ -46,6 +46,11 @@
@@ -32185,7 +32196,7 @@ index 07aa0be..9358d5b 100644
  #include <sys/kauth.h>
  #include <sys/codesign.h>
  #include <sys/code_signing.h>
-@@ -2259,6 +2264,111 @@ IOUserClient::_sendAsyncResult64(OSAsyncReference64 reference,
+@@ -2259,6 +2264,122 @@ IOUserClient::_sendAsyncResult64(OSAsyncReference64 reference,
  /* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
  
  extern "C" {
@@ -32267,6 +32278,17 @@ index 07aa0be..9358d5b 100644
 +static void
 +sagit_dprop(IORegistryEntry *entry, const char *key, OSObject *obj, unsigned rc)
 +{
++	if (!strcmp(key, "artwork-device-idiom")) {
++		static unsigned hits;
++		if (__atomic_fetch_add(&hits, 1u, __ATOMIC_RELAXED) < 24) {
++			OSData *value = OSDynamicCast(OSData, obj);
++			bool phone = value && value->getLength() == sizeof("phone") &&
++			    !memcmp(value->getBytesNoCopy(), "phone", sizeof("phone"));
++			printf("D358 prop pid=%d rc=0x%x data=%d phone=%d\n",
++			    proc_selfpid(), rc, value != NULL, phone);
++		}
++		return;
++	}
 +	if (!strcmp(key, "device_type")) {
 +		if (strcmp(entry->getName(), "disp0")) {
 +			return;
@@ -32297,7 +32319,7 @@ index 07aa0be..9358d5b 100644
  #define CHECK(cls, obj, out)                      \
  	cls * out;                              \
  	if( !(out = OSDynamicCast( cls, obj)))  \
-@@ -2484,6 +2594,11 @@ is_io_iterator_next(
+@@ -2484,6 +2605,11 @@ is_io_iterator_next(
  	}
  
  	if (obj) {
@@ -32309,7 +32331,7 @@ index 07aa0be..9358d5b 100644
  		*object = obj;
  		ret = kIOReturnSuccess;
  	} else {
-@@ -2783,6 +2898,10 @@ internal_io_service_add_notification(
+@@ -2783,6 +2909,10 @@ internal_io_service_add_notification(
  	OSDictionary *              dict;
  	IOReturn                    err;
  	natural_t                   userMsgType;
@@ -32320,7 +32342,7 @@ index 07aa0be..9358d5b 100644
  
  	if (main_port != main_device_port) {
  		return kIOReturnNotPrivileged;
-@@ -2806,6 +2925,13 @@ internal_io_service_add_notification(
+@@ -2806,6 +2936,13 @@ internal_io_service_add_notification(
  			err = kIOReturnBadArgument;
  			continue;
  		}
@@ -32334,7 +32356,7 @@ index 07aa0be..9358d5b 100644
  		IOTaskRegistryCompatibilityMatching(current_task(), dict);
  
  		if ((sym == gIOPublishNotification)
-@@ -2857,6 +2983,11 @@ internal_io_service_add_notification(
+@@ -2857,6 +2994,11 @@ internal_io_service_add_notification(
  		obj->release();
  	}
  
@@ -32346,7 +32368,7 @@ index 07aa0be..9358d5b 100644
  	return err;
  }
  
-@@ -3289,6 +3420,11 @@ is_io_registry_entry_from_path(
+@@ -3289,6 +3431,11 @@ is_io_registry_entry_from_path(
  		OSSafeReleaseNULL(objects[1]);
  	}
  
@@ -32358,7 +32380,7 @@ index 07aa0be..9358d5b 100644
  	*registry_entry = entry;
  
  	return kIOReturnSuccess;
-@@ -3343,6 +3479,11 @@ is_io_registry_entry_from_path_ool(
+@@ -3343,6 +3490,11 @@ is_io_registry_entry_from_path_ool(
  		res = entry ? kIOReturnSuccess : kIOReturnNotFound;
  	}
  
@@ -32370,7 +32392,7 @@ index 07aa0be..9358d5b 100644
  	if (map_data) {
  		vm_deallocate(kernel_map, map_data, path_oolCnt);
  	}
-@@ -3626,12 +3767,20 @@ is_io_registry_entry_get_property(
+@@ -3626,12 +3778,20 @@ is_io_registry_entry_get_property(
  
  #if CONFIG_MACF
  	if (0 != mac_iokit_check_get_property(kauth_cred_get(), entry, property_name)) {
@@ -32391,7 +32413,7 @@ index 07aa0be..9358d5b 100644
  		return kIOReturnNotFound;
  	}
  
-@@ -3649,6 +3798,11 @@ is_io_registry_entry_get_property(
+@@ -3649,6 +3809,11 @@ is_io_registry_entry_get_property(
  		err = kIOReturnUnsupported;
  	}
  
@@ -32403,7 +32425,7 @@ index 07aa0be..9358d5b 100644
  	s->release();
  	obj->release();
  
-@@ -3673,6 +3827,9 @@ is_io_registry_entry_get_property_recursively(
+@@ -3673,6 +3838,9 @@ is_io_registry_entry_get_property_recursively(
  
  #if CONFIG_MACF
  	if (0 != mac_iokit_check_get_property(kauth_cred_get(), entry, property_name)) {
@@ -32413,7 +32435,7 @@ index 07aa0be..9358d5b 100644
  		return kIOReturnNotPermitted;
  	}
  #endif
-@@ -3680,6 +3837,11 @@ is_io_registry_entry_get_property_recursively(
+@@ -3680,6 +3848,11 @@ is_io_registry_entry_get_property_recursively(
  	obj = entry->copyProperty( property_name,
  	    IORegistryEntry::getPlane( plane ), options );
  	if (!obj) {
@@ -32425,7 +32447,7 @@ index 07aa0be..9358d5b 100644
  		return kIOReturnNotFound;
  	}
  
-@@ -3697,6 +3859,11 @@ is_io_registry_entry_get_property_recursively(
+@@ -3697,6 +3870,11 @@ is_io_registry_entry_get_property_recursively(
  		err = kIOReturnUnsupported;
  	}
  
@@ -32437,7 +32459,7 @@ index 07aa0be..9358d5b 100644
  	s->release();
  	obj->release();
  
-@@ -3863,6 +4030,9 @@ is_io_registry_entry_get_property_bin_buf(
+@@ -3863,6 +4041,9 @@ is_io_registry_entry_get_property_bin_buf(
  
  #if CONFIG_MACF
  	if (0 != mac_iokit_check_get_property(kauth_cred_get(), entry, property_name)) {
@@ -32447,7 +32469,7 @@ index 07aa0be..9358d5b 100644
  		return kIOReturnNotPermitted;
  	}
  #endif
-@@ -3906,6 +4076,11 @@ is_io_registry_entry_get_property_bin_buf(
+@@ -3906,6 +4087,11 @@ is_io_registry_entry_get_property_bin_buf(
  
  	sym->release();
  	if (!obj) {
@@ -32459,7 +32481,7 @@ index 07aa0be..9358d5b 100644
  		return err;
  	}
  
-@@ -3937,6 +4112,11 @@ is_io_registry_entry_get_property_bin_buf(
+@@ -3937,6 +4123,11 @@ is_io_registry_entry_get_property_bin_buf(
  		err = kIOReturnUnsupported;
  	}
  
@@ -32471,7 +32493,7 @@ index 07aa0be..9358d5b 100644
  	s->release();
  	obj->release();
  
-@@ -4084,6 +4264,11 @@ is_io_registry_entry_get_child_iterator(
+@@ -4084,6 +4275,11 @@ is_io_registry_entry_get_child_iterator(
  	*iterator = IOUserIterator::withIterator(entry->getChildIterator(
  		    IORegistryEntry::getPlane( plane )));
  
@@ -32483,7 +32505,7 @@ index 07aa0be..9358d5b 100644
  	return kIOReturnSuccess;
  }
  
-@@ -4239,6 +4424,13 @@ is_io_service_open_extended(
+@@ -4239,6 +4435,13 @@ is_io_service_open_extended(
  	bool           disallowAccess = false;
  
  	CHECK( IOService, _service, service );
@@ -32497,7 +32519,7 @@ index 07aa0be..9358d5b 100644
  
  	if (!owningTask) {
  		return kIOReturnBadArgument;
-@@ -4250,6 +4442,11 @@ is_io_service_open_extended(
+@@ -4250,6 +4453,11 @@ is_io_service_open_extended(
  
  #if CONFIG_MACF
  	if (mac_iokit_check_open_service(kauth_cred_get(), service, connect_type) != 0) {
@@ -32509,7 +32531,7 @@ index 07aa0be..9358d5b 100644
  		return kIOReturnNotPermitted;
  	}
  #endif
-@@ -4286,9 +4483,20 @@ is_io_service_open_extended(
+@@ -4286,9 +4494,20 @@ is_io_service_open_extended(
  				break;
  			}
  		}
@@ -32530,7 +32552,7 @@ index 07aa0be..9358d5b 100644
  
  		if (propertiesDict) {
  			propertiesDict->release();
-@@ -4450,6 +4658,11 @@ is_io_service_open_extended(
+@@ -4450,6 +4669,11 @@ is_io_service_open_extended(
  		}
  	}while (false);
  
