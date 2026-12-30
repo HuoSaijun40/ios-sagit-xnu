@@ -36,14 +36,15 @@ index 4b83160..100b58b 100644
  # Directories for mig generated files
  #
 diff --git a/bsd/conf/files b/bsd/conf/files
-index 4427401..f0121ee 100644
+index 4427401..f290c4e 100644
 --- a/bsd/conf/files
 +++ b/bsd/conf/files
-@@ -104,6 +104,13 @@ bsd/dev/dtrace/fasttrap.c		optional config_dtrace
+@@ -104,6 +104,14 @@ bsd/dev/dtrace/fasttrap.c		optional config_dtrace
  bsd/dev/random/randomdev.c		standard
  
  bsd/dev/memdev.c			standard
 +bsd/dev/sagit_ufs.c			standard
++bsd/dev/sagit_wifi.c			standard
 +bsd/dev/sagit_i2c.c			standard
 +bsd/dev/sagit_pmic.c			standard
 +bsd/dev/sagit_smem.c			standard
@@ -53,7 +54,7 @@ index 4427401..f0121ee 100644
  bsd/dev/mem.c				standard
  bsd/dev/munge.c 			optional config_requires_u32_munging
  bsd/dev/unix_startup.c			standard
-@@ -361,6 +368,9 @@ bsd/security/audit/audit_syscalls.c		standard
+@@ -361,6 +369,9 @@ bsd/security/audit/audit_syscalls.c		standard
  bsd/security/audit/audit_worker.c		optional config_audit
  
  bsd/pthread/pthread_shims.c		standard
@@ -63,7 +64,7 @@ index 4427401..f0121ee 100644
  bsd/pthread/pthread_priority.c		standard
  bsd/pthread/pthread_workqueue.c		standard
  
-@@ -377,7 +387,49 @@ bsd/kern/kern_clock.c			standard
+@@ -377,7 +388,49 @@ bsd/kern/kern_clock.c			standard
  bsd/kern/kern_core.c			optional config_coredump
  bsd/kern/kern_credential.c		standard
  bsd/kern/kern_crossarch.c		standard
