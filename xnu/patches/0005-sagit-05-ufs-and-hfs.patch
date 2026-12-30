@@ -3106,10 +3106,10 @@ index 0000000..46f20ab
 \ No newline at end of file
 diff --git a/bsd/dev/sagit_wifi.c b/bsd/dev/sagit_wifi.c
 new file mode 100644
-index 0000000..2271e4c
+index 0000000..e9d46f3
 --- /dev/null
 +++ b/bsd/dev/sagit_wifi.c
-@@ -0,0 +1,413 @@
+@@ -0,0 +1,417 @@
 +/*
 + * MSM8998 / WCN3990 firmware source. The sagit stock GPT puts NON-HLOS
 + * on LUN4, not in an A/B slot. No writes, no device node, no radio reset.
@@ -3487,6 +3487,10 @@ index 0000000..2271e4c
 +	}
 +	return ENOENT;
 +}
++
++/* BSD private declarations, as in sagit_ufs and nfs_upcall. */
++extern int hz;
++extern kern_return_t thread_terminate(thread_t);
 +
 +static void
 +sagit_wifi_thread(__unused void *arg, __unused wait_result_t wr)
