@@ -3169,10 +3169,10 @@ index 0000000..e9cbbe1
 +#endif /* SAGIT */
 diff --git a/bsd/dev/sagit_pmic.c b/bsd/dev/sagit_pmic.c
 new file mode 100644
-index 0000000..401be75
+index 0000000..5556aae
 --- /dev/null
 +++ b/bsd/dev/sagit_pmic.c
-@@ -0,0 +1,593 @@
+@@ -0,0 +1,752 @@
 +/*
 + * SAGIT: minimal SPMI write to bring up the touch controller's power rail.
 + *
@@ -3229,6 +3229,9 @@ index 0000000..401be75
 +#include <sys/param.h>
 +#include <sys/systm.h>
 +#include <sys/errno.h>
++#include <sys/proc.h>
++#include <kern/thread.h>
++#include <pexpert/pexpert.h>
 +#include <machine/machine_routines.h>
 +#include <libkern/libkern.h>
 +
@@ -3654,6 +3657,162 @@ index 0000000..401be75
 +	return 0;
 +}
 +
++/*
++ * Mi 6: PM8998 SID 0, PON INT_RT_STS (0x0810), bit 0 asserted.
++ * Use the EE0 observer only. Leave PON reset, pulls, IRQs and TX alone.
++ * One sleeping worker owns this mapping for the lifetime of the boot.
++ */
++#define SAGIT_PON_RT          0x0810u
++#define SAGIT_PON_READ_CMD    ((1u << 27) | ((SAGIT_PON_RT & 0xffu) << 4))
++
++extern int hz;
++extern void thread_deallocate(thread_t);
++extern void sweet_hid_key(int key, int down);
++
++struct sagit_power_state {
++	unsigned int stable;
++	unsigned int errors;
++	int candidate;
++	int held;
++	int armed;
++};
++
++/* Return -1 for no change. Require a stable release after boot or a fault. */
++static int
++sagit_power_update(struct sagit_power_state *s, int raw)
++{
++	if (raw < 0) {
++		s->stable = 0;
++		if (s->errors < 5) {
++			s->errors++;
++		}
++		if (s->errors == 5) {
++			s->armed = 0;
++			if (s->held) {
++				s->held = 0;
++				return 0;
++			}
++		}
++		return -1;
++	}
++	s->errors = 0;
++	if (s->candidate != raw) {
++		s->candidate = raw;
++		s->stable = 0;
++	}
++	if (s->stable < 3) {
++		s->stable++;
++	}
++	if (s->stable < 3) {
++		return -1;
++	}
++	if (!s->armed) {
++		s->armed = (raw == 0);
++		return -1;
++	}
++	if (raw == s->held) {
++		return -1;
++	}
++	s->held = raw;
++	return raw;
++}
++
++/* Extended long read, one byte. Unlike pmic_read_byte, never map per poll. */
++static int
++sagit_power_read(volatile uint32_t *obs, uint32_t *status)
++{
++	obs[PMIC_ARB_CMD / 4] = SAGIT_PON_READ_CMD;
++	__asm__ volatile("dmb sy" ::: "memory");
++	for (unsigned int i = 0; i < PMIC_ARB_TIMEOUT_US; i++) {
++		uint32_t st = obs[PMIC_ARB_STATUS / 4];
++		*status = st;
++		if (st & PMIC_ARB_STATUS_DONE) {
++			if (st & (PMIC_ARB_STATUS_FAIL | PMIC_ARB_STATUS_DENIED |
++			    PMIC_ARB_STATUS_DROPPED)) {
++				return -1;
++			}
++			__asm__ volatile("dmb sy" ::: "memory");
++			return (int)(obs[PMIC_ARB_RDATA0 / 4] & 1u);
++		}
++		pmic_settle(PMIC_ARB_UDELAY_TICKS);
++	}
++	return -1;
++}
++
++static void
++sagit_power_thread(void *arg, __unused wait_result_t wr)
++{
++	static int channel;
++	struct sagit_power_state state = { 0 };
++	unsigned int count = 0, faults = 0, events = 0;
++	const int ticks = (hz + 99) / 100;
++	uint32_t status = 0;
++
++	for (;;) {
++		int raw = sagit_power_read(arg, &status);
++		int armed = state.armed;
++		int change = sagit_power_update(&state, raw);
++		if (raw < 0 && state.errors == 1 && ++faults <= 8) {
++			printf("D359 key error status=0x%x sample=%u\n", status, count);
++		}
++		if (change >= 0) {
++			printf("D359 key n=%u down=%d sample=%u fault=%d\n",
++			    ++events, change, count, raw < 0);
++			sweet_hid_key(0, change);
++		}
++		if (count == 0 || (!armed && state.armed && faults < 8) ||
++		    (count != 0 && count % 3000 == 0)) {
++			printf("D359 poll sample=%u raw=%d armed=%d events=%u faults=%u\n",
++			    count, raw, state.armed, events, faults);
++		}
++		count++;
++		(void)tsleep(&channel, PZERO, "sagitkey", state.errors == 5 ? hz : ticks);
++	}
++}
++
++void
++sagit_power_start(void)
++{
++	thread_t thread;
++	int enabled = 1;
++	int apid = -1;
++
++	(void)PE_parse_boot_argn("sagit_powerkey", &enabled, sizeof(enabled));
++	if (!enabled) {
++		return;
++	}
++	if (pmic_ensure_mapped() || pmic_rd_core(PMIC_ARB_VERSION) != 0x30000000u) {
++		printf("D359 key unexpected arbiter\n");
++		return;
++	}
++	for (unsigned int i = 0; i < PMIC_ARB_APID_MAP_N; i++) {
++		uint32_t entry = pmic_rd_core(PMIC_ARB_APID_MAP(i));
++		if (((entry >> PMIC_ARB_PPID_SHIFT) & PMIC_ARB_PPID_MASK) ==
++		    (SAGIT_PON_RT >> 8)) {
++			if (apid >= 0) {
++				printf("D359 key ambiguous PON mapping\n");
++				return;
++			}
++			apid = (int)i;
++		}
++	}
++	if (apid < 0) {
++		printf("D359 key missing PON mapping\n");
++		return;
++	}
++	vm_offset_t obs = ml_io_map(PMIC_ARB_OBSVR_BASE + pmic_chnl_offset((uint32_t)apid),
++	    PMIC_ARB_CHANNEL_UNIT);
++	if (!obs) {
++		printf("D359 key observer map failed\n");
++		return;
++	}
++	kern_return_t kr = kernel_thread_start(sagit_power_thread, (void *)obs, &thread);
++	printf("D359 key apid=%d hz=%d start=%d\n", apid, hz, (int)kr);
++	if (kr == KERN_SUCCESS) {
++		thread_deallocate(thread);
++	}
++}
++
 +#endif /* SAGIT */
 +
 +/* ---------------------------------------------------------------- LAB/IBB */
@@ -3768,10 +3927,10 @@ index 0000000..401be75
 +}
 diff --git a/bsd/dev/sagit_pmic.h b/bsd/dev/sagit_pmic.h
 new file mode 100644
-index 0000000..473a9fa
+index 0000000..7547815
 --- /dev/null
 +++ b/bsd/dev/sagit_pmic.h
-@@ -0,0 +1,58 @@
+@@ -0,0 +1,59 @@
 +/*
 + * SAGIT PMIC: the result of the SPMI write that brings up the touch rail.
 + *
@@ -3811,6 +3970,7 @@ index 0000000..473a9fa
 +	uint32_t chnl_unit;
 +};
 +
++void sagit_power_start(void);
 +int sagit_pmic_ldo6_on(struct sagit_pmic_report *rep);
 +
 +/*

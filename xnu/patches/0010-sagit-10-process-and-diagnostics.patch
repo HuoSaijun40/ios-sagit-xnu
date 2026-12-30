@@ -165,7 +165,7 @@ index c64e636..ab41cca 100644
  			break;
  		case 3:
 diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
-index 4df41ba..cc08fa5 100644
+index 4df41ba..1c14c36 100644
 --- a/bsd/kern/bsd_init.c
 +++ b/bsd/kern/bsd_init.c
 @@ -148,6 +148,24 @@
@@ -435,7 +435,7 @@ index 4df41ba..cc08fa5 100644
  	iptap_init();
  #if FLOW_DIVERT
  	flow_divert_init();
-@@ -856,18 +1046,223 @@ bsd_init(void)
+@@ -856,18 +1046,225 @@ bsd_init(void)
  	bsd_init_kprintf("calling inittodr\n");
  	inittodr(0);
  
@@ -547,6 +547,8 @@ index 4df41ba..cc08fa5 100644
 +				}
 +				sagit_i2c_touch_probe();
 +			}
++			extern void sagit_power_start(void);
++			sagit_power_start();
 +#endif
 +			if (SAGIT_UFS_PROBE == 1) {
 +				panic("SAGIT probe 1: about to call sagit_ufs_rootdev");
@@ -660,7 +662,7 @@ index 4df41ba..cc08fa5 100644
  			break;
  		}
  		rootdevice[0] = '\0';
-@@ -887,15 +1282,32 @@ bsd_init(void)
+@@ -887,15 +1284,32 @@ bsd_init(void)
  		printf("cannot mount root, errno = %d\n", err);
  	}
  
@@ -693,7 +695,7 @@ index 4df41ba..cc08fa5 100644
  	(void)vnode_ref(init_rootvnode);
  	(void)vnode_put(init_rootvnode);
  
-@@ -918,6 +1330,16 @@ bsd_init(void)
+@@ -918,6 +1332,16 @@ bsd_init(void)
  		require_rootauth = TRUE;
  #endif // XNU_TARGET_OS_OSX && defined(__arm64__)
  
@@ -710,7 +712,7 @@ index 4df41ba..cc08fa5 100644
  		if (require_rootauth) {
  			/* enforce sealedness */
  			int autherr = VNOP_IOCTL(rootvnode, FSIOC_KERNEL_ROOTAUTH, NULL, 0, vfs_context_kernel());
-@@ -928,6 +1350,32 @@ bsd_init(void)
+@@ -928,6 +1352,32 @@ bsd_init(void)
  	}
  
  
@@ -743,7 +745,7 @@ index 4df41ba..cc08fa5 100644
  #if CONFIG_NETBOOT
  	if (netboot) {
  		int err;
-@@ -969,16 +1417,25 @@ bsd_init(void)
+@@ -969,16 +1419,25 @@ bsd_init(void)
  
  	/* set initial time; all other resource data is  already zero'ed */
  	microtime_with_abstime(&kernproc->p_start, &kernproc->p_stats->ps_start);
@@ -769,7 +771,7 @@ index 4df41ba..cc08fa5 100644
  #if CONFIG_BASESYSTEMROOT
  #if CONFIG_IMAGEBOOT
  	if (bsdmgroot_bootable()) {
-@@ -1015,15 +1472,28 @@ bsd_init(void)
+@@ -1015,15 +1474,28 @@ bsd_init(void)
  #error CONFIG_BASESYSTEMROOT requires CONFIG_IMAGEBOOT
  #endif /* CONFIG_IMAGEBOOT */
  #endif /* CONFIG_BASESYSTEMROOT */
@@ -798,7 +800,7 @@ index 4df41ba..cc08fa5 100644
  
  	bsd_init_kprintf("calling mountroot_post_hook\n");
  
-@@ -1045,15 +1515,52 @@ bsd_init(void)
+@@ -1045,15 +1517,52 @@ bsd_init(void)
  	 */
  	machine_timeout_bsd_init();
  #endif /* DEVELOPMENT || DEBUG */
@@ -851,7 +853,7 @@ index 4df41ba..cc08fa5 100644
  	process_name("init", p);
  
  	/* Set up exception-to-signal reflection */
-@@ -1064,6 +1571,7 @@ bsdinit_task(void)
+@@ -1064,6 +1573,7 @@ bsdinit_task(void)
  #endif
  
  	vm_init_before_launchd();
@@ -859,7 +861,7 @@ index 4df41ba..cc08fa5 100644
  
  #if CONFIG_XNUPOST
  	int result = bsd_list_tests();
-@@ -1075,6 +1583,138 @@ bsdinit_task(void)
+@@ -1075,6 +1585,138 @@ bsdinit_task(void)
  
  	bsd_init_kprintf("bsd_do_post - done");
  
@@ -998,7 +1000,7 @@ index 4df41ba..cc08fa5 100644
  	load_init_program(p);
  	lock_trace = 1;
  }
-@@ -1145,14 +1785,17 @@ bsd_utaskbootstrap(void)
+@@ -1145,14 +1787,17 @@ bsd_utaskbootstrap(void)
  	thread_t thread;
  	struct uthread *ut;
  
@@ -1016,7 +1018,7 @@ index 4df41ba..cc08fa5 100644
  #if __PROC_INTERNAL_DEBUG
  	if (initproc == PROC_NULL) {
  		panic("bsd_utaskbootstrap: initproc not set");
-@@ -1160,6 +1803,7 @@ bsd_utaskbootstrap(void)
+@@ -1160,6 +1805,7 @@ bsd_utaskbootstrap(void)
  #endif
  
  	zalloc_first_proc_made();
@@ -1024,7 +1026,7 @@ index 4df41ba..cc08fa5 100644
  
  	/*
  	 * Since we aren't going back out the normal way to our parent,
-@@ -1167,14 +1811,46 @@ bsd_utaskbootstrap(void)
+@@ -1167,14 +1813,46 @@ bsd_utaskbootstrap(void)
  	 */
  	proc_signalend(initproc, 0);
  	proc_transend(initproc, 0);
@@ -1071,7 +1073,7 @@ index 4df41ba..cc08fa5 100644
  }
  
  static void
-@@ -1566,3 +2242,609 @@ netboot_root(void)
+@@ -1566,3 +2244,609 @@ netboot_root(void)
  	return 0;
  }
  #endif

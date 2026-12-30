@@ -29593,10 +29593,10 @@ index 0000000..e1b85ed
 +#endif /* SAGIT */
 diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
 new file mode 100644
-index 0000000..1f5a137
+index 0000000..8c052bb
 --- /dev/null
 +++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
-@@ -0,0 +1,951 @@
+@@ -0,0 +1,967 @@
 +/*
 + * Built-in IOMobileFramebuffer for SAGIT: the ABL's continuous-splash
 + * framebuffer (1080x1920 a8r8g8b8 in RAM, the panel scans it out by
@@ -29689,6 +29689,7 @@ index 0000000..1f5a137
 +	kSweetFBSwapWait                = 6,
 +	kSweetFBGetID                   = 7,
 +	kSweetFBGetDisplaySize          = 8,
++	kSweetFBRequestPowerChange      = 12,
 +	kSweetFBIsMainDisplay           = 18,
 +	kSweetFBGetDotPitch             = 28,
 +	kSweetFBNotifications           = 72,
@@ -30462,6 +30463,21 @@ index 0000000..1f5a137
 +			    args->scalarInput[0] ? "on" : "off");
 +		}
 +		break;
++	case kSweetFBRequestPowerChange: {
++		/* Correlate side-button presses with display requests, keeping
++		 * the existing success result and panel state unchanged. */
++		static unsigned requests;
++		unsigned n = __atomic_add_fetch(&requests, 1u, __ATOMIC_RELAXED);
++		if (n <= 128) {
++			printf("D359 display n=%u count=%u state=0x%llx valid=%u copy=%u\n",
++			    n, args->scalarInputCount,
++			    args->scalarInputCount && args->scalarInput ?
++			    (unsigned long long)args->scalarInput[0] : ~0ULL,
++			    __atomic_load_n(&sagit_valid, __ATOMIC_RELAXED),
++			    __atomic_load_n(&sagit_copies, __ATOMIC_RELAXED));
++		}
++		break;
++	}
 +	case kSweetFBSwapWait:
 +	default:
 +		break;
