@@ -1,11 +1,11 @@
 diff --git a/iokit/Kernel/arm/SweetCPU.cpp b/iokit/Kernel/arm/SweetCPU.cpp
 new file mode 100644
-index 0000000..98d9049
+index 0000000..280c2a6
 --- /dev/null
 +++ b/iokit/Kernel/arm/SweetCPU.cpp
-@@ -0,0 +1,511 @@
+@@ -0,0 +1,507 @@
 +/*
-+ * Dual-core bring-up for sagit using XNU's legacy IOCPU interface.
++ * Little-cluster bring-up for sagit using XNU's legacy IOCPU interface.
 + * The architected timer and SGI1 enter through pe_fiq/sleh_irq.
 + * System suspend is not supported.
 + */
@@ -81,7 +81,7 @@ index 0000000..98d9049
 +void sagit_gic_report(int);
 +void sagit_gic_check_boot(unsigned);
 +bool sagit_gic_peer_self(void);
-+extern uint32_t sagit_sgi1_tx[2][2];
++extern uint32_t sagit_sgi1_tx[SAGIT_LITTLE_CPUS][SAGIT_LITTLE_CPUS];
 +}
 +
 +static struct sagit_cpu_status *
@@ -100,7 +100,7 @@ index 0000000..98d9049
 +sagit_cpu_start_pending(void)
 +{
 +	sagit_gic_check_boot(1);
-+	sagit_gic_report(-1); /* before releasing the secondary */
++	sagit_gic_report(-1); /* before releasing secondaries */
 +	for (unsigned int i = 0; i < SAGIT_MAX_CPU_STATUS; i++) {
 +		struct sagit_cpu_status *st = &sagit_cpu_status[i];
 +		processor_t p = sagit_pending_proc[i];
@@ -126,7 +126,7 @@ index 0000000..98d9049
 +extern "C" void
 +sagit_cpu_dump(void)
 +{
-+	sagit_gic_report(-2); /* No wait if CPU1 is still starting. */
++	sagit_gic_report(-2); /* No wait if some CPUs are still starting. */
 +	IOLog("SAGIT CPUS: processors %d avail %d, secondaries reached stage %u\n",
 +		processor_count, processor_avail_count, sagit_secondary_stage);
 +
@@ -217,14 +217,10 @@ index 0000000..98d9049
 +	}
 +
 +#if defined(SAGIT)
-+	/*
-+	 * Two cores first: CPU0 (boot) and CPU1. Anything above stays unregistered
-+	 * until this pair is proven; the adt still describes 8 CPUs so XNU sizes
-+	 * its per-CPU state for the real topology.
-+	 */
-+	if (cpu->cpu_id > 1) {
-+		IOLog("SAGIT CPU: cpu %u left offline (only CPU0/CPU1 for now)\n",
-+		    cpu->cpu_id);
++	/* cpus=N selects the first N CPU nodes. Only accept an identity
++	 * mapping within the little cluster, never a remapped big core. */
++	if (cpu->cpu_id >= SAGIT_LITTLE_CPUS || cpu->phys_id != cpu->cpu_id) {
++		IOLog("SAGIT CPU: cpu %u outside supported little topology\n", cpu->cpu_id);
 +		return false;
 +	}
 +	if (cpu->cpu_id != topology->boot_cpu->cpu_id) {
@@ -350,7 +346,7 @@ index 0000000..98d9049
 +		 * so nothing on this path may touch the console.
 +		 */
 +		ml_broadcast_cpu_event(CPU_BOOTED, getCPUNumber());
-+		if (getCPUNumber() == 1 && sagit_gic_peer_self()) {
++		if (sagit_gic_peer_self()) {
 +			/* No wait or console here. The first real IRQ enables signals. */
 +			signalCPU(this);
 +		}
@@ -426,7 +422,7 @@ index 0000000..98d9049
 +	    ((uint64_t)SAGIT_IPI_SGI << 24) | (1ULL << aff0);
 +	unsigned int src = (unsigned int)__builtin_arm_rsr64("MPIDR_EL1") & 0xffffff;
 +	unsigned int dst = (unsigned int)mpidr & 0xffffff;
-+	if (src < 2 && dst < 2) {
++	if (src < SAGIT_LITTLE_CPUS && dst < SAGIT_LITTLE_CPUS) {
 +		__atomic_fetch_add(&sagit_sgi1_tx[src][dst], 1U, __ATOMIC_RELAXED);
 +	}
 +	__builtin_arm_dsb(DSB_ISHST);
@@ -1247,7 +1243,7 @@ index 6ff4ee2..f644bd2 100644
  #define ZONE_MAP_MAX            (8ULL << 30)
  #define ZONE_MAP_VA_SIZE        (24ULL << 30)
 diff --git a/osfmk/arm/arm_timer.c b/osfmk/arm/arm_timer.c
-index 72f7209..990337b 100644
+index 72f7209..1521d7b 100644
 --- a/osfmk/arm/arm_timer.c
 +++ b/osfmk/arm/arm_timer.c
 @@ -290,3 +290,83 @@ timer_call_get_priority_params(void)
@@ -1267,7 +1263,7 @@ index 72f7209..990337b 100644
 +void
 +sagit_clock_report(int tick)
 +{
-+	for (unsigned i = 0; i < ml_get_cpu_count() && i < 2; i++) {
++	for (unsigned i = 0; i < ml_get_cpu_count() && i < SAGIT_LITTLE_CPUS; i++) {
 +		cpu_data_t *c = cpu_datap((int)i);
 +		if (!c) {
 +			continue;
@@ -1325,7 +1321,7 @@ index 72f7209..990337b 100644
 +	if (!q) {
 +		return -1;
 +	}
-+	for (unsigned i = 0; i < ml_get_cpu_count() && i < 2; i++) {
++	for (unsigned i = 0; i < ml_get_cpu_count() && i < SAGIT_LITTLE_CPUS; i++) {
 +		cpu_data_t *c = cpu_datap((int)i);
 +		if (c && q == &c->rtclock_timer.queue.head) {
 +			return (int)i;

@@ -1081,7 +1081,7 @@ index 0000000..3f9d60e
 +
 +#endif
 diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
-index 2cc442e..b6d4c03 100644
+index 2cc442e..8d98dd0 100644
 --- a/osfmk/arm64/sleh.c
 +++ b/osfmk/arm64/sleh.c
 @@ -32,6 +32,7 @@
@@ -1098,8 +1098,8 @@ index 2cc442e..b6d4c03 100644
  
 +#if defined(SAGIT)
 +/* Count the INTIDs acknowledged here, excluding software clock calls. */
-+extern uint32_t sagit_sgi1_rx[2], sagit_ppi_rx[2];
-+uint32_t sagit_sgi1_rx[2], sagit_ppi_rx[2];
++extern uint32_t sagit_sgi1_rx[SAGIT_LITTLE_CPUS], sagit_ppi_rx[SAGIT_LITTLE_CPUS];
++uint32_t sagit_sgi1_rx[SAGIT_LITTLE_CPUS], sagit_ppi_rx[SAGIT_LITTLE_CPUS];
 +#endif
 +
  void
@@ -1122,7 +1122,7 @@ index 2cc442e..b6d4c03 100644
 +	}
 +	if (intid == sagit_vtimer_intid) {
 +		unsigned int cpu = (unsigned int)cdp->cpu_number;
-+		if (cpu < 2) {
++		if (cpu < SAGIT_LITTLE_CPUS) {
 +			__atomic_fetch_add(&sagit_ppi_rx[cpu], 1U, __ATOMIC_RELAXED);
 +		}
 +		sleh_interrupt_handler_prologue(state, DBG_INTR_TYPE_TIMER);
@@ -1133,7 +1133,7 @@ index 2cc442e..b6d4c03 100644
 +		__builtin_arm_wsr64("ICC_EOIR1_EL1", iar);
 +	} else if (intid < 16) {
 +		unsigned int cpu = (unsigned int)cdp->cpu_number;
-+		if (intid == SAGIT_IPI_SGI && cpu < 2) {
++		if (intid == SAGIT_IPI_SGI && cpu < SAGIT_LITTLE_CPUS) {
 +			__atomic_fetch_add(&sagit_sgi1_rx[cpu], 1U, __ATOMIC_RELAXED);
 +		}
 +		sleh_interrupt_handler_prologue(state, DBG_INTR_TYPE_IPI);

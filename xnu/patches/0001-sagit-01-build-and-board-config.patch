@@ -991,7 +991,7 @@ index c40d57b..b76aea9 100644
  osfmk/arm/io_map.c		standard
  osfmk/arm64/loose_ends.c	standard
 diff --git a/pexpert/arm/pe_fiq.c b/pexpert/arm/pe_fiq.c
-index 3ad743f..027552e 100644
+index 3ad743f..142b896 100644
 --- a/pexpert/arm/pe_fiq.c
 +++ b/pexpert/arm/pe_fiq.c
 @@ -3,6 +3,7 @@
@@ -1023,7 +1023,7 @@ index 3ad743f..027552e 100644
  static vm_offset_t gicd_base;
  static vm_offset_t gicr_base;
  static vm_offset_t gicr_size;
-@@ -44,6 +53,343 @@ _gic_write32(vm_offset_t addr, uint32_t value)
+@@ -44,6 +53,360 @@ _gic_write32(vm_offset_t addr, uint32_t value)
  #define gicr_write32(offset, data) (_gic_write32(gicr_pe_base + (offset), (data)))
  #define gicr_read64(offset) (_gic_read64(gicr_pe_base + (offset)))
  
@@ -1117,15 +1117,15 @@ index 3ad743f..027552e 100644
 +	struct sg_rd_sample before, programmed, final;
 +};
 +
-+static struct sg_rd_init sg_rd[2];
++static struct sg_rd_init sg_rd[SAGIT_LITTLE_CPUS];
 +static uint32_t sg_irqfix;
-+static uint32_t sg_peer_allowed, sg_peer_queued;
-+static uint32_t sg_printed[2];
-+extern uint32_t sagit_sgi1_rx[2], sagit_ppi_rx[2];
++static uint32_t sg_peer_allowed, sg_peer_queued[SAGIT_LITTLE_CPUS];
++static uint32_t sg_printed[SAGIT_LITTLE_CPUS];
++extern uint32_t sagit_sgi1_rx[SAGIT_LITTLE_CPUS], sagit_ppi_rx[SAGIT_LITTLE_CPUS];
 +/* Each row counts explicit SGI1 requests from the corresponding PE.
 + * Local self-tests and real cross-CPU sends are separately observable. */
-+extern uint32_t sagit_sgi1_tx[2][2];
-+uint32_t sagit_sgi1_tx[2][2];
++extern uint32_t sagit_sgi1_tx[SAGIT_LITTLE_CPUS][SAGIT_LITTLE_CPUS];
++uint32_t sagit_sgi1_tx[SAGIT_LITTLE_CPUS][SAGIT_LITTLE_CPUS];
 +
 +static struct sg_rd_sample
 +sg_sample(vm_offset_t gicr_pe_base)
@@ -1241,7 +1241,7 @@ index 3ad743f..027552e 100644
 +	return mask;
 +}
 +
-+/* Called before the boot self-SGI and again before starting CPU1. Save
++/* Called before the boot self-SGI and again before starting secondaries. Save
 + * and restore the caller's interrupt mask. Print only after restoring it. */
 +void sagit_gic_check_boot(unsigned);
 +void
@@ -1270,21 +1270,22 @@ index 3ad743f..027552e 100644
 +	    phase, sg_irqfix, in.en, in.pri, written, out.en, out.pri, (unsigned)ready);
 +}
 +
-+/* A single nonblocking secondary self-SGI is safe to queue only when
-+ * CPU0 received a timer and SGI1 and CPU1 configured its own frame.
++/* Each secondary queues at most one nonblocking self-SGI, after
++ * CPU0 received a timer and SGI1 and this PE configured its own frame.
 + * Never set the software signal flags here. */
 +bool sagit_gic_peer_self(void);
 +bool
 +sagit_gic_peer_self(void)
 +{
-+	if (!__atomic_load_n(&sg_peer_allowed, __ATOMIC_ACQUIRE) ||
-+	    (__builtin_arm_rsr64("MPIDR_EL1") & 0xffffff) != 1 ||
-+	    !__atomic_load_n(&sg_rd[1].valid, __ATOMIC_ACQUIRE) ||
-+	    sg_rd[1].fault || (sg_rd[1].final.en & SG_BOTH) != SG_BOTH ||
-+	    (sg_rd[1].dist_out & SG_DIST_READY) != SG_DIST_READY) {
++	unsigned cpu = (unsigned)(__builtin_arm_rsr64("MPIDR_EL1") & 0xffffff);
++	if (!cpu || cpu >= SAGIT_LITTLE_CPUS ||
++	    !__atomic_load_n(&sg_peer_allowed, __ATOMIC_ACQUIRE) ||
++	    !__atomic_load_n(&sg_rd[cpu].valid, __ATOMIC_ACQUIRE) ||
++	    sg_rd[cpu].fault || (sg_rd[cpu].final.en & SG_BOTH) != SG_BOTH ||
++	    (sg_rd[cpu].dist_out & SG_DIST_READY) != SG_DIST_READY) {
 +		return false;
 +	}
-+	return !__atomic_exchange_n(&sg_peer_queued, 1U, __ATOMIC_ACQ_REL);
++	return !__atomic_exchange_n(&sg_peer_queued[cpu], 1U, __ATOMIC_ACQ_REL);
 +}
 +
 +/* A self-SGI can open SIGPdisabled before the first timer. Keep the
@@ -1294,7 +1295,7 @@ index 3ad743f..027552e 100644
 +bool
 +sagit_gic_idle_ok(unsigned cpu)
 +{
-+	return sg_irqfix != SG_BOOT_ROUTE || cpu >= 2 ||
++	return sg_irqfix != SG_BOOT_ROUTE || cpu >= SAGIT_LITTLE_CPUS ||
 +	       (__atomic_load_n(&sagit_ppi_rx[cpu], __ATOMIC_RELAXED) &&
 +	       __atomic_load_n(&sagit_sgi1_rx[cpu], __ATOMIC_RELAXED));
 +}
@@ -1328,11 +1329,27 @@ index 3ad743f..027552e 100644
 +	if (tick == 0) {
 +		sg_print_setup(0);
 +	} else if (tick == -2 || tick > 0) {
-+		sg_print_setup(1);
++		/* Keep D355's original CPU0/1 fields for older readers. The
++		 * per-source rows below include self sends on the diagonal.
++		 * Snapshot only saved counters, never acknowledge an IRQ here. */
++		for (unsigned cpu = 0; cpu < SAGIT_LITTLE_CPUS; cpu++) {
++			if (!__atomic_load_n(&sg_rd[cpu].valid, __ATOMIC_ACQUIRE)) {
++				continue;
++			}
++			sg_print_setup(cpu);
++			printf("D361 core t=%d cpu=%u queued=%u vt=%u rx=%u tx0=%u tx1=%u tx2=%u tx3=%u\n",
++			    tick, cpu, __atomic_load_n(&sg_peer_queued[cpu], __ATOMIC_ACQUIRE),
++			    __atomic_load_n(&sagit_ppi_rx[cpu], __ATOMIC_RELAXED),
++			    __atomic_load_n(&sagit_sgi1_rx[cpu], __ATOMIC_RELAXED),
++			    __atomic_load_n(&sagit_sgi1_tx[cpu][0], __ATOMIC_RELAXED),
++			    __atomic_load_n(&sagit_sgi1_tx[cpu][1], __ATOMIC_RELAXED),
++			    __atomic_load_n(&sagit_sgi1_tx[cpu][2], __ATOMIC_RELAXED),
++			    __atomic_load_n(&sagit_sgi1_tx[cpu][3], __ATOMIC_RELAXED));
++		}
 +	}
 +	printf("D355 sgi t=%d allow=%u queued=%u rx0=%u rx1=%u\n", tick,
 +	    __atomic_load_n(&sg_peer_allowed, __ATOMIC_ACQUIRE),
-+	    __atomic_load_n(&sg_peer_queued, __ATOMIC_ACQUIRE),
++	    __atomic_load_n(&sg_peer_queued[1], __ATOMIC_ACQUIRE),
 +	    __atomic_load_n(&sagit_sgi1_rx[0], __ATOMIC_RELAXED),
 +	    __atomic_load_n(&sagit_sgi1_rx[1], __ATOMIC_RELAXED));
 +	printf("D355 line t=%d vt0=%u vt1=%u self0=%u self1=%u tx01=%u tx10=%u\n", tick,
@@ -1367,7 +1384,7 @@ index 3ad743f..027552e 100644
  static vm_offset_t
  find_gicr_pe_base()
  {
-@@ -96,6 +442,23 @@ pe_init_fiq()
+@@ -96,6 +459,23 @@ pe_init_fiq()
  			panic("%s: incorrect reg property size in GIC DT node; expecting 32 bytes but got %u bytes", __func__, prop_size);
  		}
  
@@ -1391,7 +1408,7 @@ index 3ad743f..027552e 100644
  		vm_offset_t soc_base_phys = pe_arm_get_soc_base_phys();
  
  		uint64_t const gicd_base_prop = ((uint64_t const *) prop)[0];
-@@ -118,10 +481,62 @@ pe_init_fiq()
+@@ -118,10 +498,62 @@ pe_init_fiq()
  		}
  
  		gicr_size = gicr_size_prop;
@@ -1399,7 +1416,7 @@ index 3ad743f..027552e 100644
 +		/* Only accept these options on the measured phone GIC layout. */
 +		if (soc_base_phys + gicd_base_prop == 0x17a00000ULL &&
 +		    soc_base_phys + gicr_base_prop == 0x17b00000ULL &&
-+		    gicr_size_prop >= 2 * GICR_PE_SIZE && sagit_vtimer_intid == 19) {
++		    gicr_size_prop >= SAGIT_LITTLE_CPUS * GICR_PE_SIZE && sagit_vtimer_intid == 19) {
 +			int arg = 0;
 +			sagit_gic.phone = 1;
 +			if (PE_parse_boot_argn("sagit_irqfix", &arg, sizeof(arg)) &&
@@ -1422,7 +1439,7 @@ index 3ad743f..027552e 100644
 +	uint32_t aff = (uint32_t)__builtin_arm_rsr64("MPIDR_EL1") & 0xffffff;
 +	struct sg_rd_init *rd = NULL;
 +	bool restore_irq = false;
-+	if (sagit_gic.phone && aff < 2 && !__atomic_load_n(&sg_rd[aff].valid, __ATOMIC_RELAXED)) {
++	if (sagit_gic.phone && aff < SAGIT_LITTLE_CPUS && !__atomic_load_n(&sg_rd[aff].valid, __ATOMIC_RELAXED)) {
 +		uint64_t type = gicr_read64(GICR_TYPER);
 +		if ((type >> GICR_TYPER_AFFINITY_VALUE_SHIFT) == aff) {
 +			rd = &sg_rd[aff];
@@ -1454,7 +1471,7 @@ index 3ad743f..027552e 100644
  
  	// Mark this PE to be awake
  	uint32_t gicr_waker = gicr_read32(GICR_WAKER);
-@@ -141,11 +556,34 @@ pe_init_fiq()
+@@ -141,11 +573,34 @@ pe_init_fiq()
  		}
  	}
  
@@ -1489,7 +1506,7 @@ index 3ad743f..027552e 100644
  
  	// Enable system register access
  	uint64_t icc_sre = __builtin_arm_rsr64("ICC_SRE_EL1");
-@@ -153,8 +591,15 @@ pe_init_fiq()
+@@ -153,8 +608,15 @@ pe_init_fiq()
  	__builtin_arm_wsr64("ICC_SRE_EL1", icc_sre);
  	__builtin_arm_isb(ISB_SY);
  
@@ -1505,7 +1522,7 @@ index 3ad743f..027552e 100644
  	__builtin_arm_wsr64("ICC_PMR_EL1", 0xFF);
  
  	// Set EOI mode of this processor
-@@ -162,12 +607,49 @@ pe_init_fiq()
+@@ -162,12 +624,49 @@ pe_init_fiq()
  	icc_ctlr &= ~ICC_CTLR_EOIMODE;
  	__builtin_arm_wsr64("ICC_CTLR_EL1", icc_ctlr);
  
@@ -1774,10 +1791,10 @@ index 8226b8c..537ca1a 100644
  # Headers installed into System.framework/PrivateHeaders (userspace internal SDK only).
 diff --git a/pexpert/pexpert/arm64/SAGIT.h b/pexpert/pexpert/arm64/SAGIT.h
 new file mode 100644
-index 0000000..800b4a2
+index 0000000..bfbafed
 --- /dev/null
 +++ b/pexpert/pexpert/arm64/SAGIT.h
-@@ -0,0 +1,73 @@
+@@ -0,0 +1,75 @@
 +/*
 + * Board config for the Xiaomi Mi 6 ("sagit", Qualcomm MSM8998 / SD835):
 + * Kryo 280 = Cortex-A73 + Cortex-A53, ARMv8.0, no PAC, 4KB pages (these
@@ -1818,6 +1835,8 @@ index 0000000..800b4a2
 + * (CNTV) is INTID 16 + 3 = 19.
 + */
 +#define SAGIT_VTIMER_INTID        19
++/* Only cluster 0 is supported. Its logical CPU IDs equal Aff0. */
++#define SAGIT_LITTLE_CPUS         4U
 +#define SAGIT_IPI_SGI             1       // SGI used for cross-CPU signals
 +
 +#define GIC_SPURIOUS_IRQ          1023    // IRQ no. for GIC spurious interrupt
