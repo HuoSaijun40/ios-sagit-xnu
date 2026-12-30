@@ -1556,7 +1556,7 @@ index 3ad743f..027552e 100644
  #else
  void
 diff --git a/pexpert/arm/pe_serial.c b/pexpert/arm/pe_serial.c
-index 997a4ab..bdb974d 100644
+index 997a4ab..a1c841e 100644
 --- a/pexpert/arm/pe_serial.c
 +++ b/pexpert/arm/pe_serial.c
 @@ -26,6 +26,7 @@
@@ -1567,7 +1567,7 @@ index 997a4ab..bdb974d 100644
  #include <pexpert/arm/protos.h>
  #include <kern/sched_prim.h>
  #if HIBERNATION
-@@ -697,6 +698,150 @@ register_serial_functions(struct pe_serial_functions *fns)
+@@ -697,6 +698,157 @@ register_serial_functions(struct pe_serial_functions *fns)
  	gPESF = fns;
  }
  
@@ -1590,6 +1590,10 @@ index 997a4ab..bdb974d 100644
 +#define FBCON_FG        0xffffffffu
 +#define FBCON_BG        0xff000000u
 +
++/* AppleCLCD owns the pixels after the first usable userspace frame.
++ * Gate only this sink. _cnputc still feeds sagit_log_append, and direct
++ * serial output cannot paint over the compositor either. */
++unsigned int sagit_fbcon_owned;
 +static volatile uint32_t *fbcon_base;
 +static uint32_t fbcon_width, fbcon_height, fbcon_stride;
 +static uint32_t fbcon_cols, fbcon_rows, fbcon_col, fbcon_row;
@@ -1634,6 +1638,9 @@ index 997a4ab..bdb974d 100644
 +static void
 +fbcon_transmit_data(uint8_t c)
 +{
++	if (__atomic_load_n(&sagit_fbcon_owned, __ATOMIC_ACQUIRE) && !panic_active()) {
++		return;
++	}
 +	if (c == '\r') {
 +		fbcon_col = 0;
 +		return;
@@ -1718,7 +1725,7 @@ index 997a4ab..bdb974d 100644
  #if HIBERNATION
  /**
   * Transitions the serial driver into a mode that can be run in the hibernation
-@@ -777,6 +922,8 @@ serial_init(void)
+@@ -777,6 +929,8 @@ serial_init(void)
  
  	PE_parse_boot_argn("disable-uart-irq", &disable_uart_irq, sizeof(disable_uart_irq));
  

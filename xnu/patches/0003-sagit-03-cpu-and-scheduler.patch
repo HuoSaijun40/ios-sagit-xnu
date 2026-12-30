@@ -1352,3 +1352,118 @@ index 94e9130..f0267ba 100644
  	if (__improbable(idle_disallowed)) {
  		Idle_load_context();
  	}
+diff --git a/bsd/kern/sys_work_interval.c b/bsd/kern/sys_work_interval.c
+index b544bf3..9322ee1 100644
+--- a/bsd/kern/sys_work_interval.c
++++ b/bsd/kern/sys_work_interval.c
+@@ -38,6 +38,27 @@
+ 
+ #include <libkern/libkern.h>
+ 
++#if defined(SAGIT) || defined(ARM64_BOARD_CONFIG_SAGIT)
++#include <sys/proc.h>
++#if CONFIG_MACF
++#include <security/mac_framework.h>
++#endif
++/* Keep separate budgets so other UIKit clients cannot exhaust the
++ * SpringBoard samples. Called only on CA_CLIENT creation, never per frame. */
++static void
++sagit_ca_result(uint32_t flags, int priv, int kr, int err)
++{
++	static unsigned counts[2];
++	char name[32] = {0};
++	proc_selfname(name, sizeof(name));
++	unsigned slot = !strcmp(name, "SpringBoard") || !strcmp(name, "Setup");
++	if (__atomic_fetch_add(&counts[slot], 1u, __ATOMIC_RELAXED) < 48u) {
++		printf("D360 CA pid=%d name=%s flags=0x%x priv=%d kr=%d err=%d\n",
++		    proc_selfpid(), name, flags, priv, kr, err);
++	}
++}
++#endif
++
+ int
+ work_interval_ctl(__unused proc_t p, struct work_interval_ctl_args *uap,
+     __unused int32_t *retval)
+@@ -56,7 +77,7 @@ work_interval_ctl(__unused proc_t p, struct work_interval_ctl_args *uap,
+ 	switch (operation) {
+ 	case WORK_INTERVAL_OPERATION_CREATE:
+ 		return ENOTSUP;
+-	case WORK_INTERVAL_OPERATION_CREATE2:
++	case WORK_INTERVAL_OPERATION_CREATE2: {
+ 		if (uap->arg == USER_ADDR_NULL || uap->work_interval_id != 0) {
+ 			return EINVAL;
+ 		}
+@@ -68,7 +89,27 @@ work_interval_ctl(__unused proc_t p, struct work_interval_ctl_args *uap,
+ 			return error;
+ 		}
+ 
+-		if ((error = priv_check_cred(kauth_cred_get(), PRIV_WORK_INTERVAL, 0)) != 0) {
++		error = priv_check_cred(kauth_cred_get(), PRIV_WORK_INTERVAL, 0);
++#if defined(SAGIT) || defined(ARM64_BOARD_CONFIG_SAGIT)
++		const uint32_t flags = create_params.wicp_create_flags;
++		const bool ca = (flags & WORK_INTERVAL_TYPE_MASK) == WORK_INTERVAL_TYPE_CA_CLIENT;
++		const int priv = error;
++		/* iOS 16.5 UIKit requests a plain, per-task animation interval.
++		 * Keep the original policy for every other type and flag set.
++		 * The Mach layer still checks task type and interval ownership. */
++		if (flags == WORK_INTERVAL_TYPE_CA_CLIENT && error == EPERM) {
++#if CONFIG_MACF
++			/* Preserve an explicit MAC veto even for plain CA_CLIENT. */
++			error = mac_priv_check(kauth_cred_get(), PRIV_WORK_INTERVAL);
++#else
++			error = 0;
++#endif
++		}
++		if (ca && error) {
++			sagit_ca_result(flags, priv, -1, error);
++		}
++#endif
++		if (error) {
+ 			return error;
+ 		}
+ 
+@@ -80,19 +121,15 @@ work_interval_ctl(__unused proc_t p, struct work_interval_ctl_args *uap,
+ 
+ 		kret = kern_work_interval_create(current_thread(), &create_args);
+ 
+-		/* thread already has a work interval */
+-		if (kret == KERN_FAILURE) {
+-			return EALREADY;
+-		}
+-
+-		/* port copyout failed */
+-		if (kret == KERN_RESOURCE_SHORTAGE) {
+-			return ENOMEM;
+-		}
+-
+-		/* some other failure */
+ 		if (kret != KERN_SUCCESS) {
+-			return EINVAL;
++			error = kret == KERN_FAILURE ? EALREADY :
++			    (kret == KERN_RESOURCE_SHORTAGE ? ENOMEM : EINVAL);
++#if defined(SAGIT) || defined(ARM64_BOARD_CONFIG_SAGIT)
++			if (ca) {
++				sagit_ca_result(flags, priv, kret, error);
++			}
++#endif
++			return error;
+ 		}
+ 
+ 		create_params = (struct work_interval_create_params) {
+@@ -103,9 +140,14 @@ work_interval_ctl(__unused proc_t p, struct work_interval_ctl_args *uap,
+ 
+ 		if ((error = copyout(&create_params, uap->arg, sizeof(create_params)))) {
+ 			kern_work_interval_destroy(current_thread(), create_args.wica_id);
+-			return error;
+ 		}
+-		break;
++#if defined(SAGIT) || defined(ARM64_BOARD_CONFIG_SAGIT)
++		if (ca) {
++			sagit_ca_result(flags, priv, kret, error);
++		}
++#endif
++		return error;
++	}
+ 	case WORK_INTERVAL_OPERATION_GET_FLAGS:
+ 		if (uap->arg == USER_ADDR_NULL || uap->len < sizeof(create_params)) {
+ 			return EINVAL;

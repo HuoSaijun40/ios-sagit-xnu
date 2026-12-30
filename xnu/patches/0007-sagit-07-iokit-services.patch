@@ -29593,10 +29593,10 @@ index 0000000..e1b85ed
 +#endif /* SAGIT */
 diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
 new file mode 100644
-index 0000000..8c052bb
+index 0000000..80b6ffd
 --- /dev/null
 +++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
-@@ -0,0 +1,967 @@
+@@ -0,0 +1,976 @@
 +/*
 + * Built-in IOMobileFramebuffer for SAGIT: the ABL's continuous-splash
 + * framebuffer (1080x1920 a8r8g8b8 in RAM, the panel scans it out by
@@ -29624,9 +29624,8 @@ index 0000000..8c052bb
 + * enabled it, through the port they registered (IOConnectSetNotificationPort).
 + *
 + * The panel memory itself is published as an IOSurface and returned as the
-+ * default framebuffer surface. The kernel text console keeps drawing over
-+ * the GUI by default: pausing it (boot-arg sweetfb_noconsole=1, on the
-+ * first swap) switches the console to serial, which also hides panics.
++ * default framebuffer surface. The first usable presentation takes over
++ * the console pixels by default. sweetfb_noconsole=0 keeps the overlay.
 + */
 +#include "SweetSurface.h"
 +
@@ -29652,6 +29651,7 @@ index 0000000..8c052bb
 + * the file does not compile.
 + */
 +extern "C" {
++extern unsigned int sagit_fbcon_owned;
 +extern int sagit_fb_state;
 +extern int sagit_fb_dt_displays;
 +extern int sagit_fb_nub;
@@ -29780,7 +29780,8 @@ index 0000000..8c052bb
 +	IOLock       *fLock;            /* swaps and client list */
 +	OSArray      *fClients;
 +	uint32_t      fSwapID;
-+	bool          fConsolePaused;
++	bool          fTakeConsole;
++	void          takeConsole(uint32_t id, bool direct);
 +
 +	IOService *probe(IOService *provider, SInt32 *score) APPLE_KEXT_OVERRIDE;
 +	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
@@ -29854,6 +29855,9 @@ index 0000000..8c052bb
 +		printf("SWEET FB: super start failed\n");
 +		return false;
 +	}
++	int quiet = 1;
++	PE_parse_boot_argn("sweetfb_noconsole", &quiet, sizeof(quiet));
++	fTakeConsole = quiet != 0;
 +	PE_current_console(&video);
 +	fPhys = video.v_baseAddr;
 +	fWidth = (uint32_t)video.v_width;
@@ -30203,21 +30207,22 @@ index 0000000..8c052bb
 +	return result;
 +}
 +
++/* Never switch the read-only console ops. Leave boot diagnostics visible
++ * through empty swaps, missing surfaces and invalid blits. */
++void
++AppleCLCD::takeConsole(uint32_t id, bool direct)
++{
++	if (fTakeConsole && !__atomic_load_n(&sagit_fbcon_owned, __ATOMIC_RELAXED) &&
++	    !__atomic_exchange_n(&sagit_fbcon_owned, 1u, __ATOMIC_ACQ_REL)) {
++		printf("D360 GUI surface=%u direct=%u fbcon=off cache=on\n", id, direct ? 1u : 0u);
++	}
++}
++
 +/* Copy each enabled layer's surface into the panel memory (no scaling). */
 +void
 +AppleCLCD::swap(const uint8_t *rec)
 +{
 +	uint32_t mask = get32(rec, 0x104);
-+
-+	if (!fConsolePaused) {
-+		int quiet = 0;
-+		fConsolePaused = true;
-+		if (PE_parse_boot_argn("sweetfb_noconsole", &quiet, sizeof(quiet)) && quiet != 0) {
-+			PE_Video video;
-+			PE_current_console(&video);
-+			PE_initialize_console(&video, kPEDisableScreen);
-+		}
-+	}
 +
 +	for (uint32_t layer = 0; layer < SWEET_FB_LAYERS; layer++) {
 +		uint32_t id = get32(rec, 0x54 + 4 * layer);
@@ -30239,6 +30244,9 @@ index 0000000..8c052bb
 +			    get32(a, 12), dx, dy, w, h);
 +		}
 +		if (s == NULL || s == fSurface) {
++			if (s != NULL) {
++				takeConsole(id, true);
++			}
 +			__atomic_fetch_add(s ? &sagit_direct : &sagit_missing, 1u, __ATOMIC_RELAXED);
 +			OSSafeReleaseNULL(s);
 +			continue;
@@ -30298,6 +30306,7 @@ index 0000000..8c052bb
 +			src = 0;
 +		}
 +		if (src != 0 && bpe == 4) {
++			takeConsole(id, false);
 +			for (int32_t y = 0; y < h; y++) {
 +				memcpy((void *)(fPixels + (uint64_t)(dy + y) * fRowBytes + (uint64_t)dx * 4),
 +				    (const void *)(src + s->offset + (uint64_t)(sy + y) * s->bytesPerRow + (uint64_t)sx * 4),
