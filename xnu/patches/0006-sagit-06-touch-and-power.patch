@@ -3169,10 +3169,10 @@ index 0000000..e9cbbe1
 +#endif /* SAGIT */
 diff --git a/bsd/dev/sagit_pmic.c b/bsd/dev/sagit_pmic.c
 new file mode 100644
-index 0000000..5556aae
+index 0000000..aed78a7
 --- /dev/null
 +++ b/bsd/dev/sagit_pmic.c
-@@ -0,0 +1,752 @@
+@@ -0,0 +1,885 @@
 +/*
 + * SAGIT: minimal SPMI write to bring up the touch controller's power rail.
 + *
@@ -3813,6 +3813,139 @@ index 0000000..5556aae
 +	}
 +}
 +
++/*
++ * PMI8998 WLED4, Mi 6: SID 3, control d800 and sink d900 (strings 0,1).
++ * Only AppleCLCD under its panel lock calls this. Use independent persistent
++ * channels, not the boot-only remappable LDO/LAB window. The v3 arbiter
++ * EXT_WRITEL/EXT_READL opcodes are 0/1, as for the PON observer.
++ */
++static struct {
++	volatile uint32_t *ctrl, *sink, *tx;
++	int apid, probed, restore;
++} sagit_bl;
++
++static int
++sagit_bl_channel(unsigned ppid)
++{
++	int result = -1;
++	for (unsigned i = 0; i < PMIC_ARB_APID_MAP_N; ++i) {
++		uint32_t entry = pmic_rd_core(PMIC_ARB_APID_MAP(i));
++		if (((entry >> PMIC_ARB_PPID_SHIFT) & PMIC_ARB_PPID_MASK) == ppid) {
++			if (result >= 0) {
++				return -1;
++			}
++			result = (int)i;
++		}
++	}
++	return result;
++}
++
++static int
++sagit_bl_wait(volatile uint32_t *ch)
++{
++	for (unsigned i = 0; i < PMIC_ARB_TIMEOUT_US; ++i) {
++		uint32_t st = ch[PMIC_ARB_STATUS / 4];
++		if (st & PMIC_ARB_STATUS_DONE) {
++			__asm__ volatile("dmb sy" ::: "memory");
++			return (st & (PMIC_ARB_STATUS_FAIL | PMIC_ARB_STATUS_DENIED |
++			           PMIC_ARB_STATUS_DROPPED)) ? EIO : 0;
++		}
++		pmic_settle(PMIC_ARB_UDELAY_TICKS);
++	}
++	return ETIMEDOUT;
++}
++
++static int
++sagit_bl_read(volatile uint32_t *obs, uint32_t reg)
++{
++	obs[PMIC_ARB_CMD / 4] = (1u << 27) | (reg << 4);
++	__asm__ volatile("dmb sy" ::: "memory");
++	return sagit_bl_wait(obs) ? -1 : (int)(obs[PMIC_ARB_RDATA0 / 4] & 255u);
++}
++
++static int
++sagit_bl_probe(void)
++{
++	if (!pmic.mapped || !pmic.cnfg || pmic_rd_core(PMIC_ARB_VERSION) != 0x30000000u) {
++		return ENODEV;
++	}
++	int a = sagit_bl_channel(0x3d8u);
++	int b = sagit_bl_channel(0x3d9u);
++	if (a < 0 || b < 0 || pmic_check_owner((uint32_t)a, NULL) ||
++	    pmic_check_owner((uint32_t)b, NULL)) {
++		return EPERM;
++	}
++	uint32_t off = pmic_chnl_offset((uint32_t)a);
++	sagit_bl.ctrl = (volatile uint32_t *)ml_io_map(PMIC_ARB_OBSVR_BASE + off, PMIC_ARB_CHANNEL_UNIT);
++	sagit_bl.sink = (volatile uint32_t *)ml_io_map(PMIC_ARB_OBSVR_BASE +
++	    pmic_chnl_offset((uint32_t)b), PMIC_ARB_CHANNEL_UNIT);
++	if (!sagit_bl.ctrl || !sagit_bl.sink) {
++		return ENOMEM;
++	}
++	int strings = sagit_bl_read(sagit_bl.sink, 0x46);
++	int mod0 = sagit_bl_read(sagit_bl.sink, 0x50);
++	int mod1 = sagit_bl_read(sagit_bl.sink, 0x60);
++	int dim = sagit_bl_read(sagit_bl.sink, 0x4a);
++	printf("D363 WLED ctrl=%d sink=%d strings=%d mod=%d/%d dim=%d\n",
++	    a, b, strings, mod0, mod1, dim);
++	if (strings < 0 || (strings >> 4) != 3 || mod0 < 128 || mod1 < 128 ||
++	    dim < 0 || (dim & 2)) {
++		return ENODEV;
++	}
++	sagit_bl.apid = a;
++	sagit_bl.tx = (volatile uint32_t *)ml_io_map(PMIC_ARB_CHNLS_BASE + off, PMIC_ARB_CHANNEL_UNIT);
++	return sagit_bl.tx ? 0 : ENOMEM;
++}
++
++/* Never turn on a light we didn't turn off. Retain the restore obligation
++ * even on uncertain write completion. Never alter brightness or protections. */
++int
++sagit_wled_power(int on)
++{
++	if (on && !sagit_bl.restore) {
++		return 0;
++	}
++	if (!sagit_bl.probed) {
++		sagit_bl.probed = 1;
++		int err = sagit_bl_probe();
++		if (err) {
++			return err;
++		}
++	}
++	volatile uint32_t *tx = sagit_bl.tx;
++	if (!tx || !pmic.cnfg ||
++	    (pmic.cnfg[PMIC_ARB_OWNER(sagit_bl.apid) / 4] & PMIC_ARB_EE_MASK) != PMIC_ARB_EE) {
++		return EPERM;
++	}
++	int faults = sagit_bl_read(sagit_bl.ctrl, 0x10);
++	int old = sagit_bl_read(sagit_bl.ctrl, 0x46);
++	if (old < 0 || faults < 0 || (faults & 6)) {
++		return EIO;
++	}
++	int target = (old & 127) | (on ? 128 : 0);
++	if (old != target) {
++		sagit_bl.restore = 1;
++		tx[PMIC_ARB_WDATA0 / 4] = (uint32_t)target;
++		__asm__ volatile("dmb sy" ::: "memory");
++		tx[PMIC_ARB_CMD / 4] = 0x46u << 4;
++		__asm__ volatile("dmb sy" ::: "memory");
++		int rc = sagit_bl_wait(tx);
++		if (rc) {
++			return rc;
++		}
++		if (on) {
++			(void)tsleep(&sagit_bl, PZERO, "wledstart", (hz + 99) / 100);
++		}
++		if (sagit_bl_read(sagit_bl.ctrl, 0x46) != target) {
++			return EIO;
++		}
++	}
++	if (on) {
++		sagit_bl.restore = 0;
++	}
++	return 0;
++}
++
 +#endif /* SAGIT */
 +
 +/* ---------------------------------------------------------------- LAB/IBB */
@@ -3927,10 +4060,10 @@ index 0000000..5556aae
 +}
 diff --git a/bsd/dev/sagit_pmic.h b/bsd/dev/sagit_pmic.h
 new file mode 100644
-index 0000000..7547815
+index 0000000..9360502
 --- /dev/null
 +++ b/bsd/dev/sagit_pmic.h
-@@ -0,0 +1,59 @@
+@@ -0,0 +1,60 @@
 +/*
 + * SAGIT PMIC: the result of the SPMI write that brings up the touch rail.
 + *
@@ -3971,6 +4104,7 @@ index 0000000..7547815
 +};
 +
 +void sagit_power_start(void);
++int sagit_wled_power(int on);
 +int sagit_pmic_ldo6_on(struct sagit_pmic_report *rep);
 +
 +/*
@@ -24968,10 +25102,10 @@ index 0000000..56a9af7
 +
 diff --git a/iokit/Kernel/arm/hid/SweetHID.cpp b/iokit/Kernel/arm/hid/SweetHID.cpp
 new file mode 100644
-index 0000000..1a89722
+index 0000000..f4c9d43
 --- /dev/null
 +++ b/iokit/Kernel/arm/hid/SweetHID.cpp
-@@ -0,0 +1,567 @@
+@@ -0,0 +1,579 @@
 +/*
 + * SWEET: HID event services for the iOS userland (backboardd's HID event
 + * system).
@@ -25334,6 +25468,7 @@ index 0000000..1a89722
 + * absolute digitizers.
 + */
 +#define SWEET_TOUCH_FINGERS 10
++#define SAGIT_TOUCH_EDGE_PX 48
 +class SweetHIDTouch : public IOHIDEventService {
 +	OSDeclareDefaultStructors(SweetHIDTouch);
 +public:
@@ -25347,6 +25482,7 @@ index 0000000..1a89722
 +	IOLock *fLock;
 +	int fLogicalW, fLogicalH, fOffX, fOffY;
 +	bool fDown[SWEET_TOUCH_FINGERS];
++	bool fEdge[SWEET_TOUCH_FINGERS];
 +	IOFixed fX[SWEET_TOUCH_FINGERS];
 +	IOFixed fY[SWEET_TOUCH_FINGERS];
 +};
@@ -25464,6 +25600,13 @@ index 0000000..1a89722
 +	}
 +	collection->setIntegerValue(kIOHIDEventFieldDigitizerCollection, TRUE);
 +
++	/* sweet 0071: latch physical origin per contact, including its lift. */
++	if (!was && down) {
++		fEdge[finger] = x < SAGIT_TOUCH_EDGE_PX || x >= 1080 - SAGIT_TOUCH_EDGE_PX ||
++		    y < SAGIT_TOUCH_EDGE_PX || y >= 1920 - SAGIT_TOUCH_EDGE_PX;
++	}
++	bool edge = fEdge[finger];
++
 +	UInt32 cmask = 0;
 +	for (int i = 0; i < SWEET_TOUCH_FINGERS; i++) {
 +		bool d = (i == finger) ? down : fDown[i];
@@ -25477,7 +25620,7 @@ index 0000000..1a89722
 +		if (!child) {
 +			continue;
 +		}
-+		UInt32 mask = 0;
++		UInt32 mask = fEdge[i] ? kIOHIDDigitizerEventFromEdgeTip : 0;
 +		if (i == finger) {
 +			if (was != down) {
 +				mask |= kIOHIDDigitizerEventTouch | kIOHIDDigitizerEventRange;
@@ -25499,6 +25642,9 @@ index 0000000..1a89722
 +		any |= d;
 +	}
 +	fDown[finger] = down;
++	if (!down) {
++		fEdge[finger] = false;
++	}
 +	if (down) {
 +		fX[finger] = nx;
 +		fY[finger] = ny;
@@ -25512,7 +25658,7 @@ index 0000000..1a89722
 +	IOLockUnlock(fLock);
 +
 +	if (was != down) {
-+		IOLog("SWEET HID: touch %d %s at %d,%d\n", finger, down ? "down" : "up", x, y);
++		IOLog("SWEET HID: touch %d %s at %d,%d%s\n", finger, down ? "down" : "up", x, y, edge ? " edge" : "");
 +	}
 +	dispatchEvent(collection);
 +	collection->release();

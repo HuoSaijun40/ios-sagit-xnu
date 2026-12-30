@@ -29593,10 +29593,10 @@ index 0000000..e1b85ed
 +#endif /* SAGIT */
 diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
 new file mode 100644
-index 0000000..80b6ffd
+index 0000000..5975ee7
 --- /dev/null
 +++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
-@@ -0,0 +1,976 @@
+@@ -0,0 +1,1087 @@
 +/*
 + * Built-in IOMobileFramebuffer for SAGIT: the ABL's continuous-splash
 + * framebuffer (1080x1920 a8r8g8b8 in RAM, the panel scans it out by
@@ -29615,6 +29615,7 @@ index 0000000..80b6ffd
 + *      (4 layers), +0x64 rect a / +0xc4 rect b per layer (int x,y,w,h),
 + *      +0x104 enabled layer mask
 + *   6  SwapWait, 7 GetID, 8 GetDisplaySize -> [w, h], 18 IsMainDisplay,
++ *   12 RequestPowerChange: fade, blank and gate the Mi 6 backlight
 + *   28 GetDotPitch, 72 Enable/DisableNotifications [func, refcon, type, 0]
 + * Everything else is accepted and logged once.
 + *
@@ -29659,6 +29660,7 @@ index 0000000..80b6ffd
 +extern int sagit_fb_sels;
 +extern int sagit_fb_dtstr;
 +void sagit_frame_report(void);
++int sagit_wled_power(int on);
 +
 +/* SweetPlatformExpert.cpp: create the display service on the nub it belongs to. */
 +void sagit_fb_attach_nub(IOService *nub);
@@ -29780,6 +29782,14 @@ index 0000000..80b6ffd
 +	IOLock       *fLock;            /* swaps and client list */
 +	OSArray      *fClients;
 +	uint32_t      fSwapID;
++	IOLock       *fPanelLock;
++	bool          fPowerOff, fFading, fPending, fWLED, fWakeRetry;
++	unsigned      fFadeStep;
++	uint8_t       fDeferred[SWEET_FB_SWAP_REC_SIZE];
++	static void fadeThread(void *arg, wait_result_t result);
++	void fadeStepLocked(unsigned step);
++	void displayPower(bool on);
++	void present(const uint8_t *rec);
 +	bool          fTakeConsole;
 +	void          takeConsole(uint32_t id, bool direct);
 +
@@ -29890,6 +29900,12 @@ index 0000000..80b6ffd
 +		fOffY = (int32_t)(fLogicalH - fHeight) / 2;
 +	}
 +	fLock = IOLockAlloc();
++	fPanelLock = IOLockAlloc();
++	fPowerOff = fFading = fPending = fWakeRetry = false;
++	fFadeStep = 0;
++	int wled = 1;
++	PE_parse_boot_argn("sagit_wled", &wled, sizeof(wled));
++	fWLED = wled != 0 && fWidth == 1080 && fHeight == 1920;
 +	fClients = OSArray::withCapacity(4);
 +	fSurface = sweet_surface_create_physical(fPhys, fWidth, fHeight, fRowBytes, SWEET_FB_FORMAT_BGRA);
 +	fPixels = fSurface != NULL ? fSurface->kernelAddress() : 0;
@@ -29900,7 +29916,7 @@ index 0000000..80b6ffd
 +	if (fWorkLoop == NULL) {
 +		fWorkLoop = IOWorkLoop::workLoop();
 +	}
-+	if (fLock == NULL || fClients == NULL || fPixels == 0 || fWorkLoop == NULL) {
++	if (fLock == NULL || fPanelLock == NULL || fClients == NULL || fPixels == 0 || fWorkLoop == NULL) {
 +		printf("SWEET FB: setup failed\n");
 +		OSSafeReleaseNULL(fSurface);    /* stays published: also held by the table */
 +		return false;
@@ -30218,6 +30234,100 @@ index 0000000..80b6ffd
 +	}
 +}
 +
++/*
++ * sweet 0079, adapted for synchronous swaps. The 60 Hz notifier often has
++ * zero listeners on sagit. Run a bounded fade independently, only while
++ * powering off. Serialise pixel writes separately from client notifications.
++ */
++void
++AppleCLCD::fadeStepLocked(unsigned step)
++{
++	for (uint32_t y = 0; y < fHeight; y++) {
++		volatile uint32_t *row = (volatile uint32_t *)(fPixels + (uint64_t)y * fRowBytes);
++		for (uint32_t x = 0; x < fWidth; x++) {
++			if (step < 6) {
++				uint32_t pixel = row[x];
++				row[x] = ((pixel >> 1) & 0x007f7f7fu) | (pixel & 0xff000000u);
++			} else {
++				row[x] = 0;
++			}
++		}
++	}
++	if (step == 6) {
++		int rc = fWLED ? sagit_wled_power(0) : -1;
++		printf("D363 display black wled=%d\n", rc);
++	}
++}
++
++void
++AppleCLCD::fadeThread(void *arg, __unused wait_result_t result)
++{
++	AppleCLCD *fb = (AppleCLCD *)arg;
++	IOLockLock(fb->fPanelLock);
++	while (fb->fPowerOff) {
++		unsigned step = fb->fFadeStep++;
++		fb->fadeStepLocked(step);
++		if (step == 6) {
++			break;
++		}
++		IOLockUnlock(fb->fPanelLock);
++		IOSleep(16);
++		IOLockLock(fb->fPanelLock);
++	}
++	fb->fFading = false;
++	IOLockUnlock(fb->fPanelLock);
++	fb->release();
++	(void)thread_terminate(current_thread());
++}
++
++void
++AppleCLCD::displayPower(bool on)
++{
++	IOLockLock(fPanelLock);
++	if (!on && !fPowerOff) {
++		fPowerOff = true;
++		fFadeStep = 0;
++		fPending = false;
++		if (!fFading) {
++			thread_t thread;
++			retain();
++			if (kernel_thread_start(&AppleCLCD::fadeThread, this, &thread) == KERN_SUCCESS) {
++				fFading = true;
++				thread_deallocate(thread);
++			} else {
++				release();
++				fadeStepLocked(6);
++			}
++		}
++	} else if (on && (fPowerOff || fWakeRetry)) {
++		fPowerOff = false;
++		/* Never replay a pre-lock app on wake. Use only a swap received
++		 * while off, or let the next fresh presentation fill the panel. */
++		if (fPending) {
++			swap(fDeferred);
++		}
++		int rc = fWLED ? sagit_wled_power(1) : 0;
++		fWakeRetry = rc != 0;
++		printf("D363 display wake wled=%d rc=%d deferred=%d\n",
++		    fWLED ? 1 : 0, rc, fPending ? 1 : 0);
++		fPending = false;
++	}
++	IOLockUnlock(fPanelLock);
++}
++
++void
++AppleCLCD::present(const uint8_t *rec)
++{
++	IOLockLock(fPanelLock);
++	if (fPowerOff) {
++		memcpy(fDeferred, rec, sizeof(fDeferred));
++		fPending = true;
++	} else {
++		swap(rec);
++	}
++	IOLockUnlock(fPanelLock);
++}
++
 +/* Copy each enabled layer's surface into the panel memory (no scaling). */
 +void
 +AppleCLCD::swap(const uint8_t *rec)
@@ -30430,7 +30540,7 @@ index 0000000..80b6ffd
 +		}
 +		memcpy(rec, args->structureInput, sizeof(rec));
 +		__atomic_fetch_add(&sagit_valid, 1u, __ATOMIC_RELAXED);
-+		fFB->swap(rec);
++		fFB->present(rec);
 +		break;
 +	}
 +	case kSweetFBGetID:
@@ -30473,8 +30583,9 @@ index 0000000..80b6ffd
 +		}
 +		break;
 +	case kSweetFBRequestPowerChange: {
-+		/* Correlate side-button presses with display requests, keeping
-+		 * the existing success result and panel state unchanged. */
++		if (args->scalarInputCount >= 1 && args->scalarInput) {
++			fFB->displayPower(args->scalarInput[0] != 0);
++		}
 +		static unsigned requests;
 +		unsigned n = __atomic_add_fetch(&requests, 1u, __ATOMIC_RELAXED);
 +		if (n <= 128) {

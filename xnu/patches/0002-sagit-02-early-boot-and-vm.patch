@@ -1,5 +1,5 @@
 diff --git a/bsd/vm/vm_unix.c b/bsd/vm/vm_unix.c
-index 60c8b9e..f540780 100644
+index 60c8b9e..8c02c8b 100644
 --- a/bsd/vm/vm_unix.c
 +++ b/bsd/vm/vm_unix.c
 @@ -397,6 +397,37 @@ int vm_shared_region_unnest_log_interval = 10;
@@ -40,7 +40,38 @@ index 60c8b9e..f540780 100644
  #if XNU_TARGET_OS_OSX
  
  #if defined (__x86_64__)
-@@ -2472,7 +2503,7 @@ root_check:
+@@ -1740,7 +1771,7 @@ out:
+ 	return error;
+ }
+ 
+-#if !XNU_TARGET_OS_OSX
++#if !XNU_TARGET_OS_OSX || defined(ARM64_BOARD_CONFIG_SAGIT)
+ /*
+  * Freeze the specified process (provided in args->pid), or find and freeze a PID.
+  * When a process is specified, this call is blocking, otherwise we wake up the
+@@ -1753,6 +1784,12 @@ pid_hibernate(struct proc *p __unused, struct pid_hibernate_args *args, int *ret
+ 	proc_t  targetproc = PROC_NULL;
+ 	int     pid = args->pid;
+ 
++#if defined(ARM64_BOARD_CONFIG_SAGIT)
++	static unsigned requests;
++	if (__atomic_fetch_add(&requests, 1u, __ATOMIC_RELAXED) < 16u) {
++		printf("D363 pid_hibernate target=%d\n", args->pid);
++	}
++#endif
+ #ifndef CONFIG_FREEZE
+ 	#pragma unused(pid)
+ #else
+@@ -1802,7 +1839,7 @@ out:
+ 	*ret = error;
+ 	return error;
+ }
+-#endif /* !XNU_TARGET_OS_OSX */
++#endif /* !XNU_TARGET_OS_OSX || SAGIT */
+ 
+ #if SOCKETS
+ int
+@@ -2472,7 +2509,7 @@ root_check:
  				error));
  			goto done;
  		}
@@ -49,7 +80,7 @@ index 60c8b9e..f540780 100644
  			SHARED_REGION_TRACE_ERROR(
  				("shared_region: %p [%d(%s)] map(%p:'%s'): "
  				"owned by uid=%d instead of 0\n",
-@@ -2489,7 +2520,7 @@ after_root_check:
+@@ -2489,7 +2526,7 @@ after_root_check:
  #endif /* XNU_TARGET_OS_OSX && defined(__arm64__) */
  
  #if CONFIG_CSR
@@ -58,7 +89,7 @@ index 60c8b9e..f540780 100644
  			VATTR_INIT(&va);
  			VATTR_WANTED(&va, va_flags);
  			error = vnode_getattr(srfmp->vp, &va, vfs_context_current());
-@@ -2628,7 +2659,7 @@ scdir_ok:
+@@ -2628,7 +2665,7 @@ scdir_ok:
  		}
  
  		/* check that the mappings are properly covered by code signatures */
@@ -67,7 +98,7 @@ index 60c8b9e..f540780 100644
  			/* code signing is not enforced: no need to check */
  		} else {
  			for (i = 0; i < srfmp->mappings_count; i++) {
-@@ -2864,6 +2895,16 @@ shared_region_map_and_slide_2_np(
+@@ -2864,6 +2901,16 @@ shared_region_map_and_slide_2_np(
  	struct shared_region_map_and_slide_2_np_args *uap,
  	__unused int                                 *retvalp)
  {
@@ -84,7 +115,7 @@ index 60c8b9e..f540780 100644
  	unsigned int                  files_count;
  	struct shared_file_np         *shared_files = NULL;
  	unsigned int                  mappings_count;
-@@ -2977,6 +3018,10 @@ shared_region_map_and_slide_2_np(
+@@ -2977,6 +3024,10 @@ shared_region_map_and_slide_2_np(
  
  	kr = _shared_region_map_and_slide(p, files_count, shared_files, mappings_count, mappings);
  done:
@@ -2042,3 +2073,16 @@ index 8cd709d..d7727d8 100644
  				ktriage_record(thread_tid(current_thread()), KDBG_TRIAGE_EVENTID(KDBG_TRIAGE_SUBSYS_SHARED_REGION, KDBG_TRIAGE_RESERVED, KDBG_TRIAGE_SHARED_REGION_SLIDE_ERROR), 0 /* arg */);
  				shared_region_pager_slid_error++;
  				retval = KERN_MEMORY_ERROR;
+diff --git a/bsd/kern/syscalls.master b/bsd/kern/syscalls.master
+index 5b8e184..fd9791e 100644
+--- a/bsd/kern/syscalls.master
++++ b/bsd/kern/syscalls.master
+@@ -650,7 +650,7 @@
+ 432	AUE_NULL	ALL	{ int audit_session_port(au_asid_t asid, user_addr_t portnamep); }
+ 433	AUE_NULL	ALL	{ int pid_suspend(int pid); }
+ 434	AUE_NULL	ALL	{ int pid_resume(int pid); }
+-#if CONFIG_EMBEDDED
++#if CONFIG_EMBEDDED || defined(ARM64_BOARD_CONFIG_SAGIT)
+ 435	AUE_NULL	ALL	{ int pid_hibernate(int pid); }
+ #else
+ 435     AUE_NULL        ALL     { int nosys(void); }
