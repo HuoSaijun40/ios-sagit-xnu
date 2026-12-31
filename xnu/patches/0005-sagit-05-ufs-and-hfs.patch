@@ -1,6 +1,6 @@
 diff --git a/bsd/dev/sagit_glink.c b/bsd/dev/sagit_glink.c
 new file mode 100644
-index 0000000..d79c1ab
+index 0000000..244f941
 --- /dev/null
 +++ b/bsd/dev/sagit_glink.c
 @@ -0,0 +1,801 @@
@@ -554,7 +554,7 @@ index 0000000..d79c1ab
 +					if (m.cmd == GCMD_TX_DATA && m.param1 == remote_cid && !left)
 +						mss_ack(payload, ch);
 +					if (!req_acked)
-+						printf("D369 wifi rpm rx cid=%u cmd=%u bytes=%u left=%u type=%x len=%u\n",
++						printf("D370 wifi rpm rx cid=%u cmd=%u bytes=%u left=%u type=%x len=%u\n",
 +						    (unsigned)m.param1, (unsigned)m.cmd, ch, left,
 +						    ch >= 4 ? rpm_word(payload) : 0, ch >= 8 ? rpm_word(payload + 4) : 0);
 +				}
@@ -796,7 +796,7 @@ index 0000000..d79c1ab
 +		int rc = rpm_request(mss_pending, RPM_STATE_ACTIVE, votes[j].type,
 +		    votes[j].id, votes[j].key, votes[j].value);
 +		if (!rc && mss_error) rc = -3;
-+		printf("D369 wifi rpm id=%u value=%u rc=%d err=%x\n",
++		printf("D370 wifi rpm id=%u value=%u rc=%d err=%x\n",
 +		    mss_pending, votes[j].value, rc, mss_error);
 +		mss_pending = 0;
 +		if (rc) return rc;
@@ -3197,7 +3197,7 @@ index 0000000..46f20ab
 \ No newline at end of file
 diff --git a/bsd/dev/sagit_wifi.c b/bsd/dev/sagit_wifi.c
 new file mode 100644
-index 0000000..ff23d71
+index 0000000..0ada556
 --- /dev/null
 +++ b/bsd/dev/sagit_wifi.c
 @@ -0,0 +1,488 @@
@@ -3306,7 +3306,7 @@ index 0000000..ff23d71
 +		}
 +	}
 +	if (matches != 1) return ENOENT;
-+	printf("D369 wifi GPT lun=4 modem=%u blocks=%u crc=ok\n", FW_BASE, FW_BLOCKS);
++	printf("D370 wifi GPT lun=4 modem=%u blocks=%u crc=ok\n", FW_BASE, FW_BLOCKS);
 +	return 0;
 +}
 +
@@ -3360,7 +3360,7 @@ index 0000000..ff23d71
 +	v->clusters = (sectors * sec - v->start) / v->unit;
 +	if (v->clusters < 4085 || v->clusters >= 65525 ||
 +	    (v->clusters + 2) * 2 > fatlen) return EINVAL;
-+	printf("D369 wifi FAT16 sec=%u unit=%u clusters=%u\n", sec, v->unit, v->clusters);
++	printf("D370 wifi FAT16 sec=%u unit=%u clusters=%u\n", sec, v->unit, v->clusters);
 +	err = fw_read(v, reserved * sec, v->table, fatlen);
 +	if (err) return err;
 +	err = fw_read(v, root, p, bytes);
@@ -3531,7 +3531,7 @@ index 0000000..ff23d71
 +		    top == 0x94000000 && files == 25 && zero == 3 && memory == 116626913 &&
 +		    bytes == 56315658 && gaps == 813599;
 +		v->matched = match;
-+		printf("D369 wifi plan segments=%u memory=%u zero=%u gaps=%u stock=%u\n",
++		printf("D370 wifi plan segments=%u memory=%u zero=%u gaps=%u stock=%u\n",
 +		    files + zero, memory, memory - bytes, gaps, (unsigned)match);
 +	}
 +	if (!strcmp(v->step, "mba")) {
@@ -3543,7 +3543,7 @@ index 0000000..ff23d71
 +		};
 +		v->mba_valid = f->length == sizeof(v->mba) && !memcmp(stock, digest, sizeof(stock));
 +	}
-+	printf("D369 wifi %s bytes=%u load=%u zero=%u data=%u sha256=%02x%02x%02x%02x%02x%02x%02x%02x\n",
++	printf("D370 wifi %s bytes=%u load=%u zero=%u data=%u sha256=%02x%02x%02x%02x%02x%02x%02x%02x\n",
 +	    v->step, f->length, files, zero, bytes, digest[0], digest[1], digest[2],
 +	    digest[3], digest[4], digest[5], digest[6], digest[7]);
 +	return 0;
@@ -3581,7 +3581,7 @@ index 0000000..ff23d71
 +	}
 +	if (!boards) return ENOENT;
 +	SHA256_Final(digest, &sha);
-+	printf("D369 wifi BDF count=%u default=%u sha256=%02x%02x%02x%02x%02x%02x%02x%02x\n",
++	printf("D370 wifi BDF count=%u default=%u sha256=%02x%02x%02x%02x%02x%02x%02x%02x\n",
 +	    boards, (unsigned)(fw_find(v, "BDWLAN  BIN") != NULL), digest[0], digest[1],
 +	    digest[2], digest[3], digest[4], digest[5], digest[6], digest[7]);
 +	v->step = "pd";
@@ -3607,7 +3607,7 @@ index 0000000..ff23d71
 +	const uint32_t limit = 0x200000 - 4096;
 +	const uint8_t *toc = base + limit;
 +	uint32_t count = fw32(toc + 8);
-+	printf("D369 wifi SMEM v=%u init=%u toc=%x count=%u\n",
++	printf("D370 wifi SMEM v=%u init=%u toc=%x count=%u\n",
 +	    fw32(base + 92) >> 16, fw32(base + 192), fw32(toc), count);
 +	if (fw32(base + 192) != 1 || fw32(toc) != 0x434f5424 ||
 +	    fw32(toc + 4) != 1 || count > (4096 - 32) / 48) return EINVAL;
@@ -3619,7 +3619,7 @@ index 0000000..ff23d71
 +		if (!off || off > limit || n < 32 || n > limit - off) return ERANGE;
 +		const uint8_t *p = base + off;
 +		uint32_t a = fw32(p + 12), b = fw32(p + 16);
-+		printf("D369 wifi MPSS off=%x size=%x line=%u magic=%x free=%x/%x\n",
++		printf("D370 wifi MPSS off=%x size=%x line=%u magic=%x free=%x/%x\n",
 +		    off, n, fw32(e + 16), fw32(p), a, b);
 +		if (fw32(p) != 0x54525024 || fw32(p + 4) != hosts ||
 +		    fw32(p + 8) != n || a < 32 || a > b || b > n) return EINVAL;
@@ -3649,7 +3649,7 @@ index 0000000..ff23d71
 +{
 +	static int channel;
 +	(void)tsleep(&channel, PZERO, "sagitwifi", 12 * hz);
-+	printf("D369 wifi begin WCN3990 mode=%d\n", sagit_wifi_mode);
++	printf("D370 wifi begin WCN3990 mode=%d\n", sagit_wifi_mode);
 +	uint8_t *base = sagit_smem_ram_ptr(0x86000000);
 +	int smem = fw_smem(base);
 +	struct fw_volume *v = kalloc_data(sizeof(*v), Z_WAITOK | Z_ZERO);
@@ -3658,15 +3658,15 @@ index 0000000..ff23d71
 +		v->legacy = sagit_wifi_mode == 4;
 +		v->full = sagit_wifi_mode == 5;
 +		int rc = fw_inventory(v);
-+		printf("D369 wifi end step=%s index=%u rc=%d smem=%d reads=%u\n",
++		printf("D370 wifi end step=%s index=%u rc=%d smem=%d reads=%u\n",
 +		    v->step, v->index, rc, smem, v->reads);
 +		if (!rc && !smem) {
 +			int result = mss_trial(v, base);
-+			printf("D369 wifi trial step=%s rc=%d\n", v->step, result);
++			printf("D370 wifi trial step=%s rc=%d\n", v->step, result);
 +		}
 +		kfree_data(v, sizeof(*v));
 +	} else {
-+		printf("D369 wifi alloc failed\n");
++		printf("D370 wifi alloc failed\n");
 +	}
 +	thread_terminate(current_thread());
 +}
@@ -3684,7 +3684,7 @@ index 0000000..ff23d71
 +	if (kr == KERN_SUCCESS) {
 +		thread_deallocate(thread);
 +	} else {
-+		printf("D369 wifi thread kr=%d\n", (int)kr);
++		printf("D370 wifi thread kr=%d\n", (int)kr);
 +	}
 +}
 +#endif
@@ -3705,10 +3705,10 @@ index 0000000..5d199dc
 +#endif
 diff --git a/bsd/dev/sagit_mba.h b/bsd/dev/sagit_mba.h
 new file mode 100644
-index 0000000..c9b28c1
+index 0000000..49a253a
 --- /dev/null
 +++ b/bsd/dev/sagit_mba.h
-@@ -0,0 +1,591 @@
+@@ -0,0 +1,610 @@
 +/*
 + * Private to sagit_wifi.c. Stock MSM8998 PBL/MBA with optional MPSS test. No
 + * NV access, debug policy, RF setup or AP accesses to modem-owned pages.
@@ -3810,7 +3810,7 @@ index 0000000..c9b28c1
 +	mss_flush((uintptr_t)mss_args, sizeof(mss_args));
 +	uint64_t value = 0;
 +	int rc = mss_call(MSS_ASSIGN, 0x1117, pa + 64, 16, pa, pa + 192, &value);
-+	printf("D369 wifi %sassign %u->%u scm=%d status=%llx\n",
++	printf("D370 wifi %sassign %u->%u scm=%d status=%llx\n",
 +	    mdt ? "mdt-" : "", from, to, rc, (unsigned long long)value);
 +	return (rc || value) ? EACCES : 0;
 +}
@@ -3836,7 +3836,7 @@ index 0000000..c9b28c1
 +		if (val != ~0u && (val & mask) == want) return 0;
 +		delay(1);
 +	}
-+	printf("D369 wifi timeout reg=%x value=%x mask=%x want=%x\n",
++	printf("D370 wifi timeout reg=%x value=%x mask=%x want=%x\n",
 +	    reg, mss_read(base, reg), mask, want);
 +	return ETIMEDOUT;
 +}
@@ -3869,21 +3869,33 @@ index 0000000..c9b28c1
 +		if (mss_branch_ok(mss_read(gcc, reg))) return 0;
 +		delay(1);
 +	}
-+	printf("D369 wifi cbcr timeout reg=%x value=%x\n", reg, mss_read(gcc, reg));
++	printf("D370 wifi cbcr timeout reg=%x value=%x\n", reg, mss_read(gcc, reg));
 +	return ETIMEDOUT;
 +}
 +
++/* EN remains set when MSS_RESTART stops the branch (0x80000001).
++ * Check the vote and the actual reset register while held. Allow time
++ * for the PIL dependencies to come up after deassertion, then require
++ * the running CBCR state before any Q6 or RMB access. */
++enum mss_clock_phase { MSS_CLK_HELD, MSS_CLK_STARTING, MSS_CLK_WAIT, MSS_CLK_LIVE };
++
 +static int
-+mss_clock(uintptr_t gcc, const char *stage, bool enable)
++mss_clock(uintptr_t gcc, const char *stage, enum mss_clock_phase phase, bool enable)
 +{
++	uint32_t expected = phase == MSS_CLK_HELD ? 1u : 0u;
++	uint32_t reset = mss_read(gcc, MSS_RESET);
 +	uint32_t x = mss_read(gcc, MSS_Q6_BIMC);
-+	if (x == ~0u) return EIO;
-+	if (enable && !(x & 1)) mss_write(gcc, MSS_Q6_BIMC, x | 1);
-+	int rc = enable ? mss_branch_wait(gcc, MSS_Q6_BIMC) : 0;
++	int rc = 0;
++	if (reset != expected || x == ~0u) rc = EIO;
++	if (!rc && enable && !(x & 1)) mss_write(gcc, MSS_Q6_BIMC, x | 1);
++	if (!rc && phase == MSS_CLK_WAIT) rc = mss_branch_wait(gcc, MSS_Q6_BIMC);
 +	uint32_t now = mss_read(gcc, MSS_Q6_BIMC);
-+	printf("D369 wifi gcc stage=%s q6bimc=%x->%x bimcq6=%x rc=%d\n",
-+	    stage, x, now, mss_read(gcc, 0x4401c), rc);
-+	return rc ? rc : ((now & 1) && mss_branch_ok(now) ? 0 : EIO);
++	uint32_t last = mss_read(gcc, MSS_RESET);
++	bool gated = (phase == MSS_CLK_HELD || phase == MSS_CLK_STARTING) && (now >> 28) == 8;
++	if (!rc && (last != expected || !(now & 1) || (!gated && !mss_branch_ok(now)))) rc = EIO;
++	printf("D370 wifi gcc stage=%s q6bimc=%x->%x bimcq6=%x rc=%d expected_reset=%u reset=%x->%x\n",
++	    stage, x, now, mss_read(gcc, 0x4401c), rc, expected, reset, last);
++	return rc;
 +}
 +
 +static int
@@ -3899,7 +3911,7 @@ index 0000000..c9b28c1
 +	delay(1);
 +	int rc = mss_wait(gcc, g->enable, g->mask, g->mask, 200);
 +	if (!rc && g->status) rc = mss_branch_wait(gcc, g->status);
-+	printf("D369 wifi gate=%u reg=%x before=%x after=%x rc=%d\n", i,
++	printf("D370 wifi gate=%u reg=%x before=%x after=%x rc=%d\n", i,
 +	    g->enable, val, mss_read(gcc, g->status ? g->status : g->enable), rc);
 +	return rc;
 +}
@@ -3935,7 +3947,7 @@ index 0000000..c9b28c1
 +		bool invalid = req != (unsigned)halted || ack > 1 || idle > 1 || (halted && !ack);
 +		bool expired = ms >= limit || i >= hz * 2;
 +		if (invalid || idle || expired || ms >= next) {
-+			printf("D369 wifi wait port=%x phase=%s ms=%llu req=%x ack=%x idle=%x\n",
++			printf("D370 wifi wait port=%x phase=%s ms=%llu req=%x ack=%x idle=%x\n",
 +			    port, phase == 2 ? "latched" : halted ? "halt" : "free", (unsigned long long)ms, req, ack, idle);
 +			next = ms < 25 ? 25 : ms < 100 ? 100 : ms < 500 ? 500 : 1000;
 +		}
@@ -3960,7 +3972,7 @@ index 0000000..c9b28c1
 +			unsigned p = mss_ports[i];
 +			uint32_t idle = mss_read(axi, p + 8), ack = mss_read(axi, p + 4);
 +			uint32_t req = mss_read(axi, p);
-+			printf("D369 wifi axi port=%x pass=%u req=%x ack=%x idle=%x\n",
++			printf("D370 wifi axi port=%x pass=%u req=%x ack=%x idle=%x\n",
 +			    p, pass, req, ack, idle);
 +			if (idle > 1 || ack > 1 || req > 1) return EIO;
 +			if (requested & (1u << i)) {
@@ -3973,7 +3985,7 @@ index 0000000..c9b28c1
 +			requested |= 1u << i;
 +			if (mss_wait(axi, p + 4, ~0u, 1, 25000) ||
 +			    mss_observe(axi, p, true)) {
-+				printf("D369 wifi drain port=%x req=%x ack=%x idle=%x\n",
++				printf("D370 wifi drain port=%x req=%x ack=%x idle=%x\n",
 +				    p, mss_read(axi,p), mss_read(axi,p+4), mss_read(axi,p+8));
 +				return EBUSY;
 +			}
@@ -3986,7 +3998,7 @@ index 0000000..c9b28c1
 +		if (requested & (1u << i)) mss_write(axi, mss_ports[i], 0);
 +		if (mss_read(axi, mss_ports[i])) return EIO;
 +	}
-+	printf("D369 wifi drain reset=1 requested=%x\n", requested);
++	printf("D370 wifi drain reset=1 requested=%x\n", requested);
 +	return 0;
 +}
 +
@@ -4001,14 +4013,14 @@ index 0000000..c9b28c1
 +		unsigned p = mss_ports[i];
 +		uint32_t req = mss_read(axi, p), ack = mss_read(axi, p + 4);
 +		uint32_t idle = mss_read(axi, p + 8);
-+		printf("D369 wifi axi port=%x pass=0 req=%x ack=%x idle=%x\n", p, req, ack, idle);
++		printf("D370 wifi axi port=%x pass=0 req=%x ack=%x idle=%x\n", p, req, ack, idle);
 +		if (req || ack || idle > 1) return EBUSY;
 +		mss_write(axi, p, 1);
 +		int rc = mss_wait(axi, p + 4, ~0u, 1, 25000);
 +		req = mss_read(axi, p);
 +		ack = mss_read(axi, p + 4);
 +		idle = mss_read(axi, p + 8);
-+		printf("D369 wifi pulse port=%x req=%x ack=%x idle=%x rc=%d\n", p, req, ack, idle, rc);
++		printf("D370 wifi pulse port=%x req=%x ack=%x idle=%x rc=%d\n", p, req, ack, idle, rc);
 +		if (req != 1 || ack > 1 || idle > 1) return EIO;
 +		if (!rc && ack) acked |= 1u << i;
 +		mss_write(axi, p, 0);
@@ -4019,17 +4031,17 @@ index 0000000..c9b28c1
 +		unsigned p = mss_ports[i];
 +		if (mss_read(axi, p)) return EIO;
 +		if ((acked & (1u << i)) && !mss_observe(axi, p, 2)) drained |= 1u << i;
-+		printf("D369 wifi latched port=%x req=%x ack=%x idle=%x\n", p,
++		printf("D370 wifi latched port=%x req=%x ack=%x idle=%x\n", p,
 +		    mss_read(axi, p), mss_read(axi, p + 4), mss_read(axi, p + 8));
 +	}
-+	printf("D369 wifi pulse-result acked=%x drained=%x\n", acked, drained);
-+	if (acked != 7 || drained != 7 || mss_clock(gcc, "reset", false)) return EBUSY;
++	printf("D370 wifi pulse-result acked=%x drained=%x\n", acked, drained);
++	if (acked != 7 || drained != 7 || mss_clock(gcc, "reset", MSS_CLK_LIVE, false)) return EBUSY;
 +	for (unsigned i = 0; i < 3; i++) {
 +		unsigned p = mss_ports[i];
 +		if (mss_read(axi, p) || mss_read(axi, p + 8) != 1) return EBUSY;
 +	}
 +	if (mss_reset(gcc, 1)) return EIO;
-+	printf("D369 wifi drain reset=1 requested=7\n");
++	printf("D370 wifi drain reset=1 requested=7\n");
 +	return 0;
 +}
 +
@@ -4050,7 +4062,7 @@ index 0000000..c9b28c1
 +mss_start(struct fw_volume *v, uintptr_t q, uintptr_t r, bool *running)
 +{
 +	v->step = "rmb";
-+	printf("D369 wifi rmb initial reset=%x pbl=%x mba=%x\n",
++	printf("D370 wifi rmb initial reset=%x pbl=%x mba=%x\n",
 +	    mss_read(q, 0x14), mss_read(r, 4), mss_read(r, 12));
 +	if (mss_read(r, 4) || mss_read(r, 12) || mss_read(q, 0x14) == ~0u) return EBUSY;
 +	mss_write(r, 0, MSS_MBA_PA);
@@ -4075,18 +4087,18 @@ index 0000000..c9b28c1
 +	}
 +	mss_mask(q, 0x30, 1u << 21, 0);
 +	mss_mask(q, 0x30, 1u << 20, 0);
-+	printf("D369 wifi q6 power=%x mem=%x reset=%x\n",
++	printf("D370 wifi q6 power=%x mem=%x reset=%x\n",
 +	    mss_read(q, 0x30), mss_read(q, 0x34), mss_read(q, 0x14));
 +	v->step = "pbl";
 +	*running = true;
 +	mss_mask(q, 0x14, 3, 0);
 +	mss_mask(q, 0x20, 2, 2);
 +	uint32_t pbl = mss_status(r, 4, 2, 0);
-+	printf("D369 wifi pbl=%x\n", pbl);
++	printf("D370 wifi pbl=%x\n", pbl);
 +	if (pbl != 1) return pbl ? EACCES : ETIMEDOUT;
 +	v->step = "mba-ready";
 +	uint32_t status = mss_status(r, 12, 5, 0);
-+	printf("D369 wifi mba_status=%x\n", status);
++	printf("D370 wifi mba_status=%x\n", status);
 +	if (status != 1 && status != 2) return status ? EACCES : ETIMEDOUT;
 +	return 0;
 +}
@@ -4121,14 +4133,14 @@ index 0000000..c9b28c1
 +	mss_write(r, 0x18, 0);
 +	mss_write(r, 0x10, MSS_MDT_PA);
 +	if (mss_read(r, 0x10) != MSS_MDT_PA || mss_read(r, 0x18)) return EIO;
-+	printf("D369 wifi mdt submit pa=%x bytes=%u\n", MSS_MDT_PA, MSS_MDT_LEN);
++	printf("D370 wifi mdt submit pa=%x bytes=%u\n", MSS_MDT_PA, MSS_MDT_LEN);
 +	mss_write(r, 8, 1);
 +	uint32_t status = mss_status(r, 12, 10, 3);
-+	printf("D369 wifi mdt_status=%x signed=%d\n", status, (int32_t)status);
++	printf("D370 wifi mdt_status=%x signed=%d\n", status, (int32_t)status);
 +	if (status != 3) return (int32_t)status < 0 ? EACCES : ETIMEDOUT;
 +
 +	uint32_t auth_idle = mss_read(axi, 0x5008);
-+	(void)mss_clock(gcc, "auth", false);
++	(void)mss_clock(gcc, "auth", MSS_CLK_LIVE, false);
 +	v->step = "mdt-reclaim";
 +	/* MBA has finished consuming the metadata. Do not try the same
 +	 * transfer twice if SCM reports an indeterminate result. */
@@ -4139,7 +4151,7 @@ index 0000000..c9b28c1
 +	/* This trial ends before CMD_LOAD_READY. Do not signal a failed
 +	 * segment load. Drain and reset with the same checks as MBA-only. */
 +	uint32_t reclaim_idle = mss_read(axi, 0x5008);
-+	printf("D369 wifi mdt idle5000 ready=%x auth=%x reclaim=%x\n",
++	printf("D370 wifi mdt idle5000 ready=%x auth=%x reclaim=%x\n",
 +	    ready_idle, auth_idle, reclaim_idle);
 +	if (v->full) return 0;
 +	if (reclaim_idle == 0) {
@@ -4148,7 +4160,7 @@ index 0000000..c9b28c1
 +		if (rc) return rc;
 +	}
 +	status = mss_read(r, 12);
-+	printf("D369 wifi prehalt immediate=%u status=%x\n", 0u, status);
++	printf("D370 wifi prehalt immediate=%u status=%x\n", 0u, status);
 +	if (status != 3) {
 +		v->step = "mdt-state";
 +		return EIO;
@@ -4167,9 +4179,9 @@ index 0000000..c9b28c1
 +	vm_size_t size = 0;
 +	sagit_smem_physmap(&phys, &size);
 +	uint64_t pa = mss_arg_pa();
-+	printf("D369 wifi ram base=%llx size=%llx stock=%u\n",
++	printf("D370 wifi ram base=%llx size=%llx stock=%u\n",
 +	    (unsigned long long)phys, (unsigned long long)size, (unsigned)v->mba_valid);
-+	printf("D369 wifi mdt requested=%u stock=%u\n", (unsigned)v->metadata, (unsigned)v->mdt_valid);
++	printf("D370 wifi mdt requested=%u stock=%u\n", (unsigned)v->metadata, (unsigned)v->mdt_valid);
 +	if ((v->full && (!v->metadata || !v->matched)) || (v->metadata && !v->mdt_valid) || !v->mba_valid || phys < 0x100000000ULL || pa < phys || size < 4096 ||
 +	    pa - phys > size - 4096 || (pa & 4095)) return ERANGE;
 +	const uint8_t *part = base + 0xf3000;
@@ -4189,11 +4201,11 @@ index 0000000..c9b28c1
 +	bool running = false, owned = false, mdt_held = false;
 +	if (!gcc || !axi || !q || !r) goto out;
 +	v->step = "cold";
-+	printf("D369 wifi checking GCC and AXI\n");
++	printf("D370 wifi checking GCC and AXI\n");
 +	mss_pause();
 +	uint32_t reset = mss_read(gcc, MSS_RESET), pll = mss_read(gcc, 0);
 +	uint32_t ahb = mss_read(gcc, 0x8a000), snoc = mss_read(gcc, 0x8a03c);
-+	printf("D369 wifi cold reset=%x pll=%x ahb=%x snoc=%x bimc=%x mnoc=%x\n",
++	printf("D370 wifi cold reset=%x pll=%x ahb=%x snoc=%x bimc=%x mnoc=%x\n",
 +	    reset, pll, ahb, snoc, mss_read(gcc, 0x4401c), mss_read(gcc, 0x8a004));
 +	rc = EBUSY;
 +	if (reset > 1 || pll == ~0u || !(pll & MSS_BIT31) ||
@@ -4204,11 +4216,11 @@ index 0000000..c9b28c1
 +	v->step = "scm";
 +	uint64_t value = 0;
 +	int status = mss_call(MSS_INFO | MSS_BIT31, 1, MSS_INFO | MSS_BIT31, 0, 0, 0, &value);
-+	printf("D369 wifi scm64 rc=%d info=%llx\n", status, (unsigned long long)value);
++	printf("D370 wifi scm64 rc=%d info=%llx\n", status, (unsigned long long)value);
 +	rc = ENOTSUP;
 +	if (status || value != 1) goto out;
 +	status = mss_call(MSS_INFO, 1, MSS_ASSIGN, 0, 0, 0, &value);
-+	printf("D369 wifi scm rc=%d assign=%llx\n", status, (unsigned long long)value);
++	printf("D370 wifi scm rc=%d assign=%llx\n", status, (unsigned long long)value);
 +	if (status || value != 1) goto out;
 +
 +	v->step = "proxy";
@@ -4219,8 +4231,10 @@ index 0000000..c9b28c1
 +	    mss_read(gcc, 0x8a03c) != snoc) { rc = EBUSY; goto out; }
 +	v->step = "q6bimc";
 +	/* Always-on by design. Never drop this vote in PIL cleanup. */
-+	if ((rc = mss_clock(gcc, "cold", true))) goto out;
++	if ((rc = mss_clock(gcc, "cold", reset ? MSS_CLK_HELD : MSS_CLK_WAIT, true))) goto out;
 +	if (!reset && (rc = mss_reset(gcc, 1))) goto out;
++	v->step = "q6bimc-held";
++	if ((rc = mss_clock(gcc, "held", MSS_CLK_HELD, false))) goto out;
 +	v->step = "rom";
 +	if (v->legacy && (rc = mss_gate_on(gcc, 0, &added))) goto restore;
 +	v->step = "host";
@@ -4239,38 +4253,43 @@ index 0000000..c9b28c1
 +	v->step = "handoff";
 +	if ((rc = mss_assign(pa, MSS_HOST, MSS_MODEM, false))) goto restore;
 +	owned = true;
-+	v->step = "clocks";
-+	if ((rc = mss_clock(gcc, "before", false))) goto stop;
++	v->step = "q6bimc-before";
++	if ((rc = mss_clock(gcc, "before", MSS_CLK_HELD, false))) goto stop;
++	v->step = "release";
 +	if ((rc = mss_reset(gcc, 0))) goto stop;
-+	if ((rc = mss_clock(gcc, "after", true))) goto stop;
++	v->step = "q6bimc-after";
++	if ((rc = mss_clock(gcc, "after", MSS_CLK_STARTING, true))) goto stop;
++	v->step = "clocks";
 +	for (unsigned i = 0; i < MSS_GATES; i++) {
 +		static const unsigned order[] = {1, 2, 0, 3, 4, 5};
 +		if (v->legacy && !i) continue;
 +		if ((rc = mss_gate_on(gcc, v->legacy ? i : order[i], &added))) goto stop;
 +	}
-+	printf("D369 wifi clocks ready\n");
++	v->step = "q6bimc-active";
++	if ((rc = mss_clock(gcc, "active", MSS_CLK_WAIT, false))) goto stop;
++	printf("D370 wifi clocks ready\n");
 +	mss_pause();
 +	rc = mss_start(v, q, r, &running);
-+	if (!rc) rc = mss_clock(gcc, "mba", false);
++	if (!rc) rc = mss_clock(gcc, "mba", MSS_CLK_LIVE, false);
 +	if (!rc && v->metadata) rc = mss_metadata(v, pa, r, axi, gcc, &mdt_held);
 +	if (!rc && v->full) {
-+		if ((rc = mss_clock(gcc, "load", false))) goto stop;
++		if ((rc = mss_clock(gcc, "load", MSS_CLK_LIVE, false))) goto stop;
 +		rc = mss_full(v, pa, r, base);
 +		/* MPSS may be live, including on a late failure. No runtime
 +		 * shutdown protocol yet. Retain all leases until cold reboot. */
-+		printf("D369 wifi mpss retained step=%s rc=%d\n", v->step, rc);
++		printf("D370 wifi mpss retained step=%s rc=%d\n", v->step, rc);
 +		goto out;
 +	}
 +stop:
-+	printf("D369 wifi boot step=%s rc=%d\n", v->step, rc);
++	printf("D370 wifi boot step=%s rc=%d\n", v->step, rc);
 +	if (running) {
-+		cleanup = mss_clock(gcc, "prehalt", false);
++		cleanup = mss_clock(gcc, "prehalt", MSS_CLK_LIVE, false);
 +		if (!cleanup) cleanup = v->legacy ? mss_legacy_stop(gcc, axi) : mss_stop(gcc, axi);
-+		(void)mss_clock(gcc, "posthalt", false);
++		(void)mss_clock(gcc, "posthalt", cleanup ? MSS_CLK_LIVE : MSS_CLK_HELD, false);
 +	} else {
 +		cleanup = mss_reset(gcc, 1);
 +	}
-+	printf("D369 wifi stop rc=%d running=%u\n", cleanup, (unsigned)running);
++	printf("D370 wifi stop rc=%d running=%u\n", cleanup, (unsigned)running);
 +	/* On an uncertain AXI drain never revoke access, free or reuse the
 +	 * carve-out. There is no second attempt before a full reboot. */
 +	if (cleanup) { v->step = "stop"; rc = cleanup; goto out; }
@@ -4302,7 +4321,7 @@ index 0000000..c9b28c1
 +}
 diff --git a/bsd/dev/sagit_mpss.h b/bsd/dev/sagit_mpss.h
 new file mode 100644
-index 0000000..939922a
+index 0000000..4516bf3
 --- /dev/null
 +++ b/bsd/dev/sagit_mpss.h
 @@ -0,0 +1,275 @@
@@ -4333,7 +4352,7 @@ index 0000000..939922a
 +	mss_flush((uintptr_t)mss_args, sizeof(mss_args));
 +	uint64_t result = 0;
 +	int rc = mss_call(MSS_ASSIGN, 0x1117, pa + 64, 16, pa, pa + 192, &result);
-+	printf("D369 wifi mpss exclusive=%u scm=%d status=%llx\n",
++	printf("D370 wifi mpss exclusive=%u scm=%d status=%llx\n",
 +	    (unsigned)finish, rc, (unsigned long long)result);
 +	return rc || result ? EACCES : 0;
 +}
@@ -4533,7 +4552,7 @@ index 0000000..939922a
 +		}
 +		bad = 0;
 +		if (!i || i == 100 || memcmp(&seen, &prev, sizeof(seen))) {
-+			printf("D369 wifi link tick=%u smp=%u state=%x ready=%u handover=%u fifo=%x tx_tail=%x rx_head=%x first=%x\n",
++			printf("D370 wifi link tick=%u smp=%u state=%x ready=%u handover=%u fifo=%x tx_tail=%x rx_head=%x first=%x\n",
 +			    i, seen.ready, seen.state, (seen.state >> 1) & 1, (seen.state >> 2) & 1,
 +			    seen.fifo, seen.tail, seen.head, seen.sample);
 +			prev = seen;
@@ -4552,13 +4571,13 @@ index 0000000..939922a
 +	uint8_t *p = base + 0xf3000;
 +	v->step = "smem-publish";
 +	rc = mss_publish(p);
-+	printf("D369 wifi publish 428/478/479 end=%x rc=%d\n", MPSS_END, rc);
++	printf("D370 wifi publish 428/478/479 end=%x rc=%d\n", MPSS_END, rc);
 +	if (rc) return rc;
 +	v->step = "share";
 +	if ((rc = mss_share(pa, false))) return rc;
 +	v->step = "stage";
 +	rc = mss_stage(v, lengths);
-+	printf("D369 wifi staged index=%u rc=%d\n", v->index, rc);
++	printf("D370 wifi staged index=%u rc=%d\n", v->index, rc);
 +	if (rc) return rc;
 +	v->step = "load";
 +	if (mss_read(r, 12) != 3 || mss_read(r, 0x18)) return EIO;
@@ -4567,14 +4586,14 @@ index 0000000..939922a
 +	for (unsigned i = 0; i < 28; i++) {
 +		mss_write(r, 0x18, lengths[i]);
 +		uint32_t status = mss_read(r, 12);
-+		printf("D369 wifi segment=%u length=%u status=%x\n", i + 2, lengths[i], status);
++		printf("D370 wifi segment=%u length=%u status=%x\n", i + 2, lengths[i], status);
 +		if ((int32_t)status < 0 || mss_read(r, 0x18) != lengths[i]) return EIO;
 +	}
 +	v->step = "exclusive";
 +	if ((rc = mss_share(pa, true))) return rc;
 +	v->step = "final-auth";
 +	uint32_t status = mss_status(r, 12, 10, 4);
-+	printf("D369 wifi mpss auth=%x signed=%d\n", status, (int32_t)status);
++	printf("D370 wifi mpss auth=%x signed=%d\n", status, (int32_t)status);
 +	if (status != 4) return (int32_t)status < 0 ? EACCES : ETIMEDOUT;
 +	v->step = "peer";
 +	rc = mss_listen(p);
