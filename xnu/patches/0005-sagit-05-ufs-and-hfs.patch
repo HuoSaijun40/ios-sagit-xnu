@@ -1,9 +1,9 @@
 diff --git a/bsd/dev/sagit_glink.c b/bsd/dev/sagit_glink.c
 new file mode 100644
-index 0000000..a6a3201
+index 0000000..a7e34fe
 --- /dev/null
 +++ b/bsd/dev/sagit_glink.c
-@@ -0,0 +1,711 @@
+@@ -0,0 +1,798 @@
 +/*
 + * SAGIT: minimal G-Link over RPM message RAM, from the XNU BSD layer.
 + *
@@ -114,6 +114,9 @@ index 0000000..a6a3201
 +static int remote_open, open_acked, req_acked;
 +static uint32_t seen_msg_id;
 +static struct sagit_glink_report *g_rep;
++static uint32_t mss_pending, mss_error;
++static int mss_ready;
++
 +
 +/*
 + * physmap (phystokv) is a *write-back cached* normal-memory mapping. A plain
@@ -369,6 +372,41 @@ index 0000000..a6a3201
 +	glink_cache_clean((uintptr_t)rx_f.tail, 4);
 +}
 +
++/* Strict reply tracking for the later MSS worker. Do not change the
++ * early touchscreen handshake. Only accept a complete RPM reply from
++ * rpm_requests, including any err field following the matching msg#. */
++static uint32_t
++rpm_word(const uint8_t *p)
++{
++	return p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
++}
++
++static void
++mss_ack(const uint8_t *p, uint32_t n)
++{
++	if (n < 20 || n > 64 || rpm_word(p) != RPM_SVC_REQUEST ||
++	    rpm_word(p + 4) != n - 8 || !mss_pending || req_acked) return;
++	uint32_t id = 0, error = 0;
++	for (uint32_t i = 8; i < n; ) {
++		if (n - i < 8) return;
++		uint32_t key = rpm_word(p + i), len = rpm_word(p + i + 4);
++		i += 8;
++		if (len > n - i || ((len + 3) & ~3u) > n - i) return;
++		if (key == RPM_MSG_TYPE_ID) {
++			if (id || len != 4 || rpm_word(p + i) != mss_pending) return;
++			id = mss_pending;
++		} else if (key == RPM_MSG_TYPE_ERR) {
++			error = len >= 4 ? rpm_word(p + i) : 0;
++			if (!error) error = ~0u;
++		} else return;
++		i += (len + 3) & ~3u;
++	}
++	if (!id) return;
++	seen_msg_id = id;
++	mss_error = error;
++	req_acked = 1;
++}
++
 +/*
 + * Walk the key/value-style entries of an RPM response.
 + *
@@ -508,7 +546,18 @@ index 0000000..a6a3201
 +			if (ch > rx_f.len || avail < total) return;
 +			if (ch <= sizeof(payload)) {
 +				rx_peek(16, payload, ch);
-+				parse_rpm_ack(payload, ch);
++				if (!mss_pending) {
++					parse_rpm_ack(payload, ch);
++				} else {
++					uint32_t left;
++					rx_peek(12, &left, 4);
++					if (m.cmd == GCMD_TX_DATA && m.param1 == remote_cid && !left)
++						mss_ack(payload, ch);
++					if (!req_acked)
++						printf("D365 wifi rpm rx cid=%u cmd=%u bytes=%u left=%u type=%x len=%u\n",
++						    (unsigned)m.param1, (unsigned)m.cmd, ch, left,
++						    ch >= 4 ? rpm_word(payload) : 0, ch >= 8 ? rpm_word(payload + 4) : 0);
++				}
 +			}
 +			rx_advance(total);
 +			break;
@@ -598,8 +647,8 @@ index 0000000..a6a3201
 +	return -2;
 +}
 +
-+int
-+sagit_glink_ldo6_on(struct sagit_glink_report *rep)
++static int
++glink_initialize(struct sagit_glink_report *rep)
 +{
 +	uint8_t *msg;
 +	int rc;
@@ -714,13 +763,51 @@ index 0000000..a6a3201
 +	return 0;
 +}
 +
++int
++sagit_glink_ldo6_on(struct sagit_glink_report *rep)
++{
++	int rc = glink_initialize(rep);
++	/* rep belongs to the I2C caller's stack. Detach on all return paths. */
++	g_rep = NULL;
++	if (!rc && seen_msg_id == 8 && remote_open && open_acked)
++		__atomic_store_n(&mss_ready, 1, __ATOMIC_RELEASE);
++	return rc;
++}
++
++/* Single, late consumer. Only active votes, no global scaling, no writes
++ * to sleep settings. The board has no driver owning inherited RPM floors,
++ * so never send a speculative zero to undo a vote on a shared rail. */
++int
++sagit_glink_mss_proxy(void)
++{
++	static const struct { uint32_t type, id, key, value; } votes[] = {
++		{0x786d7772, 0, 0x6c766c76, 384}, /* rwmx, vlvl */
++		{0x78637772, 0, 0x6c766c76, 384}, /* rwcx, vlvl */
++		{0x306b6c63, 0, 0x62616e45, 1},   /* clk0, Enab */
++		{0x306b6c63, 1, 0x54415453, 4},   /* clk0, STAT */
++	};
++	if (!__atomic_exchange_n(&mss_ready, 0, __ATOMIC_ACQUIRE)) return -4;
++	for (unsigned i = 0; i < sizeof(votes)/sizeof(votes[0]); i++) {
++		mss_error = 0;
++		mss_pending = 9 + i;
++		int rc = rpm_request(mss_pending, RPM_STATE_ACTIVE, votes[i].type,
++		    votes[i].id, votes[i].key, votes[i].value);
++		if (!rc && mss_error) rc = -3;
++		printf("D365 wifi rpm id=%u value=%u rc=%d err=%x\n",
++		    mss_pending, votes[i].value, rc, mss_error);
++		mss_pending = 0;
++		if (rc) return rc;
++	}
++	return 0;
++}
++
 +#endif /* SAGIT */
 diff --git a/bsd/dev/sagit_glink.h b/bsd/dev/sagit_glink.h
 new file mode 100644
-index 0000000..3bb08bb
+index 0000000..468a3d5
 --- /dev/null
 +++ b/bsd/dev/sagit_glink.h
-@@ -0,0 +1,41 @@
+@@ -0,0 +1,42 @@
 +/*
 + * SAGIT: G-Link over RPM message RAM, used to vote PM8998 LDO6 (touch vdd).
 + *
@@ -759,6 +846,7 @@ index 0000000..3bb08bb
 +#define SAGIT_GLINK_ST_REQ_ACK  0x10u
 +#define SAGIT_GLINK_ST_DOORBELL 0x20u  /* APCS IPC mapped and rung at least once */
 +
++int sagit_glink_mss_proxy(void);
 +int sagit_glink_ldo6_on(struct sagit_glink_report *rep);
 +
 +#endif /* _BSD_DEV_SAGIT_GLINK_H_ */
@@ -3106,13 +3194,13 @@ index 0000000..46f20ab
 \ No newline at end of file
 diff --git a/bsd/dev/sagit_wifi.c b/bsd/dev/sagit_wifi.c
 new file mode 100644
-index 0000000..e9d46f3
+index 0000000..07a4257
 --- /dev/null
 +++ b/bsd/dev/sagit_wifi.c
-@@ -0,0 +1,417 @@
+@@ -0,0 +1,442 @@
 +/*
 + * MSM8998 / WCN3990 firmware source. The sagit stock GPT puts NON-HLOS
-+ * on LUN4, not in an A/B slot. No writes, no device node, no radio reset.
++ * on LUN4, not in an A/B slot. No storage writes. Optional, bounded MBA test.
 + * The same bounded stream can feed MBA, MPSS and WLFW once transport is up.
 + */
 +#if defined(ARM64_BOARD_CONFIG_SAGIT)
@@ -3129,6 +3217,8 @@ index 0000000..e9d46f3
 +#include <libkern/crypto/sha2.h>
 +#include "sagit_smem.h"
 +#include "sagit_wifi.h"
++#include "sagit_glink.h"
++#include <vm/pmap.h>
 +
 +#if defined(SAGIT)
 +#define FW_BLOCK 4096u
@@ -3146,6 +3236,8 @@ index 0000000..e9d46f3
 +	uint8_t table[131072], used[8192], buf[FW_CHUNK], mdt[16384];
 +	const char *step;
 +	uint32_t index, reads;
++	uint8_t mba[230056];
++	bool mba_valid;
 +};
 +
 +static uint16_t
@@ -3211,7 +3303,7 @@ index 0000000..e9d46f3
 +		}
 +	}
 +	if (matches != 1) return ENOENT;
-+	printf("D364 wifi GPT lun=4 modem=%u blocks=%u crc=ok\n", FW_BASE, FW_BLOCKS);
++	printf("D365 wifi GPT lun=4 modem=%u blocks=%u crc=ok\n", FW_BASE, FW_BLOCKS);
 +	return 0;
 +}
 +
@@ -3265,7 +3357,7 @@ index 0000000..e9d46f3
 +	v->clusters = (sectors * sec - v->start) / v->unit;
 +	if (v->clusters < 4085 || v->clusters >= 65525 ||
 +	    (v->clusters + 2) * 2 > fatlen) return EINVAL;
-+	printf("D364 wifi FAT16 sec=%u unit=%u clusters=%u\n", sec, v->unit, v->clusters);
++	printf("D365 wifi FAT16 sec=%u unit=%u clusters=%u\n", sec, v->unit, v->clusters);
 +	err = fw_read(v, reserved * sec, v->table, fatlen);
 +	if (err) return err;
 +	err = fw_read(v, root, p, bytes);
@@ -3348,6 +3440,10 @@ index 0000000..e9d46f3
 +fw_header(void *arg, uint32_t off, const uint8_t *data, uint32_t n)
 +{
 +	struct fw_volume *v = arg;
++	if (!strcmp(v->step, "mba")) {
++		if (off > sizeof(v->mba) || n > sizeof(v->mba) - off) return ERANGE;
++		memcpy(v->mba + off, data, n);
++	}
 +	if (off >= sizeof(v->mdt)) return 0;
 +	if (n > sizeof(v->mdt) - off) n = sizeof(v->mdt) - off;
 +	memcpy(v->mdt + off, data, n);
@@ -3403,7 +3499,16 @@ index 0000000..e9d46f3
 +	}
 +	if (!files) return EINVAL;
 +	SHA256_Final(digest, &sha);
-+	printf("D364 wifi %s bytes=%u load=%u zero=%u data=%u sha256=%02x%02x%02x%02x%02x%02x%02x%02x\n",
++	if (!strcmp(v->step, "mba")) {
++		/* Only the stock sagit image is eligible for the boot trial.
++		 * PBL performs the actual authentication on the device. */
++		static const uint8_t stock[] = {
++			0x77,0xc8,0x0c,0x6a,0xfa,0x9d,0xed,0x72,0x90,0x8d,0xc5,0x54,0x6a,0x6e,0x30,0x42,
++			0xa8,0xa3,0x4a,0x50,0x8a,0xe4,0x5a,0xdb,0x5a,0x26,0xa1,0x45,0x5b,0x8c,0x4a,0xa3
++		};
++		v->mba_valid = f->length == sizeof(v->mba) && !memcmp(stock, digest, sizeof(stock));
++	}
++	printf("D365 wifi %s bytes=%u load=%u zero=%u data=%u sha256=%02x%02x%02x%02x%02x%02x%02x%02x\n",
 +	    v->step, f->length, files, zero, bytes, digest[0], digest[1], digest[2],
 +	    digest[3], digest[4], digest[5], digest[6], digest[7]);
 +	return 0;
@@ -3441,7 +3546,7 @@ index 0000000..e9d46f3
 +	}
 +	if (!boards) return ENOENT;
 +	SHA256_Final(digest, &sha);
-+	printf("D364 wifi BDF count=%u default=%u sha256=%02x%02x%02x%02x%02x%02x%02x%02x\n",
++	printf("D365 wifi BDF count=%u default=%u sha256=%02x%02x%02x%02x%02x%02x%02x%02x\n",
 +	    boards, (unsigned)(fw_find(v, "BDWLAN  BIN") != NULL), digest[0], digest[1],
 +	    digest[2], digest[3], digest[4], digest[5], digest[6], digest[7]);
 +	v->step = "pd";
@@ -3467,7 +3572,7 @@ index 0000000..e9d46f3
 +	const uint32_t limit = 0x200000 - 4096;
 +	const uint8_t *toc = base + limit;
 +	uint32_t count = fw32(toc + 8);
-+	printf("D364 wifi SMEM v=%u init=%u toc=%x count=%u\n",
++	printf("D365 wifi SMEM v=%u init=%u toc=%x count=%u\n",
 +	    fw32(base + 92) >> 16, fw32(base + 192), fw32(toc), count);
 +	if (fw32(base + 192) != 1 || fw32(toc) != 0x434f5424 ||
 +	    fw32(toc + 4) != 1 || count > (4096 - 32) / 48) return EINVAL;
@@ -3479,7 +3584,7 @@ index 0000000..e9d46f3
 +		if (!off || off > limit || n < 32 || n > limit - off) return ERANGE;
 +		const uint8_t *p = base + off;
 +		uint32_t a = fw32(p + 12), b = fw32(p + 16);
-+		printf("D364 wifi MPSS off=%x size=%x line=%u magic=%x free=%x/%x\n",
++		printf("D365 wifi MPSS off=%x size=%x line=%u magic=%x free=%x/%x\n",
 +		    off, n, fw32(e + 16), fw32(p), a, b);
 +		if (fw32(p) != 0x54525024 || fw32(p + 4) != hosts ||
 +		    fw32(p + 8) != n || a < 32 || a > b || b > n) return EINVAL;
@@ -3492,21 +3597,28 @@ index 0000000..e9d46f3
 +extern int hz;
 +extern kern_return_t thread_terminate(thread_t);
 +
++#include "sagit_mba.h"
++
 +static void
 +sagit_wifi_thread(__unused void *arg, __unused wait_result_t wr)
 +{
 +	static int channel;
 +	(void)tsleep(&channel, PZERO, "sagitwifi", 12 * hz);
-+	printf("D364 wifi begin WCN3990 read-only\n");
-+	int smem = fw_smem(sagit_smem_ram_ptr(0x86000000));
++	printf("D365 wifi begin WCN3990 MBA trial\n");
++	const uint8_t *base = sagit_smem_ram_ptr(0x86000000);
++	int smem = fw_smem(base);
 +	struct fw_volume *v = kalloc_data(sizeof(*v), Z_WAITOK | Z_ZERO);
 +	if (v) {
 +		int rc = fw_inventory(v);
-+		printf("D364 wifi end step=%s index=%u rc=%d smem=%d reads=%u\n",
++		printf("D365 wifi end step=%s index=%u rc=%d smem=%d reads=%u\n",
 +		    v->step, v->index, rc, smem, v->reads);
++		if (!rc && !smem) {
++			int result = mss_trial(v, base);
++			printf("D365 wifi trial step=%s rc=%d\n", v->step, result);
++		}
 +		kfree_data(v, sizeof(*v));
 +	} else {
-+		printf("D364 wifi alloc failed\n");
++		printf("D365 wifi alloc failed\n");
 +	}
 +	thread_terminate(current_thread());
 +}
@@ -3516,13 +3628,14 @@ index 0000000..e9d46f3
 +{
 +	int mode = 0;
 +	PE_parse_boot_argn("sagit_wifi", &mode, sizeof(mode));
-+	if (mode != 1) return;
++	static int started;
++	if (mode != 2 || __atomic_exchange_n(&started, 1, __ATOMIC_ACQ_REL)) return;
 +	thread_t thread;
 +	kern_return_t kr = kernel_thread_start(sagit_wifi_thread, NULL, &thread);
 +	if (kr == KERN_SUCCESS) {
 +		thread_deallocate(thread);
 +	} else {
-+		printf("D364 wifi thread kr=%d\n", (int)kr);
++		printf("D365 wifi thread kr=%d\n", (int)kr);
 +	}
 +}
 +#endif
@@ -3541,3 +3654,368 @@ index 0000000..5d199dc
 +void sagit_wifi_start(void);
 +#endif
 +#endif
+diff --git a/bsd/dev/sagit_mba.h b/bsd/dev/sagit_mba.h
+new file mode 100644
+index 0000000..d0ce865
+--- /dev/null
++++ b/bsd/dev/sagit_mba.h
+@@ -0,0 +1,359 @@
++/*
++ * Private to sagit_wifi.c. One stock MSM8998 PBL/MBA test. No MPSS boot,
++ * NV access, debug policy, RF setup or AP accesses to modem-owned pages.
++ * Register order and timing follow Xiaomi pil-msa.c / pil-q6v5.c (v62 1.2).
++ */
++#define MSS_MBA_PA  0x94500000u
++#define MSS_BYTES   0x100000u
++#define MSS_BIT31     0x80000000u
++#define MSS_RESET   0x79000u
++#define MSS_INFO    0x02000601u
++#define MSS_ASSIGN  0x02000c16u
++#define MSS_HOST    3u
++#define MSS_MODEM   15u
++
++/* The SCM request and all pointed-to descriptors fit one kernel page.
++ * Only SMC64 can name kernel memory in this board's high DRAM bank. */
++static uint64_t mss_args[512] __attribute__((aligned(4096)));
++
++#ifndef SAGIT_MBA_HOST_TEST
++extern ppnum_t pmap_find_phys(pmap_t, addr64_t);
++extern vm_offset_t ml_io_map_unmappable(vm_offset_t, vm_size_t, uint32_t);
++extern void ml_io_unmap(vm_offset_t, vm_size_t);
++extern void delay(int);
++
++static uint64_t
++mss_arg_pa(void)
++{
++	uintptr_t addr = (uintptr_t)mss_args;
++	ppnum_t pn = pmap_find_phys(kernel_pmap, (addr64_t)addr);
++	if (!pn) return 0;
++	return ((uint64_t)pn << PAGE_SHIFT) | (addr & PAGE_MASK);
++}
++
++static int
++mss_call(uint64_t fn, uint64_t info, uint64_t a, uint64_t b, uint64_t c,
++    uint64_t d, uint64_t *result)
++{
++	register uint64_t x0 __asm__("x0") = fn | 0x40000000u;
++	register uint64_t x1 __asm__("x1") = info;
++	register uint64_t x2 __asm__("x2") = a;
++	register uint64_t x3 __asm__("x3") = b;
++	register uint64_t x4 __asm__("x4") = c;
++	register uint64_t x5 __asm__("x5") = d;
++	register uint64_t x6 __asm__("x6") = 0;
++	/* SCM_INTERRUPTED resumes using the returned registers, including x6.
++	 * A busy or ambiguous call never authorizes a memory access. */
++	for (unsigned i = 0; i < 1024; i++) {
++		__asm__ volatile("dsb sy\n.inst 0xd4000003\nisb"
++		    : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3), "+r"(x4), "+r"(x5), "+r"(x6)
++		    : : "x7","x8","x9","x10","x11","x12","x13","x14","x15","x16","x17","cc","memory");
++		*result = x1;
++		if ((int32_t)x0 != 1) return (int32_t)x0;
++	}
++	return 1;
++}
++
++static void
++mss_flush(uintptr_t addr, uint32_t bytes)
++{
++	for (uintptr_t p = addr; p < addr + bytes; p += 64)
++		__asm__ volatile("dc civac, %0" :: "r"(p) : "memory");
++	__asm__ volatile("dsb sy" ::: "memory");
++}
++
++static uint32_t
++mss_read(uintptr_t base, unsigned off)
++{
++	uint32_t val = *(volatile uint32_t *)(base + off);
++	__asm__ volatile("dmb sy" ::: "memory");
++	return val;
++}
++
++static void
++mss_write(uintptr_t base, unsigned off, uint32_t val)
++{
++	*(volatile uint32_t *)(base + off) = val;
++	__asm__ volatile("dsb sy" ::: "memory");
++}
++#endif
++
++static int
++mss_assign_mba(uint64_t pa, unsigned from, unsigned to)
++{
++	if ((from != MSS_HOST && from != MSS_MODEM) ||
++	    (to != MSS_HOST && to != MSS_MODEM)) return EINVAL;
++	memset(mss_args, 0, sizeof(mss_args));
++	mss_args[0] = from;
++	mss_args[8] = MSS_MBA_PA;
++	mss_args[9] = MSS_BYTES;
++	mss_args[16] = to | ((uint64_t)(to == MSS_HOST ? 7 : 6) << 32);
++	mss_args[24] = 4;
++	mss_args[25] = pa + 128;
++	mss_args[26] = 24;
++	mss_flush((uintptr_t)mss_args, sizeof(mss_args));
++	uint64_t value = 0;
++	int rc = mss_call(MSS_ASSIGN, 0x1117, pa + 64, 16, pa, pa + 192, &value);
++	printf("D365 wifi assign %u->%u scm=%d status=%llx\n",
++	    from, to, rc, (unsigned long long)value);
++	return (rc || value) ? EACCES : 0;
++}
++
++static void
++mss_pause(void)
++{
++	static int event;
++	(void)tsleep(&event, PZERO, "sagitmba", hz / 2 + 1);
++}
++
++static void
++mss_mask(uintptr_t base, unsigned reg, uint32_t mask, uint32_t value)
++{
++	mss_write(base, reg, (mss_read(base, reg) & ~mask) | (value & mask));
++}
++
++static int
++mss_wait(uintptr_t base, unsigned reg, uint32_t mask, uint32_t want, unsigned us)
++{
++	for (unsigned i = 0; i < us; i++) {
++		uint32_t val = mss_read(base, reg);
++		if (val != ~0u && (val & mask) == want) return 0;
++		delay(1);
++	}
++	printf("D365 wifi timeout reg=%x value=%x mask=%x want=%x\n",
++	    reg, mss_read(base, reg), mask, want);
++	return ETIMEDOUT;
++}
++
++/* Each branch is restored only if we added its vote. Never change PLL rate. */
++struct mss_gate { unsigned enable, mask, status; };
++static const struct mss_gate mss_gates[] = {
++	{0x52004, 1u << 10, 0x38004}, /* boot ROM AHB */
++	{0x8a000, 1, 0x8a000},        /* MSS CFG AHB */
++	{0x4401c, 1, 0x4401c},        /* BIMC MSS Q6 */
++	{0x5200c, 4, 0},              /* GPLL0 output to MSS */
++	{0x8a03c, 1, 0x8a03c},        /* SNOC */
++	{0x8a004, 1, 0x8a004},        /* MNOC */
++};
++#define MSS_GATES (sizeof(mss_gates) / sizeof(mss_gates[0]))
++
++static int
++mss_gate_on(uintptr_t gcc, unsigned i, uint32_t *added)
++{
++	const struct mss_gate *g = &mss_gates[i];
++	uint32_t val = mss_read(gcc, g->enable);
++	if (val == ~0u) return EIO;
++	if (!(val & g->mask)) {
++		*added |= 1u << i;
++		mss_write(gcc, g->enable, val | g->mask);
++	}
++	delay(1);
++	int rc = mss_wait(gcc, g->enable, g->mask, g->mask, 200);
++	if (!rc && g->status) rc = mss_wait(gcc, g->status, MSS_BIT31, 0, 500);
++	printf("D365 wifi gate=%u reg=%x before=%x after=%x rc=%d\n", i,
++	    g->enable, val, mss_read(gcc, g->status ? g->status : g->enable), rc);
++	return rc;
++}
++
++static int
++mss_reset(uintptr_t gcc, unsigned value)
++{
++	mss_write(gcc, MSS_RESET, value);
++	delay(2);
++	return mss_wait(gcc, MSS_RESET, ~0u, value, 200);
++}
++
++static const unsigned mss_ports[] = {0x3000, 0x5000, 0x4000};
++
++static int
++mss_stop(uintptr_t gcc, uintptr_t axi)
++{
++	for (unsigned i = 0; i < 3; i++) {
++		unsigned p = mss_ports[i];
++		mss_write(axi, p, 1);
++		if (mss_wait(axi, p + 4, ~0u, 1, 25000) ||
++		    mss_wait(axi, p + 8, ~0u, 1, 25000)) return EBUSY;
++	}
++	if (mss_reset(gcc, 1)) return EIO;
++	for (unsigned i = 0; i < 3; i++) {
++		mss_write(axi, mss_ports[i], 0);
++		if (mss_read(axi, mss_ports[i])) return EIO;
++	}
++	return 0;
++}
++
++/* Sleeping status polls keep the CPUs available to SpringBoard and cache. */
++static uint32_t
++mss_status(uintptr_t rmb, unsigned reg, unsigned seconds, bool unlock)
++{
++	static int event;
++	for (int i = 0; i < hz * (int)seconds; i++) {
++		uint32_t s = mss_read(rmb, reg);
++		if (unlock ? (s == 6 || (int32_t)s < 0) : s != 0) return s;
++		(void)tsleep(&event, PZERO, "mssstat", 1);
++	}
++	return mss_read(rmb, reg);
++}
++
++static int
++mss_start(struct fw_volume *v, uintptr_t q, uintptr_t r, bool *running)
++{
++	v->step = "rmb";
++	printf("D365 wifi rmb initial reset=%x pbl=%x mba=%x\n",
++	    mss_read(q, 0x14), mss_read(r, 4), mss_read(r, 12));
++	if (mss_read(r, 4) || mss_read(r, 12) || mss_read(q, 0x14) == ~0u) return EBUSY;
++	mss_write(r, 0, MSS_MBA_PA);
++	mss_write(r, 0x14, 0);
++	mss_write(r, 0x18, 0);
++	if (mss_read(r, 0) != MSS_MBA_PA) return EIO;
++	mss_mask(q, 0x14, 7, 7);
++	v->step = "xo";
++	mss_mask(q, 0x38, 1, 1);
++	if (mss_wait(q, 0x38, MSS_BIT31, 0, 200)) return ETIMEDOUT;
++	v->step = "bhs";
++	mss_mask(q, 0x30, 1u << 24, 1u << 24);
++	delay(1);
++	if (mss_wait(q, 0xc4, 1, 1, 200)) return ETIMEDOUT;
++	mss_mask(q, 0x30, 1u << 25, 1u << 25);
++	mss_mask(q, 0x30, 1u << 22, 0);
++	mss_mask(q, 0x30, 3u << 18, 3u << 18);
++	for (int bit = 28; bit >= 0; bit--) {
++		mss_mask(q, 0x34, 1u << bit, 1u << bit);
++		(void)mss_read(q, 0x34);
++		delay(1);
++	}
++	mss_mask(q, 0x30, 1u << 21, 0);
++	mss_mask(q, 0x30, 1u << 20, 0);
++	printf("D365 wifi q6 power=%x mem=%x reset=%x\n",
++	    mss_read(q, 0x30), mss_read(q, 0x34), mss_read(q, 0x14));
++	v->step = "pbl";
++	*running = true;
++	mss_mask(q, 0x14, 3, 0);
++	mss_mask(q, 0x20, 2, 2);
++	uint32_t pbl = mss_status(r, 4, 2, false);
++	printf("D365 wifi pbl=%x\n", pbl);
++	if (pbl != 1) return pbl ? EACCES : ETIMEDOUT;
++	v->step = "mba-ready";
++	uint32_t status = mss_status(r, 12, 5, false);
++	printf("D365 wifi mba_status=%x\n", status);
++	if (status != 1 && status != 2) return status ? EACCES : ETIMEDOUT;
++	/* End this diagnostic before submitting MPSS metadata. Ask stock MBA
++	 * to unlock its region, then drain the three AXI ports and reset. */
++	v->step = "unlock";
++	mss_write(r, 8, 0xffffdeadu);
++	status = mss_status(r, 12, 2, true);
++	printf("D365 wifi unlock=%x\n", status);
++	return status == 6 ? 0 : EIO;
++}
++
++
++static int
++mss_trial(struct fw_volume *v, const uint8_t *base)
++{
++	v->step = "admission";
++	vm_offset_t phys = 0;
++	vm_size_t size = 0;
++	sagit_smem_physmap(&phys, &size);
++	uint64_t pa = mss_arg_pa();
++	printf("D365 wifi ram base=%llx size=%llx stock=%u\n",
++	    (unsigned long long)phys, (unsigned long long)size, (unsigned)v->mba_valid);
++	if (!v->mba_valid || phys < 0x100000000ULL || pa < phys || size < 4096 ||
++	    pa - phys > size - 4096 || (pa & 4095)) return ERANGE;
++	const uint8_t *part = base + 0xf3000;
++	if (fw32(base + 92) >> 16 != 11 || fw32(part) != 0x54525024 ||
++	    (fw32(part + 4) != 1 && fw32(part + 4) != 0x10000) ||
++	    fw32(part + 8) != 0x94000 || fw32(part + 12) != 32 ||
++	    fw32(part + 16) != 0x94000) return EBUSY;
++
++	/* All register windows are aligned for both 4K and 16K kernels. */
++	v->step = "map";
++	uintptr_t gcc = ml_io_map_unmappable(0x100000, 0xb0000, 7);
++	uintptr_t axi = ml_io_map_unmappable(0x1f60000, 0x8000, 7);
++	uintptr_t q = ml_io_map_unmappable(0x4080000, 0x4000, 7);
++	uintptr_t r = ml_io_map_unmappable(0x4180000, 0x4000, 7);
++	int rc = ENOMEM, cleanup = 0;
++	uint32_t added = 0;
++	bool running = false, owned = false;
++	if (!gcc || !axi || !q || !r) goto out;
++	v->step = "cold";
++	printf("D365 wifi checking GCC and AXI\n");
++	mss_pause();
++	uint32_t reset = mss_read(gcc, MSS_RESET), pll = mss_read(gcc, 0);
++	uint32_t ahb = mss_read(gcc, 0x8a000), snoc = mss_read(gcc, 0x8a03c);
++	printf("D365 wifi cold reset=%x pll=%x ahb=%x snoc=%x bimc=%x mnoc=%x\n",
++	    reset, pll, ahb, snoc, mss_read(gcc, 0x4401c), mss_read(gcc, 0x8a004));
++	rc = EBUSY;
++	if (reset > 1 || pll == ~0u || !(pll & MSS_BIT31) ||
++	    (ahb & (MSS_BIT31 | 1)) != MSS_BIT31 || (snoc & (MSS_BIT31 | 1)) != MSS_BIT31) goto out;
++	for (unsigned i = 0; i < 3; i++)
++		if (mss_read(axi, mss_ports[i])) goto out;
++
++	v->step = "scm";
++	uint64_t value = 0;
++	int status = mss_call(MSS_INFO | MSS_BIT31, 1, MSS_INFO | MSS_BIT31, 0, 0, 0, &value);
++	printf("D365 wifi scm64 rc=%d info=%llx\n", status, (unsigned long long)value);
++	rc = ENOTSUP;
++	if (status || value != 1) goto out;
++	status = mss_call(MSS_INFO, 1, MSS_ASSIGN, 0, 0, 0, &value);
++	printf("D365 wifi scm rc=%d assign=%llx\n", status, (unsigned long long)value);
++	if (status || value != 1) goto out;
++
++	v->step = "proxy";
++	if (sagit_glink_mss_proxy()) { rc = EIO; goto out; }
++	mss_pause();
++	v->step = "reset";
++	if (mss_read(gcc, MSS_RESET) != reset || mss_read(gcc, 0x8a000) != ahb ||
++	    mss_read(gcc, 0x8a03c) != snoc) { rc = EBUSY; goto out; }
++	if (!reset && (rc = mss_reset(gcc, 1))) goto out;
++	v->step = "rom";
++	if ((rc = mss_gate_on(gcc, 0, &added))) goto restore;
++	v->step = "host";
++	/* A carve-out in live.dtb is not an ownership grant. */
++	if ((rc = mss_assign_mba(pa, MSS_HOST, MSS_HOST))) goto restore;
++	v->step = "copy";
++	uintptr_t mba = ml_io_map_unmappable(MSS_MBA_PA, MSS_BYTES, 2);
++	if (!mba) { rc = ENOMEM; goto restore; }
++	memset((void *)mba, 0, MSS_BYTES);
++	memcpy((void *)mba, v->mba, sizeof(v->mba));
++	mss_flush(mba, MSS_BYTES);
++	rc = memcmp((void *)mba, v->mba, sizeof(v->mba)) ? EIO : 0;
++	mss_flush(mba, MSS_BYTES);
++	ml_io_unmap(mba, MSS_BYTES);
++	if (rc) goto restore;
++	v->step = "handoff";
++	if ((rc = mss_assign_mba(pa, MSS_HOST, MSS_MODEM))) goto restore;
++	owned = true;
++	v->step = "clocks";
++	if ((rc = mss_reset(gcc, 0))) goto stop;
++	for (unsigned i = 1; i < MSS_GATES; i++)
++		if ((rc = mss_gate_on(gcc, i, &added))) goto stop;
++	printf("D365 wifi clocks ready\n");
++	mss_pause();
++	rc = mss_start(v, q, r, &running);
++stop:
++	cleanup = running ? mss_stop(gcc, axi) : mss_reset(gcc, 1);
++	printf("D365 wifi stop rc=%d running=%u\n", cleanup, (unsigned)running);
++	/* On an uncertain AXI drain never revoke access, free or reuse the
++	 * carve-out. There is no second attempt before a full reboot. */
++	if (cleanup) { v->step = "stop"; rc = cleanup; goto out; }
++restore:
++	for (unsigned i = MSS_GATES; i-- > 0; ) {
++		if (!(added & (1u << i))) continue;
++		const struct mss_gate *g = &mss_gates[i];
++		mss_mask(gcc, g->enable, g->mask, 0);
++		if (mss_read(gcc, g->enable) & g->mask) cleanup = EIO;
++	}
++	if (owned && mss_assign_mba(pa, MSS_MODEM, MSS_HOST)) {
++		v->step = "reclaim"; rc = EACCES;
++	} else if (cleanup) {
++		v->step = "restore"; rc = cleanup;
++	} else if (!rc) {
++		v->step = "complete";
++	}
++out:
++	if (r) ml_io_unmap(r, 0x4000);
++	if (q) ml_io_unmap(q, 0x4000);
++	if (axi) ml_io_unmap(axi, 0x8000);
++	if (gcc) ml_io_unmap(gcc, 0xb0000);
++	return rc;
++}
