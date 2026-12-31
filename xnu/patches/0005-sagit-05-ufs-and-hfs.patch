@@ -1,6 +1,6 @@
 diff --git a/bsd/dev/sagit_glink.c b/bsd/dev/sagit_glink.c
 new file mode 100644
-index 0000000..a7e34fe
+index 0000000..c436505
 --- /dev/null
 +++ b/bsd/dev/sagit_glink.c
 @@ -0,0 +1,798 @@
@@ -554,7 +554,7 @@ index 0000000..a7e34fe
 +					if (m.cmd == GCMD_TX_DATA && m.param1 == remote_cid && !left)
 +						mss_ack(payload, ch);
 +					if (!req_acked)
-+						printf("D365 wifi rpm rx cid=%u cmd=%u bytes=%u left=%u type=%x len=%u\n",
++						printf("D366 wifi rpm rx cid=%u cmd=%u bytes=%u left=%u type=%x len=%u\n",
 +						    (unsigned)m.param1, (unsigned)m.cmd, ch, left,
 +						    ch >= 4 ? rpm_word(payload) : 0, ch >= 8 ? rpm_word(payload + 4) : 0);
 +				}
@@ -793,7 +793,7 @@ index 0000000..a7e34fe
 +		int rc = rpm_request(mss_pending, RPM_STATE_ACTIVE, votes[i].type,
 +		    votes[i].id, votes[i].key, votes[i].value);
 +		if (!rc && mss_error) rc = -3;
-+		printf("D365 wifi rpm id=%u value=%u rc=%d err=%x\n",
++		printf("D366 wifi rpm id=%u value=%u rc=%d err=%x\n",
 +		    mss_pending, votes[i].value, rc, mss_error);
 +		mss_pending = 0;
 +		if (rc) return rc;
@@ -3194,10 +3194,10 @@ index 0000000..46f20ab
 \ No newline at end of file
 diff --git a/bsd/dev/sagit_wifi.c b/bsd/dev/sagit_wifi.c
 new file mode 100644
-index 0000000..07a4257
+index 0000000..60df5a2
 --- /dev/null
 +++ b/bsd/dev/sagit_wifi.c
-@@ -0,0 +1,442 @@
+@@ -0,0 +1,460 @@
 +/*
 + * MSM8998 / WCN3990 firmware source. The sagit stock GPT puts NON-HLOS
 + * on LUN4, not in an A/B slot. No storage writes. Optional, bounded MBA test.
@@ -3237,7 +3237,7 @@ index 0000000..07a4257
 +	const char *step;
 +	uint32_t index, reads;
 +	uint8_t mba[230056];
-+	bool mba_valid;
++	bool mba_valid, mdt_valid, metadata;
 +};
 +
 +static uint16_t
@@ -3303,7 +3303,7 @@ index 0000000..07a4257
 +		}
 +	}
 +	if (matches != 1) return ENOENT;
-+	printf("D365 wifi GPT lun=4 modem=%u blocks=%u crc=ok\n", FW_BASE, FW_BLOCKS);
++	printf("D366 wifi GPT lun=4 modem=%u blocks=%u crc=ok\n", FW_BASE, FW_BLOCKS);
 +	return 0;
 +}
 +
@@ -3357,7 +3357,7 @@ index 0000000..07a4257
 +	v->clusters = (sectors * sec - v->start) / v->unit;
 +	if (v->clusters < 4085 || v->clusters >= 65525 ||
 +	    (v->clusters + 2) * 2 > fatlen) return EINVAL;
-+	printf("D365 wifi FAT16 sec=%u unit=%u clusters=%u\n", sec, v->unit, v->clusters);
++	printf("D366 wifi FAT16 sec=%u unit=%u clusters=%u\n", sec, v->unit, v->clusters);
 +	err = fw_read(v, reserved * sec, v->table, fatlen);
 +	if (err) return err;
 +	err = fw_read(v, root, p, bytes);
@@ -3462,6 +3462,20 @@ index 0000000..07a4257
 +	int rc = fw_stream(v, f, &sha, fw_header, v);
 +	if (rc) return rc;
 +	const uint8_t *p = v->mdt;
++	if (split) {
++		/* Keep the exact 8412 byte modem.mdt from this pass. The FAT
++		 * stream over split segments below never overwrites this buffer. */
++		static const uint8_t stock_mdt[] = {
++			0x93,0x1e,0x1b,0x0c,0xdd,0xf1,0x85,0x0b,0x6b,0xef,0xd1,0x30,0x0a,0xd9,0x1e,0xcb,
++			0x08,0xf1,0xaf,0x2c,0x87,0x3e,0x07,0x0f,0x8e,0xd8,0x4f,0x57,0xc2,0x43,0xfc,0xb0
++		};
++		SHA256_CTX mdt_sha;
++		uint8_t sum[32];
++		SHA256_Init(&mdt_sha);
++		SHA256_Update(&mdt_sha, p, f->length);
++		SHA256_Final(sum, &mdt_sha);
++		v->mdt_valid = f->length == 8412 && !memcmp(sum, stock_mdt, sizeof(sum));
++	}
 +	uint32_t ph = fw32(p + 28), count = fw16(p + 44);
 +	if (memcmp(p, "\177ELF\1\1\1", 7) || fw16(p + 18) != 164 ||
 +	    fw16(p + 42) != 32 || !count || count > 64 || ph < 52 ||
@@ -3508,7 +3522,7 @@ index 0000000..07a4257
 +		};
 +		v->mba_valid = f->length == sizeof(v->mba) && !memcmp(stock, digest, sizeof(stock));
 +	}
-+	printf("D365 wifi %s bytes=%u load=%u zero=%u data=%u sha256=%02x%02x%02x%02x%02x%02x%02x%02x\n",
++	printf("D366 wifi %s bytes=%u load=%u zero=%u data=%u sha256=%02x%02x%02x%02x%02x%02x%02x%02x\n",
 +	    v->step, f->length, files, zero, bytes, digest[0], digest[1], digest[2],
 +	    digest[3], digest[4], digest[5], digest[6], digest[7]);
 +	return 0;
@@ -3546,7 +3560,7 @@ index 0000000..07a4257
 +	}
 +	if (!boards) return ENOENT;
 +	SHA256_Final(digest, &sha);
-+	printf("D365 wifi BDF count=%u default=%u sha256=%02x%02x%02x%02x%02x%02x%02x%02x\n",
++	printf("D366 wifi BDF count=%u default=%u sha256=%02x%02x%02x%02x%02x%02x%02x%02x\n",
 +	    boards, (unsigned)(fw_find(v, "BDWLAN  BIN") != NULL), digest[0], digest[1],
 +	    digest[2], digest[3], digest[4], digest[5], digest[6], digest[7]);
 +	v->step = "pd";
@@ -3572,7 +3586,7 @@ index 0000000..07a4257
 +	const uint32_t limit = 0x200000 - 4096;
 +	const uint8_t *toc = base + limit;
 +	uint32_t count = fw32(toc + 8);
-+	printf("D365 wifi SMEM v=%u init=%u toc=%x count=%u\n",
++	printf("D366 wifi SMEM v=%u init=%u toc=%x count=%u\n",
 +	    fw32(base + 92) >> 16, fw32(base + 192), fw32(toc), count);
 +	if (fw32(base + 192) != 1 || fw32(toc) != 0x434f5424 ||
 +	    fw32(toc + 4) != 1 || count > (4096 - 32) / 48) return EINVAL;
@@ -3584,7 +3598,7 @@ index 0000000..07a4257
 +		if (!off || off > limit || n < 32 || n > limit - off) return ERANGE;
 +		const uint8_t *p = base + off;
 +		uint32_t a = fw32(p + 12), b = fw32(p + 16);
-+		printf("D365 wifi MPSS off=%x size=%x line=%u magic=%x free=%x/%x\n",
++		printf("D366 wifi MPSS off=%x size=%x line=%u magic=%x free=%x/%x\n",
 +		    off, n, fw32(e + 16), fw32(p), a, b);
 +		if (fw32(p) != 0x54525024 || fw32(p + 4) != hosts ||
 +		    fw32(p + 8) != n || a < 32 || a > b || b > n) return EINVAL;
@@ -3599,26 +3613,29 @@ index 0000000..07a4257
 +
 +#include "sagit_mba.h"
 +
++static int sagit_wifi_mode;
++
 +static void
 +sagit_wifi_thread(__unused void *arg, __unused wait_result_t wr)
 +{
 +	static int channel;
 +	(void)tsleep(&channel, PZERO, "sagitwifi", 12 * hz);
-+	printf("D365 wifi begin WCN3990 MBA trial\n");
++	printf("D366 wifi begin WCN3990 mode=%d\n", sagit_wifi_mode);
 +	const uint8_t *base = sagit_smem_ram_ptr(0x86000000);
 +	int smem = fw_smem(base);
 +	struct fw_volume *v = kalloc_data(sizeof(*v), Z_WAITOK | Z_ZERO);
 +	if (v) {
++		v->metadata = sagit_wifi_mode == 3;
 +		int rc = fw_inventory(v);
-+		printf("D365 wifi end step=%s index=%u rc=%d smem=%d reads=%u\n",
++		printf("D366 wifi end step=%s index=%u rc=%d smem=%d reads=%u\n",
 +		    v->step, v->index, rc, smem, v->reads);
 +		if (!rc && !smem) {
 +			int result = mss_trial(v, base);
-+			printf("D365 wifi trial step=%s rc=%d\n", v->step, result);
++			printf("D366 wifi trial step=%s rc=%d\n", v->step, result);
 +		}
 +		kfree_data(v, sizeof(*v));
 +	} else {
-+		printf("D365 wifi alloc failed\n");
++		printf("D366 wifi alloc failed\n");
 +	}
 +	thread_terminate(current_thread());
 +}
@@ -3629,13 +3646,14 @@ index 0000000..07a4257
 +	int mode = 0;
 +	PE_parse_boot_argn("sagit_wifi", &mode, sizeof(mode));
 +	static int started;
-+	if (mode != 2 || __atomic_exchange_n(&started, 1, __ATOMIC_ACQ_REL)) return;
++	if ((mode != 2 && mode != 3) || __atomic_exchange_n(&started, 1, __ATOMIC_ACQ_REL)) return;
++	sagit_wifi_mode = mode;
 +	thread_t thread;
 +	kern_return_t kr = kernel_thread_start(sagit_wifi_thread, NULL, &thread);
 +	if (kr == KERN_SUCCESS) {
 +		thread_deallocate(thread);
 +	} else {
-+		printf("D365 wifi thread kr=%d\n", (int)kr);
++		printf("D366 wifi thread kr=%d\n", (int)kr);
 +	}
 +}
 +#endif
@@ -3656,17 +3674,22 @@ index 0000000..5d199dc
 +#endif
 diff --git a/bsd/dev/sagit_mba.h b/bsd/dev/sagit_mba.h
 new file mode 100644
-index 0000000..d0ce865
+index 0000000..60c9345
 --- /dev/null
 +++ b/bsd/dev/sagit_mba.h
-@@ -0,0 +1,359 @@
+@@ -0,0 +1,439 @@
 +/*
-+ * Private to sagit_wifi.c. One stock MSM8998 PBL/MBA test. No MPSS boot,
++ * Private to sagit_wifi.c. Stock MSM8998 PBL/MBA and optional MDT test. No MPSS boot,
 + * NV access, debug policy, RF setup or AP accesses to modem-owned pages.
 + * Register order and timing follow Xiaomi pil-msa.c / pil-q6v5.c (v62 1.2).
 + */
 +#define MSS_MBA_PA  0x94500000u
 +#define MSS_BYTES   0x100000u
++/* The fixed 2 MiB pil_mba_region hosts the first 1 MiB MBA and a
++ * disjoint, 16K-aligned MDT allocation. No debug policy on this board. */
++#define MSS_MDT_PA  0x94600000u
++#define MSS_MDT_MAP 0x4000u
++#define MSS_MDT_LEN 8412u
 +#define MSS_BIT31     0x80000000u
 +#define MSS_RESET   0x79000u
 +#define MSS_INFO    0x02000601u
@@ -3741,14 +3764,14 @@ index 0000000..d0ce865
 +#endif
 +
 +static int
-+mss_assign_mba(uint64_t pa, unsigned from, unsigned to)
++mss_assign(uint64_t pa, unsigned from, unsigned to, bool mdt)
 +{
 +	if ((from != MSS_HOST && from != MSS_MODEM) ||
 +	    (to != MSS_HOST && to != MSS_MODEM)) return EINVAL;
 +	memset(mss_args, 0, sizeof(mss_args));
 +	mss_args[0] = from;
-+	mss_args[8] = MSS_MBA_PA;
-+	mss_args[9] = MSS_BYTES;
++	mss_args[8] = mdt ? MSS_MDT_PA : MSS_MBA_PA;
++	mss_args[9] = mdt ? MSS_MDT_MAP : MSS_BYTES;
 +	mss_args[16] = to | ((uint64_t)(to == MSS_HOST ? 7 : 6) << 32);
 +	mss_args[24] = 4;
 +	mss_args[25] = pa + 128;
@@ -3756,8 +3779,8 @@ index 0000000..d0ce865
 +	mss_flush((uintptr_t)mss_args, sizeof(mss_args));
 +	uint64_t value = 0;
 +	int rc = mss_call(MSS_ASSIGN, 0x1117, pa + 64, 16, pa, pa + 192, &value);
-+	printf("D365 wifi assign %u->%u scm=%d status=%llx\n",
-+	    from, to, rc, (unsigned long long)value);
++	printf("D366 wifi %sassign %u->%u scm=%d status=%llx\n",
++	    mdt ? "mdt-" : "", from, to, rc, (unsigned long long)value);
 +	return (rc || value) ? EACCES : 0;
 +}
 +
@@ -3782,7 +3805,7 @@ index 0000000..d0ce865
 +		if (val != ~0u && (val & mask) == want) return 0;
 +		delay(1);
 +	}
-+	printf("D365 wifi timeout reg=%x value=%x mask=%x want=%x\n",
++	printf("D366 wifi timeout reg=%x value=%x mask=%x want=%x\n",
 +	    reg, mss_read(base, reg), mask, want);
 +	return ETIMEDOUT;
 +}
@@ -3812,7 +3835,7 @@ index 0000000..d0ce865
 +	delay(1);
 +	int rc = mss_wait(gcc, g->enable, g->mask, g->mask, 200);
 +	if (!rc && g->status) rc = mss_wait(gcc, g->status, MSS_BIT31, 0, 500);
-+	printf("D365 wifi gate=%u reg=%x before=%x after=%x rc=%d\n", i,
++	printf("D366 wifi gate=%u reg=%x before=%x after=%x rc=%d\n", i,
 +	    g->enable, val, mss_read(gcc, g->status ? g->status : g->enable), rc);
 +	return rc;
 +}
@@ -3830,28 +3853,55 @@ index 0000000..d0ce865
 +static int
 +mss_stop(uintptr_t gcc, uintptr_t axi)
 +{
-+	for (unsigned i = 0; i < 3; i++) {
-+		unsigned p = mss_ports[i];
-+		mss_write(axi, p, 1);
-+		if (mss_wait(axi, p + 4, ~0u, 1, 25000) ||
-+		    mss_wait(axi, p + 8, ~0u, 1, 25000)) return EBUSY;
++	/* Some ports are already idle while MBA is the only code running.
++	 * Never demand a new ACK on those. Recheck after each drain pass in
++	 * case a previously idle interface acquired work. Hold new requests
++	 * until MSS_RESTART reads back asserted. */
++	unsigned requested = 0;
++	for (unsigned pass = 0; pass < 4; pass++) {
++		unsigned before = requested;
++		for (unsigned i = 0; i < 3; i++) {
++			unsigned p = mss_ports[i];
++			uint32_t idle = mss_read(axi, p + 8), ack = mss_read(axi, p + 4);
++			uint32_t req = mss_read(axi, p);
++			printf("D366 wifi axi port=%x pass=%u req=%x ack=%x idle=%x\n",
++			    p, pass, req, ack, idle);
++			if (idle > 1 || ack > 1 || req > 1) return EIO;
++			if (requested & (1u << i)) {
++				if (!req || !ack || !idle) return EBUSY;
++				continue;
++			}
++			if (req) return EBUSY;
++			if (idle) continue;
++			mss_write(axi, p, 1);
++			requested |= 1u << i;
++			if (mss_wait(axi, p + 4, ~0u, 1, 25000) ||
++			    mss_wait(axi, p + 8, ~0u, 1, 25000)) {
++				printf("D366 wifi drain port=%x req=%x ack=%x idle=%x\n",
++				    p, mss_read(axi,p), mss_read(axi,p+4), mss_read(axi,p+8));
++				return EBUSY;
++			}
++		}
++		if (before == requested) break;
++		if (pass == 3) return EBUSY;
 +	}
 +	if (mss_reset(gcc, 1)) return EIO;
 +	for (unsigned i = 0; i < 3; i++) {
-+		mss_write(axi, mss_ports[i], 0);
++		if (requested & (1u << i)) mss_write(axi, mss_ports[i], 0);
 +		if (mss_read(axi, mss_ports[i])) return EIO;
 +	}
++	printf("D366 wifi drain reset=1 requested=%x\n", requested);
 +	return 0;
 +}
 +
 +/* Sleeping status polls keep the CPUs available to SpringBoard and cache. */
 +static uint32_t
-+mss_status(uintptr_t rmb, unsigned reg, unsigned seconds, bool unlock)
++mss_status(uintptr_t rmb, unsigned reg, unsigned seconds, uint32_t expected)
 +{
 +	static int event;
 +	for (int i = 0; i < hz * (int)seconds; i++) {
 +		uint32_t s = mss_read(rmb, reg);
-+		if (unlock ? (s == 6 || (int32_t)s < 0) : s != 0) return s;
++		if (expected ? (s == expected || (int32_t)s < 0) : s != 0) return s;
 +		(void)tsleep(&event, PZERO, "mssstat", 1);
 +	}
 +	return mss_read(rmb, reg);
@@ -3861,7 +3911,7 @@ index 0000000..d0ce865
 +mss_start(struct fw_volume *v, uintptr_t q, uintptr_t r, bool *running)
 +{
 +	v->step = "rmb";
-+	printf("D365 wifi rmb initial reset=%x pbl=%x mba=%x\n",
++	printf("D366 wifi rmb initial reset=%x pbl=%x mba=%x\n",
 +	    mss_read(q, 0x14), mss_read(r, 4), mss_read(r, 12));
 +	if (mss_read(r, 4) || mss_read(r, 12) || mss_read(q, 0x14) == ~0u) return EBUSY;
 +	mss_write(r, 0, MSS_MBA_PA);
@@ -3886,28 +3936,70 @@ index 0000000..d0ce865
 +	}
 +	mss_mask(q, 0x30, 1u << 21, 0);
 +	mss_mask(q, 0x30, 1u << 20, 0);
-+	printf("D365 wifi q6 power=%x mem=%x reset=%x\n",
++	printf("D366 wifi q6 power=%x mem=%x reset=%x\n",
 +	    mss_read(q, 0x30), mss_read(q, 0x34), mss_read(q, 0x14));
 +	v->step = "pbl";
 +	*running = true;
 +	mss_mask(q, 0x14, 3, 0);
 +	mss_mask(q, 0x20, 2, 2);
-+	uint32_t pbl = mss_status(r, 4, 2, false);
-+	printf("D365 wifi pbl=%x\n", pbl);
++	uint32_t pbl = mss_status(r, 4, 2, 0);
++	printf("D366 wifi pbl=%x\n", pbl);
 +	if (pbl != 1) return pbl ? EACCES : ETIMEDOUT;
 +	v->step = "mba-ready";
-+	uint32_t status = mss_status(r, 12, 5, false);
-+	printf("D365 wifi mba_status=%x\n", status);
++	uint32_t status = mss_status(r, 12, 5, 0);
++	printf("D366 wifi mba_status=%x\n", status);
 +	if (status != 1 && status != 2) return status ? EACCES : ETIMEDOUT;
-+	/* End this diagnostic before submitting MPSS metadata. Ask stock MBA
-+	 * to unlock its region, then drain the three AXI ports and reset. */
-+	v->step = "unlock";
-+	mss_write(r, 8, 0xffffdeadu);
-+	status = mss_status(r, 12, 2, true);
-+	printf("D365 wifi unlock=%x\n", status);
-+	return status == 6 ? 0 : EIO;
++	return 0;
 +}
 +
++/* Follow pil_msa_auth_modem_mdt. Only expose the buffer after readback,
++ * cache maintenance and unmapping. Keep it reserved across errors until
++ * reset has been verified. An uncertain SCM call is never replayed. */
++static int
++mss_metadata(struct fw_volume *v, uint64_t pa, uintptr_t r, bool *held)
++{
++	v->step = "mdt-host";
++	int rc = mss_assign(pa, MSS_HOST, MSS_HOST, true);
++	if (rc) return rc;
++	v->step = "mdt-copy";
++	uintptr_t addr = ml_io_map_unmappable(MSS_MDT_PA, MSS_MDT_MAP, 2);
++	if (!addr) return ENOMEM;
++	memset((void *)addr, 0, MSS_MDT_MAP);
++	memcpy((void *)addr, v->mdt, MSS_MDT_LEN);
++	mss_flush(addr, MSS_MDT_MAP);
++	rc = memcmp((void *)addr, v->mdt, MSS_MDT_LEN) ? EIO : 0;
++	mss_flush(addr, MSS_MDT_MAP);
++	ml_io_unmap(addr, MSS_MDT_MAP);
++	if (rc) return rc;
++	v->step = "mdt-handoff";
++	rc = mss_assign(pa, MSS_HOST, MSS_MODEM, true);
++	if (rc) return rc;
++	*held = true;
++	v->step = "mdt-auth";
++	mss_write(r, 0x18, 0);
++	mss_write(r, 0x10, MSS_MDT_PA);
++	if (mss_read(r, 0x10) != MSS_MDT_PA || mss_read(r, 0x18)) return EIO;
++	printf("D366 wifi mdt submit pa=%x bytes=%u\n", MSS_MDT_PA, MSS_MDT_LEN);
++	mss_write(r, 8, 1);
++	uint32_t status = mss_status(r, 12, 10, 3);
++	printf("D366 wifi mdt_status=%x signed=%d\n", status, (int32_t)status);
++	if (status != 3) return (int32_t)status < 0 ? EACCES : ETIMEDOUT;
++
++	v->step = "mdt-reclaim";
++	/* MBA has finished consuming the metadata. Do not try the same
++	 * transfer twice if SCM reports an indeterminate result. */
++	rc = mss_assign(pa, MSS_MODEM, MSS_HOST, true);
++	*held = false;
++	if (rc) return rc;
++
++	/* Stop before CMD_LOAD_READY. Only notify an aborted segment load
++	 * after successful metadata authentication, never in MBA-only mode. */
++	v->step = "unlock";
++	mss_write(r, 8, 0xffffdeadu);
++	status = mss_status(r, 12, 2, 6);
++	printf("D366 wifi unlock=%x signed=%d\n", status, (int32_t)status);
++	return status == 6 ? 0 : EIO;
++}
 +
 +static int
 +mss_trial(struct fw_volume *v, const uint8_t *base)
@@ -3917,9 +4009,10 @@ index 0000000..d0ce865
 +	vm_size_t size = 0;
 +	sagit_smem_physmap(&phys, &size);
 +	uint64_t pa = mss_arg_pa();
-+	printf("D365 wifi ram base=%llx size=%llx stock=%u\n",
++	printf("D366 wifi ram base=%llx size=%llx stock=%u\n",
 +	    (unsigned long long)phys, (unsigned long long)size, (unsigned)v->mba_valid);
-+	if (!v->mba_valid || phys < 0x100000000ULL || pa < phys || size < 4096 ||
++	printf("D366 wifi mdt requested=%u stock=%u\n", (unsigned)v->metadata, (unsigned)v->mdt_valid);
++	if ((v->metadata && !v->mdt_valid) || !v->mba_valid || phys < 0x100000000ULL || pa < phys || size < 4096 ||
 +	    pa - phys > size - 4096 || (pa & 4095)) return ERANGE;
 +	const uint8_t *part = base + 0xf3000;
 +	if (fw32(base + 92) >> 16 != 11 || fw32(part) != 0x54525024 ||
@@ -3935,14 +4028,14 @@ index 0000000..d0ce865
 +	uintptr_t r = ml_io_map_unmappable(0x4180000, 0x4000, 7);
 +	int rc = ENOMEM, cleanup = 0;
 +	uint32_t added = 0;
-+	bool running = false, owned = false;
++	bool running = false, owned = false, mdt_held = false;
 +	if (!gcc || !axi || !q || !r) goto out;
 +	v->step = "cold";
-+	printf("D365 wifi checking GCC and AXI\n");
++	printf("D366 wifi checking GCC and AXI\n");
 +	mss_pause();
 +	uint32_t reset = mss_read(gcc, MSS_RESET), pll = mss_read(gcc, 0);
 +	uint32_t ahb = mss_read(gcc, 0x8a000), snoc = mss_read(gcc, 0x8a03c);
-+	printf("D365 wifi cold reset=%x pll=%x ahb=%x snoc=%x bimc=%x mnoc=%x\n",
++	printf("D366 wifi cold reset=%x pll=%x ahb=%x snoc=%x bimc=%x mnoc=%x\n",
 +	    reset, pll, ahb, snoc, mss_read(gcc, 0x4401c), mss_read(gcc, 0x8a004));
 +	rc = EBUSY;
 +	if (reset > 1 || pll == ~0u || !(pll & MSS_BIT31) ||
@@ -3953,11 +4046,11 @@ index 0000000..d0ce865
 +	v->step = "scm";
 +	uint64_t value = 0;
 +	int status = mss_call(MSS_INFO | MSS_BIT31, 1, MSS_INFO | MSS_BIT31, 0, 0, 0, &value);
-+	printf("D365 wifi scm64 rc=%d info=%llx\n", status, (unsigned long long)value);
++	printf("D366 wifi scm64 rc=%d info=%llx\n", status, (unsigned long long)value);
 +	rc = ENOTSUP;
 +	if (status || value != 1) goto out;
 +	status = mss_call(MSS_INFO, 1, MSS_ASSIGN, 0, 0, 0, &value);
-+	printf("D365 wifi scm rc=%d assign=%llx\n", status, (unsigned long long)value);
++	printf("D366 wifi scm rc=%d assign=%llx\n", status, (unsigned long long)value);
 +	if (status || value != 1) goto out;
 +
 +	v->step = "proxy";
@@ -3971,7 +4064,7 @@ index 0000000..d0ce865
 +	if ((rc = mss_gate_on(gcc, 0, &added))) goto restore;
 +	v->step = "host";
 +	/* A carve-out in live.dtb is not an ownership grant. */
-+	if ((rc = mss_assign_mba(pa, MSS_HOST, MSS_HOST))) goto restore;
++	if ((rc = mss_assign(pa, MSS_HOST, MSS_HOST, false))) goto restore;
 +	v->step = "copy";
 +	uintptr_t mba = ml_io_map_unmappable(MSS_MBA_PA, MSS_BYTES, 2);
 +	if (!mba) { rc = ENOMEM; goto restore; }
@@ -3983,18 +4076,20 @@ index 0000000..d0ce865
 +	ml_io_unmap(mba, MSS_BYTES);
 +	if (rc) goto restore;
 +	v->step = "handoff";
-+	if ((rc = mss_assign_mba(pa, MSS_HOST, MSS_MODEM))) goto restore;
++	if ((rc = mss_assign(pa, MSS_HOST, MSS_MODEM, false))) goto restore;
 +	owned = true;
 +	v->step = "clocks";
 +	if ((rc = mss_reset(gcc, 0))) goto stop;
 +	for (unsigned i = 1; i < MSS_GATES; i++)
 +		if ((rc = mss_gate_on(gcc, i, &added))) goto stop;
-+	printf("D365 wifi clocks ready\n");
++	printf("D366 wifi clocks ready\n");
 +	mss_pause();
 +	rc = mss_start(v, q, r, &running);
++	if (!rc && v->metadata) rc = mss_metadata(v, pa, r, &mdt_held);
 +stop:
++	printf("D366 wifi boot step=%s rc=%d\n", v->step, rc);
 +	cleanup = running ? mss_stop(gcc, axi) : mss_reset(gcc, 1);
-+	printf("D365 wifi stop rc=%d running=%u\n", cleanup, (unsigned)running);
++	printf("D366 wifi stop rc=%d running=%u\n", cleanup, (unsigned)running);
 +	/* On an uncertain AXI drain never revoke access, free or reuse the
 +	 * carve-out. There is no second attempt before a full reboot. */
 +	if (cleanup) { v->step = "stop"; rc = cleanup; goto out; }
@@ -4005,7 +4100,10 @@ index 0000000..d0ce865
 +		mss_mask(gcc, g->enable, g->mask, 0);
 +		if (mss_read(gcc, g->enable) & g->mask) cleanup = EIO;
 +	}
-+	if (owned && mss_assign_mba(pa, MSS_MODEM, MSS_HOST)) {
++	if (mdt_held && mss_assign(pa, MSS_MODEM, MSS_HOST, true)) {
++		v->step = "mdt-reclaim"; rc = EACCES;
++	}
++	if (owned && mss_assign(pa, MSS_MODEM, MSS_HOST, false)) {
 +		v->step = "reclaim"; rc = EACCES;
 +	} else if (cleanup) {
 +		v->step = "restore"; rc = cleanup;
