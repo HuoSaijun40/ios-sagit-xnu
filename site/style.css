@@ -19,12 +19,12 @@
 }
 
 * { box-sizing: border-box; }
-html { -webkit-text-size-adjust: 100%; }
+html { -webkit-text-size-adjust: 100%; scroll-padding-top: 72px; }
 body {
   margin: 0;
   background: var(--bg);
   color: var(--text);
-  font: 16px/1.65 Roboto, "Helvetica Neue", Arial, sans-serif;
+  font: 16px/1.65 system-ui, "PingFang SC", "Microsoft YaHei", sans-serif;
 }
 a { color: var(--accent); text-decoration: none; }
 a:hover { text-decoration: underline; }
@@ -65,7 +65,7 @@ a:hover { text-decoration: underline; }
 
 /* content */
 main { margin-left: 256px; padding: 88px 32px 48px; }
-.page { max-width: 860px; margin: 0 auto; }
+.page { overflow-wrap: anywhere; max-width: 860px; margin: 0 auto; }
 h1 { font-size: 34px; font-weight: 400; line-height: 1.2; margin: 0 0 8px; }
 .lead { color: var(--text-2); font-size: 18px; margin: 0 0 32px; }
 h2 { font-size: 24px; font-weight: 400; margin: 40px 0 12px; }
@@ -80,7 +80,7 @@ strong { font-weight: 500; color: #fff; }
 }
 .card > :last-child { margin-bottom: 0; }
 .card h3:first-child, .card h2:first-child { margin-top: 0; }
-.grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 16px; margin-bottom: 16px; }
+.grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(240px, 100%), 1fr)); gap: 16px; margin-bottom: 16px; }
 .grid .card { margin: 0; }
 a.card { display: block; color: var(--text); transition: box-shadow .2s; }
 a.card:hover { text-decoration: none; box-shadow: var(--shadow-4); }
@@ -144,6 +144,7 @@ footer { margin-top: 56px; padding-top: 16px; border-top: 1px solid var(--divide
 @media (max-width: 600px) {
   table, tbody, tr, td { display: block; width: 100%; }
   tr:first-child { display: none; }
+  td:first-child { color: var(--accent); font-weight: 500; }
   tr { border-bottom: 1px solid var(--divider); padding: 8px 0; }
   tr:last-child { border-bottom: 0; }
   td { border: 0; padding: 4px 16px; }

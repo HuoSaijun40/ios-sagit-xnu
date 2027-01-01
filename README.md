@@ -1,211 +1,50 @@
-# ios-sagit-xnu
+# 小米 6 上的 iOS 16.5
 
-**Apple's iOS 16 kernel on a Xiaomi Mi 6.**
+`ios-sagit-xnu` 将 Apple 开源的 XNU 内核移植到小米 6（`sagit`，骁龙 835 / MSM8998），搭配 iPhone X 的 iOS 16.5 用户空间运行。
 
-This project ports Apple's open-source XNU kernel (`xnu-8796.141.3`, the iOS 16
-generation) to the Xiaomi Mi 6 (`sagit`, Qualcomm MSM8998 / Snapdragon 835),
-with the goal of running the **iPhone X userland** on top of it.
+**alpha · 383r**　[内核提交](https://github.com/HuoSaijun40/ios-sagit-xnu/commit/6bff0fbe) · [构建记录](https://github.com/HuoSaijun40/ios-sagit-xnu/actions/runs/53159358424) · [切换到 main](https://github.com/HuoSaijun40/ios-sagit-xnu/tree/main)
 
-As of **2026-12-14** the kernel boots, brings up its own UFS driver, parses the
-Android GPT and publishes the disk as IOKit media. The iOS root filesystem is an
-APFS container inside the existing `userdata` partition; the container is
-written and detected, but `apfs` does not attach to it yet, so **no iOS userland
-runs so far**.
+四颗小核已跑通。配合桌面测试镜像，SpringBoard 可以进入主屏，应用内上滑能回到桌面，电源键可以锁屏、关背光和唤醒。
 
-> Experimental bring-up, not a usable phone OS. It installs into `userdata` and
-> so **erases Android's user data**. Bootloaders, recovery, modem, persist and
-> their calibration data are never touched.
+Wi-Fi 还不能扫描或联网。382r 的两个客户端都收到了 `FW_READY`。383r 开始向 WCN3990 发送配置和工作模式请求，目前只通过编译和离线验证。
 
-## What works
+> **先备份。** 写入系统镜像会覆盖 `userdata` 中的 Android 用户数据。临时启动也可能写入 `cache` 和系统数据卷。请使用备用机，避免登录个人账号或存放敏感数据。
 
-| Area | State |
-| --- | --- |
-| Boot | Stock Xiaomi bootloader → `fastboot boot` of our shim → XNU. Nothing is written to the boot partitions |
-| Console | Kernel framebuffer console; panics are drawn to the panel and also kept in the panic string |
-| CPU | SMP bring-up in progress (`cpus=2` in the current image) |
-| Memory | The clean upper DDR bank only: `0x100000000` + `0xbd8c0000`, 2.962 GiB |
-| Storage | Own UFS host driver, **4 KiB native blocks**, MBR + GPT parsed, 18 partition media published (`IOMedia` / `IOGUIDPartitionScheme`) |
-| APFS | 6.9 GiB container built from the iOS 16.5 (20F66) `FileSystem` DMG, written at the start of `userdata`, recognised by its `NXSB` magic |
-| iOS userland | Not yet — `apfs` never attaches to the container media (see below) |
+## 实机进度
 
-## What does not work (yet)
+| 模块 | 当前分支 |
+|---|---|
+| 处理器 | 四颗小核，逐核记录中断 |
+| 存储 | UFS 使用 4 KiB 逻辑块，APFS 根卷位于 userdata，启动日志写入 cache |
+| 显示 | 1080 × 1920，桌面接管后停止显示调试文字，日志继续写入 cache |
+| 输入与电源 | 触摸、应用内上滑返回桌面、电源键、息屏和背光控制已实测 |
+| Wi-Fi | 可传输固件并收到就绪通知，尚无可用网卡 |
 
-- **The APFS root does not mount.** The container media is published with the
-  correct `Content Hint`, but the `apfs` kext's personality never claims it.
-  See `NOTES.md` for what has been ruled out.
-- **No Wi-Fi, Bluetooth, cellular, audio, camera, sensors, GPS or SEP.**
-- **No GPU.** Bring-up is CPU-only.
-- **Nothing above the kernel runs**: no `launchd`, no `backboardd`, no SpringBoard.
+桌面测试使用单独准备的用户数据，已将设置向导标记为完成。正常走向导时，选择「不传输 App 与数据」后仍可能持续转圈。
 
-## How it boots
+本项目没有提供可日用的蜂窝通信、蓝牙、相机、音频或 GPU 加速。部分系统安全服务使用了兼容实现，不能按原装 iPhone 的安全能力使用。
 
-```
-ABL (stock Xiaomi bootloader, unlocked)
-  -> fastboot boot shim-boot-4k-vNNN.img        (temporary; nothing is flashed)
-     -> shim: own MMU setup, reads the live FDT, loads the payload
-        -> XNU Mach-O + generated Apple Device Tree (ADT) + boot-args
-           -> XNU -> UFS driver (4 KiB LBA) -> GPT -> partition media
-              -> APFS container in userdata -> apfs -> launchd  (this step is the open one)
-```
+## 从哪里开始
 
-The kernel image is a 21,078,016-byte Android boot image whose kernel segment is
-gzip (`1f 8b`) at offset 0, the same shape as the stock one, so ABL accepts it.
+- **编译内核**　[XNU 构建说明](xnu/README.md) 列出构建参数、产物校验方法和 11 份补丁的分工。
+- **排查启动问题**　[移植记录](NOTES.md) 说明这个版本的测试条件和日志判据。[存储与日志](docs/STORAGE.md) 介绍 APFS 卷、分区识别和 `SAGITLOG` 格式。
+- **阅读源码**　[shim](shim/) 负责引导，[tools](tools/) 提供设备树和载荷工具，[xnu/patches](xnu/patches/) 保存内核改动。[中文站点](site/) 可以在本地浏览。
 
-## How to build it
+仓库不分发 Apple 固件、系统分区或可直接刷入的整机镜像。GitHub Actions 输出的是内核。启动还需要匹配的 kernelcache、Apple 设备树（ADT）、引导程序和已经准备好的 APFS 系统。
 
-You need a Mi 6 (`sagit`) with an **unlocked bootloader**, plus a GitHub account
-for the kernel build (public repos get free macOS minutes).
+## 临时启动已有镜像
 
-### 1. Build the kernel
-
-`.github/workflows/xnu.yml` fetches `xnu-8796.141.3` with
-[blacktop/darwin-xnu-build](https://github.com/blacktop/darwin-xnu-build) on a
-macOS 13.5 runner, applies `xnu/patches/` in order, and stages the pinned
-open-source libpthread, HFS and BearSSL sources it needs.
+仅适用于已解锁、已准备对应系统分区的小米 6。先确认 fastboot 只列出目标设备，再在镜像目录执行第二条命令。
 
 ```sh
-gh workflow run xnu.yml -R YOU/ios-sagit-xnu
-gh run download RUN_ID -R YOU/ios-sagit-xnu -n xnu-kernel -D xnu/out
+fastboot devices
+fastboot boot shim-boot-4k-v383r-rmtfs.img
 ```
 
-`pgrep`-free local checks: `tools/xnu-cc.py` replays single compile commands
-from a previous CI log, which catches most mistakes without spending a CI run.
+本次 Wi-Fi 测试使用带 `-rmtfs` 后缀的镜像。进入桌面约 60 秒后再重启并提取本次日志。普通 383r 只用于 MDT 认证与回收。
 
-### 2. Build the iOS root (APFS)
+## 来源与许可
 
-The container is built on Linux from the iPhone X iOS 16.5 (20F66) IPSW with the
-patched `apfs-image` tool (`go-apfs-v2` v0.18.0 plus six patches, `apfsprogs`
-plus one):
+本仓库沿用 [ios-sweet](https://github.com/dipa-studio/ios-sweet) 的部分引导和移植工作，参考小米公开的 [Android 内核源码](https://github.com/MiCode/Xiaomi_Kernel_OpenSource)、[ios-topaz](https://github.com/MakrSas/ios-topaz) 的无线驱动。相关开源项目包括 Apple 的 XNU、IOStorageFamily、IOHIDFamily、libpthread 和 HFS，以及 [BearSSL](https://bearssl.org/)、[darwin-xnu-build](https://github.com/blacktop/darwin-xnu-build)、[ipsw](https://github.com/blacktop/ipsw)、[go-apfs-v2](https://github.com/deploymenttheory/go-apfs-v2) 和 [apfsprogs](https://github.com/linux-apfs/apfsprogs)。
 
-```sh
-ipsw extract --dmg fs -o fs/ iPhone10,3,iPhone10,6_16.5_20F66_Restore.ipsw
-apfs-image -source fs/*/096-04088-077.dmg -output ios.apfs -data-free-mib 2048
-```
-
-The result is 7,416,578,048 bytes with these identities, which the boot-args and
-`fstab` have to agree with:
-
-| Item | UUID |
-| --- | --- |
-| Container | `260DC3BB-2020-4D69-B43A-EC8BD1ED6F70` |
-| System volume (`/`) | `23520FCD-1166-4006-8FB5-CCBF273A27FB` |
-| Data volume (`/private/var`) | `82F64DA2-12E8-4FD9-8525-42D11D24F044` |
-
-### 3. Flash the root and boot
-
-```sh
-fastboot flash userdata ios.apfs     # 6.9 GiB; erases Android user data
-fastboot boot shim-boot-4k-vNNN.img
-```
-
-The current image's boot-args:
-
-```
-debug=0xc serial=3 cpus=2 keepsyms=1 -noprogress wdt=-1
-rd=uuid boot-uuid=23520FCD-1166-4006-8FB5-CCBF273A27FB
-sagit_touch=1 ignition_force_dylib_root=livefs launchd_unsecure_cache=1
-sagitrootfs=apfs
-```
-
-| Boot-arg | Effect |
-| --- | --- |
-| `rd=uuid boot-uuid=…` | Root by APFS volume UUID, instead of a device name |
-| `sagitrootfs=apfs` | Ask for the APFS root rather than HFS |
-| `cpus=2` | Core count; `cpus=1` is the safe fallback |
-| `sagit_touch=1` | One-shot I2C touch probe; every path ends in `panic()`, by design |
-| `sagit_sm=N` | Storage diagnostics: run IOKit matching on 1 = whole-disk media, 2 = APFS media, 3 = the whole tree (see `NOTES.md`) |
-
-### 4. Read the result
-
-There is no serial port on this board. The panic string is the channel: the
-storage stack reports itself as a single `[ST …]` line inside the `SAGIT FS[6]`
-panic, e.g.
-
-```
-[ST start=1 dev=1 drv=1 sch=1 blk=4096 mbr=aa55 g4k=20494645
- pt0=0fc63daf pt1=… pt2=… pg=5 tl=2 ec=128 es=128
- p2=1 am=10680 mt=6 mw=6 ac=0 hc=0 sm=0 sc=0 media=22 depth=4]
-```
-
-One photo of that screen is the whole test report.
-
-## Storage in one page
-
-- The UFS LUN reports **4096-byte logical blocks**, so the MBR and the GPT
-  header sit at 4096, not 512; the partition entries at 8192.
-- The disk is still the stock Android GPT: 18 partitions, the first one of type
-  `0FC63DAF-8483-4772-8E79-3D69D8477DE4` (Linux filesystem data). There is no
-  `ios-apfs` partition and no GPT modification — the APFS container simply sits
-  at the start of `userdata`.
-- APFS is recognised by its own magic (`NXSB` at offset 32 of the partition)
-  rather than by GPT type, so an unmodified partition table is enough.
-- The container media is published with
-  `Content Hint = 7C3457EF-0000-11AA-AA11-00306543ECAC`, the property
-  `com.apple.filesystems.apfs` matches on.
-
-Details and the open problem: [`NOTES.md`](NOTES.md), [`docs/STORAGE.md`](docs/STORAGE.md).
-
-## Repository layout
-
-| Path | What |
-| --- | --- |
-| `shim/` | Bare-metal boot shim (C + asm) packed as an Android boot image |
-| `xnu/patches/` | The XNU patch series, applied in order by CI |
-| `.github/workflows/xnu.yml` | Kernel CI build |
-| `tools/mkadt.py`, `mkadt_sagit.py` | Generate the Apple Device Tree from the live `sagit` FDT |
-| `tools/mkpayload.py` | Packs kernel + ADT + boot-args into the shim payload |
-| `tools/unpack_bootv2.py` | Inspects an Android boot image |
-| `tools/adt.py`, `remotezip.py`, `sparsediff.py` | Helpers |
-| `docs/STORAGE.md` | The UFS → GPT → APFS path and how it is diagnosed |
-| `NOTES.md` | Engineering log: what is proven, what is ruled out, what is next |
-
-Not in git: partition backups, live device trees, recovery images, Apple
-firmware and root images, and generated build trees.
-
-## Kernel patches
-
-| # | What |
-| --- | --- |
-| 0001 | Build and board configuration, `SAGIT` machine config |
-| 0002 | Early boot and VM |
-| 0003 | CPU and scheduler |
-| 0004 | Crypto and PRNG |
-| 0005 | UFS host driver and filesystems |
-| 0006 | Touch and power |
-| 0007 | IOKit services: IOStorageFamily in-kernel, storage diagnostics |
-| 0008 | Code signing and key store |
-| 0009 | VFS and mounts |
-| 0010 | Process handling and diagnostics |
-| 0011 | libpthread and network |
-
-## Key hardware facts
-
-Measured from the live FDT that ABL hands to the kernel, not from the DTBs in
-the boot image (those are MTP reference boards; `grep sagit` finds nothing).
-
-- RAM: 6 GiB installed. Only the upper bank goes to XNU —
-  `0x100000000` + `0xbd8c0000` = 2.962 GiB — because the lower 3 GiB contains
-  265 MiB of Qualcomm carve-outs that are still live (modem, ADSP, splash).
-- Framebuffer: `0x9d400000`, 36 MiB (`splash_region`; the node is *named*
-  `@9d600000` but `reg` wins).
-- Panel: JDI FHD incell `qcom,mdss_dsi_jdi_fhd_r63452_cmd`, DSI **command** mode,
-  single DSI, `config2` timings, 1080×1920, 60 fps.
-- Touch: Synaptics DSX at I²C `0x20` on `i2c@c179000`, IRQ GPIO 125, reset GPIO
-  89, `vdd` = PM8998 L6.
-- GICv3: GICD `0x17a00000`, GICR `0x17b00000`, ITS `0x17a20000`; virtual timer
-  PPI 3 → INTID 19.
-- UFS: host `0x01da4000` (0x2500, IRQ 265), PHY `0x01da7000`.
-- DSI0 controller `0x0c994000`; USB3 `0x0a800000` (dwc3).
-- CPUs: Aff0 0–3 = A53, Aff0 0x100–0x103 = A73.
-- Bootloader state: `verifiedbootstate=orange` (unlocked).
-
-## Credits
-
-Built on Apple's open-source releases (xnu, IOStorageFamily, IOHIDFamily,
-libpthread, hfs), [BearSSL](https://bearssl.org),
-[blacktop/darwin-xnu-build](https://github.com/blacktop/darwin-xnu-build),
-[ipsw](https://github.com/blacktop/ipsw),
-[go-apfs-v2](https://github.com/deploymenttheory/go-apfs-v2) and
-[apfsprogs](https://github.com/linux-apfs/apfsprogs), and Qualcomm/Xiaomi's
-published kernel sources for the hardware details. iOS itself is Apple's and is
-not distributed here.
+仓库许可见 [LICENSE](LICENSE)。各上游组件保留原有版权声明和许可。iOS 归 Apple 所有，本项目与 Apple 无隶属关系。
