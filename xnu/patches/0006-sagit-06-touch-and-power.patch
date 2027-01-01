@@ -4126,10 +4126,10 @@ index 0000000..9360502
 +#endif /* _BSD_DEV_SAGIT_PMIC_H_ */
 diff --git a/bsd/dev/sagit_smem.c b/bsd/dev/sagit_smem.c
 new file mode 100644
-index 0000000..b16dd23
+index 0000000..6bbf312
 --- /dev/null
 +++ b/bsd/dev/sagit_smem.c
-@@ -0,0 +1,266 @@
+@@ -0,0 +1,243 @@
 +/*
 + * SAGIT: probe whether SMEM is usable from this kernel.
 + *
@@ -4181,11 +4181,10 @@ index 0000000..b16dd23
 +extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 +extern vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size,
 +    uint32_t flags);
-+/* osfmk/arm/memory_types.h: coherent/normal cache attributes. Using the
-+ * default (cacheable) attribute is what lets us read DRAM that the bootloader
-+ * wrote: ml_io_map()'s VM_WIMG_IO maps DRAM as Device (pmap.c:5649) and reads
-+ * come back as zero. */
-+#define SAGIT_WIMG_DEFAULT 0x2u     /* VM_WIMG_DEFAULT = VM_MEM_COHERENT */
++/* osfmk/arm/memory_types.h and arm64/proc_reg.h. */
++#define SAGIT_WIMG_DEFAULT 0x2u
++#define SAGIT_WIMG_WCOMB   0x6u     /* MAIR 0x44, Normal non-cacheable */
++#define SAGIT_SMEM_BASE    0x86000000ULL
 +/* osfmk/arm64/arm_vm_init.c: the physmap window phystokv() accepts. */
 +extern vm_offset_t gPhysBase;
 +extern vm_size_t real_phys_size;
@@ -4204,11 +4203,9 @@ index 0000000..b16dd23
 + *  - ml_io_map() on DRAM is mapped as Device memory by pmap.c, so reads of
 + *    shared memory come back as 0 (v90).
 + *
-+ * So translate only inside the window. Outside it, map with the DEFAULT
-+ * (coherent, cacheable) attribute rather than VM_WIMG_IO: pmap.c:5649
-+ * downgrades VM_WIMG_IO on DRAM to a Device mapping, which is why v90/v94
-+ * read zeros from an initialised SMEM. VM_MEM_COHERENT gives a normal
-+ * cached alias and lets the bootloader's writes become visible.
++ * Use one memory type for every mapping of SMEM. AP and MPSS update
++ * adjacent words of item 478. Cleaning a cached AP copy of that line
++ * could overwrite a peer index. Keep RPM message RAM cacheable.
 + */
 +#define SMEM_PROBE_WINDOW       0x200000u
 +
@@ -4220,7 +4217,7 @@ index 0000000..b16dd23
 +		return phystokv(pa);
 +	}
 +	return (void *)ml_io_map_unmappable(pa, SMEM_PROBE_WINDOW,
-+	    SAGIT_WIMG_DEFAULT);
++	    pa == SAGIT_SMEM_BASE ? SAGIT_WIMG_WCOMB : SAGIT_WIMG_DEFAULT);
 +}
 +
 +/*
@@ -4243,7 +4240,6 @@ index 0000000..b16dd23
 +}
 +
 +/* /soc/qcom,smem@86000000 in live.dtb */
-+#define SAGIT_SMEM_BASE         0x86000000ULL
 +#define SAGIT_SMEM_SIZE         0x200000ULL
 +/* /soc/rpm-memory@0x778000, compatible qcom,rpm-code-ram */
 +#define SAGIT_RPM_MSG_BASE      0x778000ULL
@@ -4285,26 +4281,7 @@ index 0000000..b16dd23
 +	}
 +	memset(rep, 0, sizeof(*rep));
 +
-+	/*
-+	 * SMEM lives in ordinary DRAM, so it must be read through the physmap --
-+	 * NOT through ml_io_map().
-+	 *
-+	 * v90 mapped it with ml_io_map and read magic = 0x0 from a region that is
-+	 * definitely initialised. osfmk/arm/pmap/pmap.c explains why:
-+	 *
-+	 *     case VM_WIMG_IO:
-+	 *         // Map DRAM addresses with VM_WIMG_IO as Device-GRE instead of
-+	 *         // Device-nGnRnE. ...
-+	 *         if (is_dram_addr(pa)) {
-+	 *             pte = ARM_PTE_ATTRINDX(CACHE_ATTRINDX_POSTED_COMBINED_REORDERED);
-+	 *
-+	 * i.e. asking for IO attributes on DRAM gives posted/combined Device
-+	 * memory, whose reads are not coherent with normal cached memory -- the
-+	 * shared-memory table another core wrote is invisible that way.
-+	 *
-+	 * phystokv() returns the cached physmap alias, which is what normal RAM
-+	 * (and everything the bootloader wrote there) needs.
-+	 */
++	/* Same Normal mapping as the later MPSS transport. */
 +	smem = (volatile uint32_t *)sagit_smem_ram_ptr(SAGIT_SMEM_BASE);
 +	if (smem == NULL) {
 +		rep->map_rc = ENOMEM;
