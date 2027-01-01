@@ -1,6 +1,6 @@
 diff --git a/bsd/dev/sagit_glink.c b/bsd/dev/sagit_glink.c
 new file mode 100644
-index 0000000..92a69eb
+index 0000000..398cd16
 --- /dev/null
 +++ b/bsd/dev/sagit_glink.c
 @@ -0,0 +1,801 @@
@@ -554,7 +554,7 @@ index 0000000..92a69eb
 +					if (m.cmd == GCMD_TX_DATA && m.param1 == remote_cid && !left)
 +						mss_ack(payload, ch);
 +					if (!req_acked)
-+						printf("D383 wifi rpm rx cid=%u cmd=%u bytes=%u left=%u type=%x len=%u\n",
++						printf("D384 wifi rpm rx cid=%u cmd=%u bytes=%u left=%u type=%x len=%u\n",
 +						    (unsigned)m.param1, (unsigned)m.cmd, ch, left,
 +						    ch >= 4 ? rpm_word(payload) : 0, ch >= 8 ? rpm_word(payload + 4) : 0);
 +				}
@@ -796,7 +796,7 @@ index 0000000..92a69eb
 +		int rc = rpm_request(mss_pending, RPM_STATE_ACTIVE, votes[j].type,
 +		    votes[j].id, votes[j].key, votes[j].value);
 +		if (!rc && mss_error) rc = -3;
-+		printf("D383 wifi rpm id=%u value=%u rc=%d err=%x\n",
++		printf("D384 wifi rpm id=%u value=%u rc=%d err=%x\n",
 +		    mss_pending, votes[j].value, rc, mss_error);
 +		mss_pending = 0;
 +		if (rc) return rc;
@@ -3229,10 +3229,10 @@ index 0000000..46f20ab
 \ No newline at end of file
 diff --git a/bsd/dev/sagit_wifi.c b/bsd/dev/sagit_wifi.c
 new file mode 100644
-index 0000000..6823e9f
+index 0000000..da477b5
 --- /dev/null
 +++ b/bsd/dev/sagit_wifi.c
-@@ -0,0 +1,667 @@
+@@ -0,0 +1,739 @@
 +/*
 + * MSM8998 / WCN3990 firmware source. The sagit stock GPT puts NON-HLOS
 + * on LUN4, not in an A/B slot. No storage writes. Modes 2-4 stop at MBA/MDT. Mode 5 loads stock MPSS.
@@ -3384,7 +3384,7 @@ index 0000000..6823e9f
 +	v->step = "rfs-gpt";
 +	for (unsigned lun = 4; lun <= 5; lun++) {
 +		int rc = fw_rfs_gpt(lun, v->buf);
-+		printf("D383 wifi rfs gpt lun=%u rc=%d\n", lun, rc);
++		printf("D384 wifi rfs gpt lun=%u rc=%d\n", lun, rc);
 +		if (rc) return rc;
 +	}
 +	v->step = "rfs-copy";
@@ -3399,7 +3399,7 @@ index 0000000..6823e9f
 +			if (rc) return rc;
 +			off += blocks;
 +		}
-+		printf("D383 wifi rfs snapshot part=%u blocks=%u\n", i + 1, part->blocks);
++		printf("D384 wifi rfs snapshot part=%u blocks=%u\n", i + 1, part->blocks);
 +	}
 +	fs->loaded = true;
 +	return 0;
@@ -3437,7 +3437,7 @@ index 0000000..6823e9f
 +		}
 +	}
 +	if (matches != 1) return ENOENT;
-+	printf("D383 wifi GPT lun=4 modem=%u blocks=%u crc=ok\n", FW_BASE, FW_BLOCKS);
++	printf("D384 wifi GPT lun=4 modem=%u blocks=%u crc=ok\n", FW_BASE, FW_BLOCKS);
 +	return 0;
 +}
 +
@@ -3491,7 +3491,7 @@ index 0000000..6823e9f
 +	v->clusters = (sectors * sec - v->start) / v->unit;
 +	if (v->clusters < 4085 || v->clusters >= 65525 ||
 +	    (v->clusters + 2) * 2 > fatlen) return EINVAL;
-+	printf("D383 wifi FAT16 sec=%u unit=%u clusters=%u\n", sec, v->unit, v->clusters);
++	printf("D384 wifi FAT16 sec=%u unit=%u clusters=%u\n", sec, v->unit, v->clusters);
 +	err = fw_read(v, reserved * sec, v->table, fatlen);
 +	if (err) return err;
 +	err = fw_read(v, root, p, bytes);
@@ -3666,7 +3666,7 @@ index 0000000..6823e9f
 +		    top == 0x94000000 && files == 25 && zero == 3 && memory == 116626913 &&
 +		    bytes == 56315658 && gaps == 813599;
 +		v->matched = match;
-+		printf("D383 wifi plan segments=%u memory=%u zero=%u gaps=%u stock=%u\n",
++		printf("D384 wifi plan segments=%u memory=%u zero=%u gaps=%u stock=%u\n",
 +		    files + zero, memory, memory - bytes, gaps, (unsigned)match);
 +	}
 +	if (!strcmp(v->step, "mba")) {
@@ -3685,7 +3685,7 @@ index 0000000..6823e9f
 +		};
 +		v->wlan_ok = f->length == FW_WLAN && !memcmp(digest, image, sizeof(image));
 +	}
-+	printf("D383 wifi %s bytes=%u load=%u zero=%u data=%u sha256=%02x%02x%02x%02x%02x%02x%02x%02x\n",
++	printf("D384 wifi %s bytes=%u load=%u zero=%u data=%u sha256=%02x%02x%02x%02x%02x%02x%02x%02x\n",
 +	    v->step, f->length, files, zero, bytes, digest[0], digest[1], digest[2],
 +	    digest[3], digest[4], digest[5], digest[6], digest[7]);
 +	return 0;
@@ -3747,7 +3747,7 @@ index 0000000..6823e9f
 +	}
 +	if (!boards) return ENOENT;
 +	SHA256_Final(digest, &sha);
-+	printf("D383 wifi BDF count=%u default=%u sha256=%02x%02x%02x%02x%02x%02x%02x%02x\n",
++	printf("D384 wifi BDF count=%u default=%u sha256=%02x%02x%02x%02x%02x%02x%02x%02x\n",
 +	    boards, (unsigned)(fw_find(v, "BDWLAN  BIN") != NULL), digest[0], digest[1],
 +	    digest[2], digest[3], digest[4], digest[5], digest[6], digest[7]);
 +	v->step = "pd";
@@ -3779,7 +3779,7 @@ index 0000000..6823e9f
 +	const uint32_t limit = 0x200000 - 4096;
 +	const uint8_t *toc = base + limit;
 +	uint32_t count = fw32(toc + 8);
-+	printf("D383 wifi SMEM v=%u init=%u toc=%x count=%u\n",
++	printf("D384 wifi SMEM v=%u init=%u toc=%x count=%u\n",
 +	    fw32(base + 92) >> 16, fw32(base + 192), fw32(toc), count);
 +	if (fw32(base + 192) != 1 || fw32(toc) != 0x434f5424 ||
 +	    fw32(toc + 4) != 1 || count > (4096 - 32) / 48) return EINVAL;
@@ -3791,7 +3791,7 @@ index 0000000..6823e9f
 +		if (!off || off > limit || n < 32 || n > limit - off) return ERANGE;
 +		const uint8_t *p = base + off;
 +		uint32_t a = fw32(p + 12), b = fw32(p + 16);
-+		printf("D383 wifi MPSS off=%x size=%x line=%u magic=%x free=%x/%x\n",
++		printf("D384 wifi MPSS off=%x size=%x line=%u magic=%x free=%x/%x\n",
 +		    off, n, fw32(e + 16), fw32(p), a, b);
 +		if (fw32(p) != 0x54525024 || fw32(p + 4) != hosts ||
 +		    fw32(p + 8) != n || a < 32 || a > b || b > n) return EINVAL;
@@ -3814,6 +3814,76 @@ index 0000000..6823e9f
 +
 +#include "sagit_mba.h"
 +
++/* WCN3990 on sagit only. Stock adrastea_ce_targetdef uses offsets
++ * 0x240000 and 0x241000 from ICNSS. Inspect only CE rows with a
++ * nonempty host ring in the stock mission table. No DMA or IRQ setup. */
++extern void sagit_log_checkpoint(unsigned);
++
++static bool
++sagit_ce_peer(const uint8_t *part)
++{
++	struct mss_peer peer;
++	return !mss_peer_read(part, &peer) && peer.ready && (peer.state & 3u) == 2 &&
++	    peer.fifo == MPSS_BLOCK && peer.tx_head == peer.tail && peer.rx_tail == peer.head;
++}
++
++static void
++sagit_ce_snapshot(const struct fw_volume *v, const uint8_t *part)
++{
++	const struct mss_host *h = (const struct mss_host *)(const void *)(v->buf + MSS_SLOT * MSS_SLOTS);
++	if (!v->full || !v->matched || !v->wlan_ok || !v->bdf_ok || !mss_msa_valid(v->rfs) ||
++	    h->phase != MSS_W_MISSION || !h->cfg_ack || !h->cal_ack || !(h->ready_clients & 1u) ||
++	    !h->cnss || !h->msa_ready || !h->fw_ready || !h->store || !h->on_wire ||
++	    !h->confirmed || !h->identity || !h->full_ack || h->assigned != 2 ||
++	    h->busy || h->count || h->waiting || h->large || !h->sent || h->sent != h->acks) {
++		printf("D384 wifi ce skip gate\n");
++		return;
++	}
++
++	static const uint8_t ids[] = {0, 1, 2, 3, 4, 5, 9, 10, 11};
++	static int event;
++	const unsigned base = 0x18800000u + 0x240000u;
++	const unsigned span = 12u * 0x1000u;
++	printf("D384 wifi ce start base=%x span=%x mask=e3f\n", base, span);
++	/* Try to preserve the completed control exchange before the first bus read. */
++	sagit_log_checkpoint(7);
++	(void)tsleep(&event, PZERO, "sagitce", hz / 10 + 2);
++	unsigned seen = 0, nonzero = 0, rings = 0;
++	int rc = 0;
++	uintptr_t map = ml_io_map_unmappable(base, span, 7);
++	if (!map) {
++		rc = ENOMEM;
++		goto done;
++	}
++	for (unsigned i = 0; i < sizeof(ids); i++) {
++		unsigned id = ids[i], bit = 1u << id;
++		if (!sagit_ce_peer(part)) {
++			rc = EBUSY;
++			break;
++		}
++		uintptr_t page = map + id * 0x1000u;
++		uint32_t ctrl, src, dst, sri, dri;
++		if ((ctrl = mss_read(page, 0x18)) == ~0u ||
++		    (src = mss_read(page, 0x08)) == ~0u ||
++		    (dst = mss_read(page, 0x14)) == ~0u ||
++		    (sri = mss_read(page, 0x44)) == ~0u ||
++		    (dri = mss_read(page, 0x48)) == ~0u) {
++			rc = EIO;
++			break;
++		}
++		printf("D384 wifi ce id=%u ctrl=%x src=%x dst=%x sri=%x dri=%x\n",
++		    id, ctrl, src, dst, sri, dri);
++		seen |= bit;
++		if (src || dst) rings |= bit;
++		if (ctrl || src || dst || sri || dri) nonzero |= bit;
++	}
++	ml_io_unmap(map, span);
++done:
++	/* A completed read does not establish that a ring is usable. */
++	printf("D384 wifi ce done seen=%x nonzero=%x rings=%x rc=%d\n", seen, nonzero, rings, rc);
++}
++
++
 +static int sagit_wifi_mode;
 +
 +static void
@@ -3821,7 +3891,7 @@ index 0000000..6823e9f
 +{
 +	static int channel;
 +	(void)tsleep(&channel, PZERO, "sagitwifi", 12 * hz);
-+	printf("D383 wifi begin WCN3990 mode=%d\n", sagit_wifi_mode);
++	printf("D384 wifi begin WCN3990 mode=%d\n", sagit_wifi_mode);
 +	uint8_t *base = sagit_smem_ram_ptr(0x86000000);
 +	int smem = fw_smem(base);
 +	struct fw_volume *v = kalloc_data(sizeof(*v), Z_WAITOK | Z_ZERO);
@@ -3832,20 +3902,20 @@ index 0000000..6823e9f
 +		/* The QRTR loop only sees RAM snapshots. */
 +		if (v->full) v->wlan = kalloc_data(FW_WLAN, Z_WAITOK);
 +		int rc = fw_inventory(v);
-+		printf("D383 wifi end step=%s index=%u rc=%d smem=%d reads=%u\n",
++		printf("D384 wifi end step=%s index=%u rc=%d smem=%d reads=%u\n",
 +		    v->step, v->index, rc, smem, v->reads);
 +		if (!rc && !smem) {
 +			struct rfs_state fs = {0};
-+			uint32_t addr = 0;
++			uint32_t addr = 0, probe = 0;
 +			int result = 0;
 +			if (v->full && PE_parse_boot_argn("sagit_rfs", &addr, sizeof(addr))) {
 +				v->step = "rfs-window";
 +				v->rfs = &fs;
-+				uint32_t probe = 0;
-+				fs.probe = PE_parse_boot_argn("sagit_wlfw", &probe, sizeof(probe)) && probe == 6;
++				fs.probe = PE_parse_boot_argn("sagit_wlfw", &probe, sizeof(probe)) &&
++				    (probe == 6 || probe == 7);
 +				result = (v->matched && v->pd_ok && v->wlan_ok && v->mba_valid) ?
 +				    rfs_window(&fs, addr) : EINVAL;
-+				printf("D383 wifi rfs window rc=%d\n", result);
++				printf("D384 wifi rfs window rc=%d\n", result);
 +				if (!result) {
 +					for (unsigned i = 0; i < RFS_COUNT; i++) {
 +						fs.copy[i] = kalloc_data(rfs_volumes[i].blocks * FW_BLOCK, Z_WAITOK);
@@ -3859,6 +3929,8 @@ index 0000000..6823e9f
 +				}
 +			}
 +			if (!result) result = mss_trial(v, base);
++			if (!result && probe == 7 && !strcmp(v->step, "wlfw-mission"))
++				sagit_ce_snapshot(v, base + 0xf3000);
 +			if (fs.temp) {
 +				memset(fs.temp, 0, sizeof(*fs.temp));
 +				__asm__ volatile("" ::: "memory");
@@ -3872,12 +3944,12 @@ index 0000000..6823e9f
 +				__asm__ volatile("" ::: "memory");
 +				kfree_data(fs.copy[i], bytes);
 +			}
-+			printf("D383 wifi trial step=%s rc=%d\n", v->step, result);
++			printf("D384 wifi trial step=%s rc=%d\n", v->step, result);
 +		}
 +		if (v->wlan) kfree_data(v->wlan, FW_WLAN);
 +		kfree_data(v, sizeof(*v));
 +	} else {
-+		printf("D383 wifi alloc failed\n");
++		printf("D384 wifi alloc failed\n");
 +	}
 +	thread_terminate(current_thread());
 +}
@@ -3895,7 +3967,7 @@ index 0000000..6823e9f
 +	if (kr == KERN_SUCCESS) {
 +		thread_deallocate(thread);
 +	} else {
-+		printf("D383 wifi thread kr=%d\n", (int)kr);
++		printf("D384 wifi thread kr=%d\n", (int)kr);
 +	}
 +}
 +#endif
@@ -3917,7 +3989,7 @@ index 0000000..b8135b2
 +#endif
 diff --git a/bsd/dev/sagit_mba.h b/bsd/dev/sagit_mba.h
 new file mode 100644
-index 0000000..c4f7844
+index 0000000..36a1872
 --- /dev/null
 +++ b/bsd/dev/sagit_mba.h
 @@ -0,0 +1,610 @@
@@ -4022,7 +4094,7 @@ index 0000000..c4f7844
 +	mss_flush((uintptr_t)mss_args, sizeof(mss_args));
 +	uint64_t value = 0;
 +	int rc = mss_call(MSS_ASSIGN, 0x1117, pa + 64, 16, pa, pa + 192, &value);
-+	printf("D383 wifi %sassign %u->%u scm=%d status=%llx\n",
++	printf("D384 wifi %sassign %u->%u scm=%d status=%llx\n",
 +	    mdt ? "mdt-" : "", from, to, rc, (unsigned long long)value);
 +	return (rc || value) ? EACCES : 0;
 +}
@@ -4048,7 +4120,7 @@ index 0000000..c4f7844
 +		if (val != ~0u && (val & mask) == want) return 0;
 +		delay(1);
 +	}
-+	printf("D383 wifi timeout reg=%x value=%x mask=%x want=%x\n",
++	printf("D384 wifi timeout reg=%x value=%x mask=%x want=%x\n",
 +	    reg, mss_read(base, reg), mask, want);
 +	return ETIMEDOUT;
 +}
@@ -4081,7 +4153,7 @@ index 0000000..c4f7844
 +		if (mss_branch_ok(mss_read(gcc, reg))) return 0;
 +		delay(1);
 +	}
-+	printf("D383 wifi cbcr timeout reg=%x value=%x\n", reg, mss_read(gcc, reg));
++	printf("D384 wifi cbcr timeout reg=%x value=%x\n", reg, mss_read(gcc, reg));
 +	return ETIMEDOUT;
 +}
 +
@@ -4105,7 +4177,7 @@ index 0000000..c4f7844
 +	uint32_t last = mss_read(gcc, MSS_RESET);
 +	bool gated = (phase == MSS_CLK_HELD || phase == MSS_CLK_STARTING) && (now >> 28) == 8;
 +	if (!rc && (last != expected || !(now & 1) || (!gated && !mss_branch_ok(now)))) rc = EIO;
-+	printf("D383 wifi gcc stage=%s q6bimc=%x->%x bimcq6=%x rc=%d expected_reset=%u reset=%x->%x\n",
++	printf("D384 wifi gcc stage=%s q6bimc=%x->%x bimcq6=%x rc=%d expected_reset=%u reset=%x->%x\n",
 +	    stage, x, now, mss_read(gcc, 0x4401c), rc, expected, reset, last);
 +	return rc;
 +}
@@ -4123,7 +4195,7 @@ index 0000000..c4f7844
 +	delay(1);
 +	int rc = mss_wait(gcc, g->enable, g->mask, g->mask, 200);
 +	if (!rc && g->status) rc = mss_branch_wait(gcc, g->status);
-+	printf("D383 wifi gate=%u reg=%x before=%x after=%x rc=%d\n", i,
++	printf("D384 wifi gate=%u reg=%x before=%x after=%x rc=%d\n", i,
 +	    g->enable, val, mss_read(gcc, g->status ? g->status : g->enable), rc);
 +	return rc;
 +}
@@ -4159,7 +4231,7 @@ index 0000000..c4f7844
 +		bool invalid = req != (unsigned)halted || ack > 1 || idle > 1 || (halted && !ack);
 +		bool expired = ms >= limit || i >= hz * 2;
 +		if (invalid || idle || expired || ms >= next) {
-+			printf("D383 wifi wait port=%x phase=%s ms=%llu req=%x ack=%x idle=%x\n",
++			printf("D384 wifi wait port=%x phase=%s ms=%llu req=%x ack=%x idle=%x\n",
 +			    port, phase == 2 ? "latched" : halted ? "halt" : "free", (unsigned long long)ms, req, ack, idle);
 +			next = ms < 25 ? 25 : ms < 100 ? 100 : ms < 500 ? 500 : 1000;
 +		}
@@ -4184,7 +4256,7 @@ index 0000000..c4f7844
 +			unsigned p = mss_ports[i];
 +			uint32_t idle = mss_read(axi, p + 8), ack = mss_read(axi, p + 4);
 +			uint32_t req = mss_read(axi, p);
-+			printf("D383 wifi axi port=%x pass=%u req=%x ack=%x idle=%x\n",
++			printf("D384 wifi axi port=%x pass=%u req=%x ack=%x idle=%x\n",
 +			    p, pass, req, ack, idle);
 +			if (idle > 1 || ack > 1 || req > 1) return EIO;
 +			if (requested & (1u << i)) {
@@ -4197,7 +4269,7 @@ index 0000000..c4f7844
 +			requested |= 1u << i;
 +			if (mss_wait(axi, p + 4, ~0u, 1, 25000) ||
 +			    mss_observe(axi, p, true)) {
-+				printf("D383 wifi drain port=%x req=%x ack=%x idle=%x\n",
++				printf("D384 wifi drain port=%x req=%x ack=%x idle=%x\n",
 +				    p, mss_read(axi,p), mss_read(axi,p+4), mss_read(axi,p+8));
 +				return EBUSY;
 +			}
@@ -4210,7 +4282,7 @@ index 0000000..c4f7844
 +		if (requested & (1u << i)) mss_write(axi, mss_ports[i], 0);
 +		if (mss_read(axi, mss_ports[i])) return EIO;
 +	}
-+	printf("D383 wifi drain reset=1 requested=%x\n", requested);
++	printf("D384 wifi drain reset=1 requested=%x\n", requested);
 +	return 0;
 +}
 +
@@ -4225,14 +4297,14 @@ index 0000000..c4f7844
 +		unsigned p = mss_ports[i];
 +		uint32_t req = mss_read(axi, p), ack = mss_read(axi, p + 4);
 +		uint32_t idle = mss_read(axi, p + 8);
-+		printf("D383 wifi axi port=%x pass=0 req=%x ack=%x idle=%x\n", p, req, ack, idle);
++		printf("D384 wifi axi port=%x pass=0 req=%x ack=%x idle=%x\n", p, req, ack, idle);
 +		if (req || ack || idle > 1) return EBUSY;
 +		mss_write(axi, p, 1);
 +		int rc = mss_wait(axi, p + 4, ~0u, 1, 25000);
 +		req = mss_read(axi, p);
 +		ack = mss_read(axi, p + 4);
 +		idle = mss_read(axi, p + 8);
-+		printf("D383 wifi pulse port=%x req=%x ack=%x idle=%x rc=%d\n", p, req, ack, idle, rc);
++		printf("D384 wifi pulse port=%x req=%x ack=%x idle=%x rc=%d\n", p, req, ack, idle, rc);
 +		if (req != 1 || ack > 1 || idle > 1) return EIO;
 +		if (!rc && ack) acked |= 1u << i;
 +		mss_write(axi, p, 0);
@@ -4243,17 +4315,17 @@ index 0000000..c4f7844
 +		unsigned p = mss_ports[i];
 +		if (mss_read(axi, p)) return EIO;
 +		if ((acked & (1u << i)) && !mss_observe(axi, p, 2)) drained |= 1u << i;
-+		printf("D383 wifi latched port=%x req=%x ack=%x idle=%x\n", p,
++		printf("D384 wifi latched port=%x req=%x ack=%x idle=%x\n", p,
 +		    mss_read(axi, p), mss_read(axi, p + 4), mss_read(axi, p + 8));
 +	}
-+	printf("D383 wifi pulse-result acked=%x drained=%x\n", acked, drained);
++	printf("D384 wifi pulse-result acked=%x drained=%x\n", acked, drained);
 +	if (acked != 7 || drained != 7 || mss_clock(gcc, "reset", MSS_CLK_LIVE, false)) return EBUSY;
 +	for (unsigned i = 0; i < 3; i++) {
 +		unsigned p = mss_ports[i];
 +		if (mss_read(axi, p) || mss_read(axi, p + 8) != 1) return EBUSY;
 +	}
 +	if (mss_reset(gcc, 1)) return EIO;
-+	printf("D383 wifi drain reset=1 requested=7\n");
++	printf("D384 wifi drain reset=1 requested=7\n");
 +	return 0;
 +}
 +
@@ -4274,7 +4346,7 @@ index 0000000..c4f7844
 +mss_start(struct fw_volume *v, uintptr_t q, uintptr_t r, bool *running)
 +{
 +	v->step = "rmb";
-+	printf("D383 wifi rmb initial reset=%x pbl=%x mba=%x\n",
++	printf("D384 wifi rmb initial reset=%x pbl=%x mba=%x\n",
 +	    mss_read(q, 0x14), mss_read(r, 4), mss_read(r, 12));
 +	if (mss_read(r, 4) || mss_read(r, 12) || mss_read(q, 0x14) == ~0u) return EBUSY;
 +	mss_write(r, 0, MSS_MBA_PA);
@@ -4299,18 +4371,18 @@ index 0000000..c4f7844
 +	}
 +	mss_mask(q, 0x30, 1u << 21, 0);
 +	mss_mask(q, 0x30, 1u << 20, 0);
-+	printf("D383 wifi q6 power=%x mem=%x reset=%x\n",
++	printf("D384 wifi q6 power=%x mem=%x reset=%x\n",
 +	    mss_read(q, 0x30), mss_read(q, 0x34), mss_read(q, 0x14));
 +	v->step = "pbl";
 +	*running = true;
 +	mss_mask(q, 0x14, 3, 0);
 +	mss_mask(q, 0x20, 2, 2);
 +	uint32_t pbl = mss_status(r, 4, 2, 0);
-+	printf("D383 wifi pbl=%x\n", pbl);
++	printf("D384 wifi pbl=%x\n", pbl);
 +	if (pbl != 1) return pbl ? EACCES : ETIMEDOUT;
 +	v->step = "mba-ready";
 +	uint32_t status = mss_status(r, 12, 5, 0);
-+	printf("D383 wifi mba_status=%x\n", status);
++	printf("D384 wifi mba_status=%x\n", status);
 +	if (status != 1 && status != 2) return status ? EACCES : ETIMEDOUT;
 +	return 0;
 +}
@@ -4345,10 +4417,10 @@ index 0000000..c4f7844
 +	mss_write(r, 0x18, 0);
 +	mss_write(r, 0x10, MSS_MDT_PA);
 +	if (mss_read(r, 0x10) != MSS_MDT_PA || mss_read(r, 0x18)) return EIO;
-+	printf("D383 wifi mdt submit pa=%x bytes=%u\n", MSS_MDT_PA, MSS_MDT_LEN);
++	printf("D384 wifi mdt submit pa=%x bytes=%u\n", MSS_MDT_PA, MSS_MDT_LEN);
 +	mss_write(r, 8, 1);
 +	uint32_t status = mss_status(r, 12, 10, 3);
-+	printf("D383 wifi mdt_status=%x signed=%d\n", status, (int32_t)status);
++	printf("D384 wifi mdt_status=%x signed=%d\n", status, (int32_t)status);
 +	if (status != 3) return (int32_t)status < 0 ? EACCES : ETIMEDOUT;
 +
 +	uint32_t auth_idle = mss_read(axi, 0x5008);
@@ -4363,7 +4435,7 @@ index 0000000..c4f7844
 +	/* This trial ends before CMD_LOAD_READY. Do not signal a failed
 +	 * segment load. Drain and reset with the same checks as MBA-only. */
 +	uint32_t reclaim_idle = mss_read(axi, 0x5008);
-+	printf("D383 wifi mdt idle5000 ready=%x auth=%x reclaim=%x\n",
++	printf("D384 wifi mdt idle5000 ready=%x auth=%x reclaim=%x\n",
 +	    ready_idle, auth_idle, reclaim_idle);
 +	if (v->full) return 0;
 +	if (reclaim_idle == 0) {
@@ -4372,7 +4444,7 @@ index 0000000..c4f7844
 +		if (rc) return rc;
 +	}
 +	status = mss_read(r, 12);
-+	printf("D383 wifi prehalt immediate=%u status=%x\n", 0u, status);
++	printf("D384 wifi prehalt immediate=%u status=%x\n", 0u, status);
 +	if (status != 3) {
 +		v->step = "mdt-state";
 +		return EIO;
@@ -4391,9 +4463,9 @@ index 0000000..c4f7844
 +	vm_size_t size = 0;
 +	sagit_smem_physmap(&phys, &size);
 +	uint64_t pa = mss_arg_pa();
-+	printf("D383 wifi ram base=%llx size=%llx stock=%u\n",
++	printf("D384 wifi ram base=%llx size=%llx stock=%u\n",
 +	    (unsigned long long)phys, (unsigned long long)size, (unsigned)v->mba_valid);
-+	printf("D383 wifi mdt requested=%u stock=%u\n", (unsigned)v->metadata, (unsigned)v->mdt_valid);
++	printf("D384 wifi mdt requested=%u stock=%u\n", (unsigned)v->metadata, (unsigned)v->mdt_valid);
 +	if ((v->full && (!v->metadata || !v->matched)) || (v->metadata && !v->mdt_valid) || !v->mba_valid || phys < 0x100000000ULL || pa < phys || size < 4096 ||
 +	    pa - phys > size - 4096 || (pa & 4095)) return ERANGE;
 +	const uint8_t *part = base + 0xf3000;
@@ -4413,11 +4485,11 @@ index 0000000..c4f7844
 +	bool running = false, owned = false, mdt_held = false;
 +	if (!gcc || !axi || !q || !r) goto out;
 +	v->step = "cold";
-+	printf("D383 wifi checking GCC and AXI\n");
++	printf("D384 wifi checking GCC and AXI\n");
 +	mss_pause();
 +	uint32_t reset = mss_read(gcc, MSS_RESET), pll = mss_read(gcc, 0);
 +	uint32_t ahb = mss_read(gcc, 0x8a000), snoc = mss_read(gcc, 0x8a03c);
-+	printf("D383 wifi cold reset=%x pll=%x ahb=%x snoc=%x bimc=%x mnoc=%x\n",
++	printf("D384 wifi cold reset=%x pll=%x ahb=%x snoc=%x bimc=%x mnoc=%x\n",
 +	    reset, pll, ahb, snoc, mss_read(gcc, 0x4401c), mss_read(gcc, 0x8a004));
 +	rc = EBUSY;
 +	if (reset > 1 || pll == ~0u || !(pll & MSS_BIT31) ||
@@ -4428,11 +4500,11 @@ index 0000000..c4f7844
 +	v->step = "scm";
 +	uint64_t value = 0;
 +	int status = mss_call(MSS_INFO | MSS_BIT31, 1, MSS_INFO | MSS_BIT31, 0, 0, 0, &value);
-+	printf("D383 wifi scm64 rc=%d info=%llx\n", status, (unsigned long long)value);
++	printf("D384 wifi scm64 rc=%d info=%llx\n", status, (unsigned long long)value);
 +	rc = ENOTSUP;
 +	if (status || value != 1) goto out;
 +	status = mss_call(MSS_INFO, 1, MSS_ASSIGN, 0, 0, 0, &value);
-+	printf("D383 wifi scm rc=%d assign=%llx\n", status, (unsigned long long)value);
++	printf("D384 wifi scm rc=%d assign=%llx\n", status, (unsigned long long)value);
 +	if (status || value != 1) goto out;
 +
 +	v->step = "proxy";
@@ -4479,7 +4551,7 @@ index 0000000..c4f7844
 +	}
 +	v->step = "q6bimc-active";
 +	if ((rc = mss_clock(gcc, "active", MSS_CLK_WAIT, false))) goto stop;
-+	printf("D383 wifi clocks ready\n");
++	printf("D384 wifi clocks ready\n");
 +	mss_pause();
 +	rc = mss_start(v, q, r, &running);
 +	if (!rc) rc = mss_clock(gcc, "mba", MSS_CLK_LIVE, false);
@@ -4489,11 +4561,11 @@ index 0000000..c4f7844
 +		rc = mss_full(v, pa, r, base);
 +		/* MPSS may be live, including on a late failure. No runtime
 +		 * shutdown protocol yet. Retain all leases until cold reboot. */
-+		printf("D383 wifi mpss retained step=%s rc=%d\n", v->step, rc);
++		printf("D384 wifi mpss retained step=%s rc=%d\n", v->step, rc);
 +		goto out;
 +	}
 +stop:
-+	printf("D383 wifi boot step=%s rc=%d\n", v->step, rc);
++	printf("D384 wifi boot step=%s rc=%d\n", v->step, rc);
 +	if (running) {
 +		cleanup = mss_clock(gcc, "prehalt", MSS_CLK_LIVE, false);
 +		if (!cleanup) cleanup = v->legacy ? mss_legacy_stop(gcc, axi) : mss_stop(gcc, axi);
@@ -4501,7 +4573,7 @@ index 0000000..c4f7844
 +	} else {
 +		cleanup = mss_reset(gcc, 1);
 +	}
-+	printf("D383 wifi stop rc=%d running=%u\n", cleanup, (unsigned)running);
++	printf("D384 wifi stop rc=%d running=%u\n", cleanup, (unsigned)running);
 +	/* On an uncertain AXI drain never revoke access, free or reuse the
 +	 * carve-out. There is no second attempt before a full reboot. */
 +	if (cleanup) { v->step = "stop"; rc = cleanup; goto out; }
@@ -4533,7 +4605,7 @@ index 0000000..c4f7844
 +}
 diff --git a/bsd/dev/sagit_mpss.h b/bsd/dev/sagit_mpss.h
 new file mode 100644
-index 0000000..4f1bf84
+index 0000000..21d08d7
 --- /dev/null
 +++ b/bsd/dev/sagit_mpss.h
 @@ -0,0 +1,906 @@
@@ -4564,7 +4636,7 @@ index 0000000..4f1bf84
 +	mss_flush((uintptr_t)mss_args, sizeof(mss_args));
 +	uint64_t result = 0;
 +	int rc = mss_call(MSS_ASSIGN, 0x1117, pa + 64, 16, pa, pa + 192, &result);
-+	printf("D383 wifi mpss exclusive=%u scm=%d status=%llx\n",
++	printf("D384 wifi mpss exclusive=%u scm=%d status=%llx\n",
 +	    (unsigned)finish, rc, (unsigned long long)result);
 +	return rc || result ? EACCES : 0;
 +}
@@ -4782,7 +4854,7 @@ index 0000000..4f1bf84
 +	mss_write(l->base, MPSS_DESC + 4, l->tx_head);
 +	if (mss_read(l->base, MPSS_DESC + 4) != l->tx_head) return EIO;
 +	mss_ring(l);
-+	printf("D383 wifi glink tx=%u id=%u arg=%x tx_head=%x bells=%u\n",
++	printf("D384 wifi glink tx=%u id=%u arg=%x tx_head=%x bells=%u\n",
 +	    cmd, id, arg, l->tx_head, l->bells);
 +	return 0;
 +}
@@ -4798,7 +4870,7 @@ index 0000000..4f1bf84
 +	uint32_t arg = mss_read(l->base, pos + 4);
 +	uint32_t len = 8, reply = 0, to = id;
 +	bool send = false;
-+	printf("D383 wifi glink rx=%u id=%u arg=%x rx_tail=%x avail=%x\n",
++	printf("D384 wifi glink rx=%u id=%u arg=%x rx_tail=%x avail=%x\n",
 +	    cmd, id, arg, l->rx_tail, avail);
 +	switch (cmd) {
 +	case MSS_VERSION:
@@ -4830,7 +4902,7 @@ index 0000000..4f1bf84
 +		if (name[arg - 1]) return EINVAL;
 +		for (unsigned j = 0; j + 1 < arg; j++) if (!name[j]) return EINVAL;
 +		bool match = arg == 7 && !memcmp(name, "IPCRTR", 7);
-+		printf("D383 wifi glink open cid=%u ipcrtr=%u\n", id, (unsigned)match);
++		printf("D384 wifi glink open cid=%u ipcrtr=%u\n", id, (unsigned)match);
 +		if (!match) {
 +			if (l->remote && id == l->cid) return EINVAL;
 +			break;
@@ -4857,7 +4929,7 @@ index 0000000..4f1bf84
 +				l->offer_size = mss_read(l->base, pos + j);
 +			}
 +		}
-+		printf("D383 wifi glink intents=%u size=%x iid=%x\n",
++		printf("D384 wifi glink intents=%u size=%x iid=%x\n",
 +		    arg, mss_read(l->base, pos + 8), mss_read(l->base, pos + 12));
 +		break;
 +	case MSS_SIGNALS:
@@ -4905,7 +4977,7 @@ index 0000000..4f1bf84
 +		}
 +		bad = 0;
 +		if (!i || i == 500 || memcmp(&seen, &prev, sizeof(seen))) {
-+			printf("D383 wifi link tick=%u smp=%u state=%x ready=%u handover=%u fifo=%x tx_tail=%x rx_head=%x first=%x tx_head=%x rx_tail=%x rx=%x\n",
++			printf("D384 wifi link tick=%u smp=%u state=%x ready=%u handover=%u fifo=%x tx_tail=%x rx_head=%x first=%x tx_head=%x rx_tail=%x rx=%x\n",
 +			    i, seen.ready, seen.state, (seen.state >> 1) & 1, (seen.state >> 2) & 1,
 +			    seen.fifo, seen.tail, seen.head, seen.sample, seen.tx_head, seen.rx_tail, seen.rx);
 +		}
@@ -4938,10 +5010,10 @@ index 0000000..4f1bf84
 +			quiet = 0;
 +			l.retries++;
 +			mss_ring(&l);
-+			printf("D383 wifi glink retry=%u tx_tail=%x tx_head=%x\n", l.retries, seen.tail, l.tx_head);
++			printf("D384 wifi glink retry=%u tx_tail=%x tx_head=%x\n", l.retries, seen.tail, l.tx_head);
 +		}
 +	}
-+	printf("D383 wifi glink done version=%u ack=%u open=%u remote=%u cid=%u confirmed=%u bells=%u retries=%u tx_head=%x rx_tail=%x rc=%d\n",
++	printf("D384 wifi glink done version=%u ack=%u open=%u remote=%u cid=%u confirmed=%u bells=%u retries=%u tx_head=%x rx_tail=%x rc=%d\n",
 +	    l.version, l.ack, l.opened, l.remote, l.cid, l.confirmed,
 +	    l.bells, l.retries, l.tx_head, l.rx_tail, rc);
 +	if (!rc) *opened = l;
@@ -5018,12 +5090,12 @@ index 0000000..4f1bf84
 +	uint32_t src = fw32(p + 12), confirm = fw32(p + 16), size = fw32(p + 20);
 +	uint32_t dst = fw32(p + 24), port = fw32(p + 28);
 +	if (r->packets < 4 || (type != 4 && type != 1 && type != 6))
-+		printf("D383 wifi qrtr hdr ver=%x type=%x src=%x/%x dst=%x/%x flag=%x size=%u n=%u\n",
++		printf("D384 wifi qrtr hdr ver=%x type=%x src=%x/%x dst=%x/%x flag=%x size=%u n=%u\n",
 +		    version, type, node, src, dst, port, confirm, size, n);
 +	if (type == 1) {
 +		int rc = mss_data(r, p, n);
 +		if (!rc) r->packets++;
-+		else printf("D383 wifi host error src=%x port=%x size=%u rc=%d\n", src, port, size, rc);
++		else printf("D384 wifi host error src=%x port=%x size=%u rc=%d\n", src, port, size, rc);
 +		return rc;
 +	}
 +	if (version != 1 || size != 20 || n != 52 || confirm || node == 1 || node == ~0u ||
@@ -5035,7 +5107,7 @@ index 0000000..4f1bf84
 +		r->hello = 1;
 +		r->node = node;
 +		r->port = port;
-+		printf("D383 wifi qrtr hello rx node=%x port=%x checksum=%x versions=%x caps=%x\n",
++		printf("D384 wifi qrtr hello rx node=%x port=%x checksum=%x versions=%x caps=%x\n",
 +		    node, port, a, b, c);
 +	} else {
 +		if (!r->sent || node != r->node || port != r->port) return EINVAL;
@@ -5043,7 +5115,7 @@ index 0000000..4f1bf84
 +			if (!a || c == ~0u || c == 1 || !d || d == ~0u || d == 0xffff || d == 0xfffffffeu) return EINVAL;
 +			if (type == 4) r->servers++;
 +			if (r->servers <= 96 || a == 0x45)
-+				printf("D383 wifi qrtr service cmd=%u svc=%x instance=%x node=%x port=%x\n",
++				printf("D384 wifi qrtr service cmd=%u svc=%x instance=%x node=%x port=%x\n",
 +				    type, a, b, c, d);
 +			if (a == 0x45 && b == 1) {
 +				if (r->host && r->host->phase) {
@@ -5060,7 +5132,7 @@ index 0000000..4f1bf84
 +		} else if (type == 6) {
 +			if (r->host && a == node) {
 +				if (++r->host->removed <= 16)
-+					printf("D383 wifi qrtr remove node=%x port=%x\n", a, b);
++					printf("D384 wifi qrtr remove node=%x port=%x\n", a, b);
 +				if (r->host->phase && b == r->host->peer) return EIO;
 +				mss_disconnect(r->host, b);
 +			}
@@ -5092,7 +5164,7 @@ index 0000000..4f1bf84
 +	int rc = mss_emit(r, MSS_DATA, l->iid, reply, 16);
 +	if (!rc) {
 +		r->sent = 1;
-+		printf("D383 wifi qrtr hello tx node=%x port=%x iid=%x bytes=52\n", r->node, r->port, l->iid);
++		printf("D384 wifi qrtr hello tx node=%x port=%x iid=%x bytes=52\n", r->node, r->port, l->iid);
 +	}
 +	return rc;
 +}
@@ -5109,7 +5181,7 @@ index 0000000..4f1bf84
 +	int rc;
 +	if (r->frames <= 4 || (cmd != MSS_INTENT && cmd != MSS_DATA && cmd != MSS_CONT &&
 +	    (!r->done || (cmd != MSS_REUSE && cmd != MSS_RX_DONE))))
-+		printf("D383 wifi qrtr frame=%u cmd=%u cid=%u arg=%x avail=%x\n", r->frames, cmd, id, arg, avail);
++		printf("D384 wifi qrtr frame=%u cmd=%u cid=%u arg=%x avail=%x\n", r->frames, cmd, id, arg, avail);
 +	if (cmd != MSS_READ_NOTIF && cmd != MSS_OPEN && id != l->cid) return ENOTSUP;
 +	switch (cmd) {
 +	case MSS_INTENT:
@@ -5123,7 +5195,7 @@ index 0000000..4f1bf84
 +				l->offered = 1;
 +				l->iid = iid;
 +				l->offer_size = size;
-+				printf("D383 wifi qrtr offer size=%u iid=%x\n", size, l->iid);
++				printf("D384 wifi qrtr offer size=%u iid=%x\n", size, l->iid);
 +			} else if ((rc = mss_offer_add(r->host, size, iid))) return rc;
 +		}
 +		break;
@@ -5164,7 +5236,7 @@ index 0000000..4f1bf84
 +		if (!r->sent || arg != l->iid) return EINVAL;
 +		if (cmd == MSS_REUSE && (rc = mss_offer_add(r->host, l->offer_size, arg))) return rc;
 +		r->done = 1;
-+		printf("D383 wifi qrtr txdone iid=%x reuse=%u\n", arg, (unsigned)(cmd == MSS_REUSE));
++		printf("D384 wifi qrtr txdone iid=%x reuse=%u\n", arg, (unsigned)(cmd == MSS_REUSE));
 +		break;
 +	case MSS_REQ:
 +		if (!arg) return EINVAL;
@@ -5215,7 +5287,7 @@ index 0000000..4f1bf84
 +	int rc;
 +	for (uint32_t i = 1; i <= 5; i++)
 +		if ((rc = mss_advertise(&r, i))) goto out;
-+	printf("D383 wifi qrtr start cid=%u slots=%u size=%u rx_tail=%x tx_head=%x\n",
++	printf("D384 wifi qrtr start cid=%u slots=%u size=%u rx_tail=%x tx_head=%x\n",
 +	    l->cid, r.slots, MSS_SLOT, l->rx_tail, l->tx_head);
 +	v->step = "qrtr-hello";
 +	unsigned quiet = 0;
@@ -5245,7 +5317,7 @@ index 0000000..4f1bf84
 +		struct mss_peer s;
 +		rc = mss_peer_read((const uint8_t *)l->base, &s);
 +		if (rc) {
-+			printf("D383 wifi qrtr stop peer rc=%d tx=%x/%x rx=%x/%x\n",
++			printf("D384 wifi qrtr stop peer rc=%d tx=%x/%x rx=%x/%x\n",
 +			    rc, s.tail, s.tx_head, s.rx_tail, s.head);
 +			goto out;
 +		}
@@ -5254,7 +5326,7 @@ index 0000000..4f1bf84
 +		if ((s.state & 3) != 2 || s.rx != l->rx || s.tx_head != l->tx_head ||
 +		    s.rx_tail != l->rx_tail || ((s.tail - r.tx_tail) & MSS_MASK) > sent ||
 +		    pending + ((s.head - r.rx_head) & MSS_MASK) > MPSS_BLOCK - 8) {
-+			printf("D383 wifi qrtr stop state=%x ready=%u fifo=%x/%x tx=%x/%x rx=%x/%x prev=%x/%x\n",
++			printf("D384 wifi qrtr stop state=%x ready=%u fifo=%x/%x tx=%x/%x rx=%x/%x prev=%x/%x\n",
 +			    s.state, s.ready, s.rx, l->rx, s.tail, s.tx_head, s.rx_tail, s.head, r.tx_tail, r.rx_head);
 +			rc = EIO;
 +			goto out;
@@ -5266,7 +5338,7 @@ index 0000000..4f1bf84
 +			uint32_t tail = l->rx_tail, first = mss_rx_word(l, 0), arg = mss_rx_word(l, 4);
 +			rc = mss_frame(&r);
 +			if (rc) {
-+				printf("D383 wifi qrtr error frame=%u tail=%x word=%x arg=%x rc=%d\n",
++				printf("D384 wifi qrtr error frame=%u tail=%x word=%x arg=%x rc=%d\n",
 +				    r.frames, tail, first, arg, rc);
 +				goto out;
 +			}
@@ -5337,30 +5409,30 @@ index 0000000..4f1bf84
 +	rc = ETIMEDOUT;
 +out:
 +	if (h->cnss)
-+		printf("D383 wifi wlan done clients=%x cfg=%u mission=%u rc=%d\n",
++		printf("D384 wifi wlan done clients=%x cfg=%u mission=%u rc=%d\n",
 +		    h->ready_clients, (unsigned)h->cfg_ack, (unsigned)(h->phase == MSS_W_MISSION), rc);
 +	if (h->cnss)
-+		printf("D383 wifi cal done tail_error=%u ack=%u fw_ready=%u rc=%d\n",
++		printf("D384 wifi cal done tail_error=%u ack=%u fw_ready=%u rc=%d\n",
 +		    (unsigned)h->tail_error, (unsigned)h->cal_ack, (unsigned)h->fw_ready, rc);
 +	if (h->phase >= MSS_W_DONE || h->cnss)
-+		printf("D383 wifi cnss done ready=%u segments=%u bytes=%u fw_ready=%u rc=%d\n",
++		printf("D384 wifi cnss done ready=%u segments=%u bytes=%u fw_ready=%u rc=%d\n",
 +		    (unsigned)h->msa_ready, h->segments, h->bdf_bytes, (unsigned)h->fw_ready, rc);
 +	if (h->phase)
-+		printf("D383 wifi wlfw done phase=%u port=%x notices=%u assigned=%u rc=%d\n",
++		printf("D384 wifi wlfw done phase=%u port=%x notices=%u assigned=%u rc=%d\n",
 +		    h->phase, h->peer, h->notices, h->assigned, rc);
 +	if (v->rfs) {
 +		struct rfs_state *fs = v->rfs;
-+		printf("D383 wifi rfs done opens=%u alloc=%u rel=%u reads=%u writes=%u errors=%u\n",
++		printf("D384 wifi rfs done opens=%u alloc=%u rel=%u reads=%u writes=%u errors=%u\n",
 +		    fs->opens, (unsigned)fs->allocated, (unsigned)fs->relative, fs->reads, fs->writes, fs->errors);
 +	}
 +	if (h->store)
-+		printf("D383 wifi tftp done wrq=%u saved=%u bytes=%u abort=%u active=%u dup=%u fw=%u acked=%u remove=%u\n",
++		printf("D384 wifi tftp done wrq=%u saved=%u bytes=%u abort=%u active=%u dup=%u fw=%u acked=%u remove=%u\n",
 +		    h->uploads, h->saved, h->received, h->aborted, h->writing, h->duplicates, h->firmware, h->downloads, h->removed);
 +	if (h->active)
-+		printf("D383 wifi host done mask=%x tx=%u ack=%u queue=%u pd=%u tftp=%u complete=%u reject=%u queued_bytes=%u resume=%u pending=%x rmtfs=%u rfsa=%u\n",
++		printf("D384 wifi host done mask=%x tx=%u ack=%u queue=%u pd=%u tftp=%u complete=%u reject=%u queued_bytes=%u resume=%u pending=%x rmtfs=%u rfsa=%u\n",
 +		    h->published, h->sent, h->acks, h->count, h->pd, h->requests,
 +		    h->completed, h->rejected, h->bytes, h->resumes, h->file.port, h->rmtfs, h->rfsa);
-+	printf("D383 wifi qrtr done frames=%u packets=%u hello=%u sent=%u done=%u servers=%u wnode=%x wport=%x tx=%x/%x rx=%x/%x retries=%u rc=%d\n",
++	printf("D384 wifi qrtr done frames=%u packets=%u hello=%u sent=%u done=%u servers=%u wnode=%x wport=%x tx=%x/%x rx=%x/%x retries=%u rc=%d\n",
 +	    r.frames, r.packets, r.hello, r.sent, r.done, r.servers, r.wnode, r.wport,
 +	    r.tx_tail, l->tx_head, l->rx_tail, r.rx_head, r.retries, rc);
 +	return rc;
@@ -5399,13 +5471,13 @@ index 0000000..4f1bf84
 +	unsigned prior = mss_reason(base, before);
 +	v->step = "smem-publish";
 +	rc = mss_publish(p);
-+	printf("D383 wifi publish 428/478/479 end=%x rc=%d\n", MPSS_END, rc);
++	printf("D384 wifi publish 428/478/479 end=%x rc=%d\n", MPSS_END, rc);
 +	if (rc) return rc;
 +	v->step = "share";
 +	if ((rc = mss_share(pa, false))) return rc;
 +	v->step = "stage";
 +	rc = mss_stage(v, lengths);
-+	printf("D383 wifi staged index=%u rc=%d\n", v->index, rc);
++	printf("D384 wifi staged index=%u rc=%d\n", v->index, rc);
 +	if (rc) return rc;
 +	v->step = "load";
 +	if (mss_read(r, 12) != 3 || mss_read(r, 0x18)) return EIO;
@@ -5414,14 +5486,14 @@ index 0000000..4f1bf84
 +	for (unsigned i = 0; i < 28; i++) {
 +		mss_write(r, 0x18, lengths[i]);
 +		uint32_t status = mss_read(r, 12);
-+		printf("D383 wifi segment=%u length=%u status=%x\n", i + 2, lengths[i], status);
++		printf("D384 wifi segment=%u length=%u status=%x\n", i + 2, lengths[i], status);
 +		if ((int32_t)status < 0 || mss_read(r, 0x18) != lengths[i]) return EIO;
 +	}
 +	v->step = "exclusive";
 +	if ((rc = mss_share(pa, true))) return rc;
 +	v->step = "final-auth";
 +	uint32_t status = mss_status(r, 12, 10, 4);
-+	printf("D383 wifi mpss auth=%x signed=%d\n", status, (int32_t)status);
++	printf("D384 wifi mpss auth=%x signed=%d\n", status, (int32_t)status);
 +	if (status != 4) return (int32_t)status < 0 ? EACCES : ETIMEDOUT;
 +	if (v->rfs) {
 +		v->step = "rfs-share";
@@ -5431,21 +5503,21 @@ index 0000000..4f1bf84
 +	struct mss_link link;
 +	rc = mss_listen(p, v, &link);
 +	if (!rc) {
-+		printf("D383 wifi channel step=%s rc=0\n", v->step);
++		printf("D384 wifi channel step=%s rc=0\n", v->step);
 +		rc = mss_route(&link, v);
 +		ml_io_unmap(link.bell, 0x4000);
 +	}
 +	if (rc) {
 +		unsigned reason_status = mss_reason(base, after);
 +		bool fresh = reason_status == 3 && (prior != 3 || memcmp(before, after, sizeof(before)));
-+		printf("D383 wifi sfr item=421 prior=%u status=%u changed=%u reason=%s\n",
++		printf("D384 wifi sfr item=421 prior=%u status=%u changed=%u reason=%s\n",
 +		    prior, reason_status, (unsigned)fresh, fresh ? after : "-");
 +	}
 +	return rc;
 +}
 diff --git a/bsd/dev/sagit_mpss_host.h b/bsd/dev/sagit_mpss_host.h
 new file mode 100644
-index 0000000..d32cdc4
+index 0000000..c1624e5
 --- /dev/null
 +++ b/bsd/dev/sagit_mpss_host.h
 @@ -0,0 +1,1212 @@
@@ -5599,7 +5671,7 @@ index 0000000..d32cdc4
 +		mss_flush((uintptr_t)mss_args, sizeof(mss_args));
 +		uint64_t status = 0;
 +		int rc = mss_call(MSS_ASSIGN, 0x1117, pa + 64, 16, pa, pa + 256, &status);
-+		printf("D383 wifi wlfw assign i=%u addr=%x bytes=%u secure=%u targets=%u scm=%d status=%llx\n",
++		printf("D384 wifi wlfw assign i=%u addr=%x bytes=%u secure=%u targets=%u scm=%d status=%llx\n",
 +		    i, addr, bytes, 1u - i, 2u + i, rc, (unsigned long long)status);
 +		if (rc || status) return EACCES;
 +		h->assigned++;
@@ -5828,7 +5900,7 @@ index 0000000..d32cdc4
 +				pins[p[i] - 0x10] = fw32(p + i + 3);
 +			}
 +			if (h->notices < 12)
-+				printf("D383 wifi pins mask=%x pwr=%x phy=%x rf=%x\n", mask, pins[0], pins[1], pins[2]);
++				printf("D384 wifi pins mask=%x pwr=%x phy=%x rf=%x\n", mask, pins[0], pins[1], pins[2]);
 +		} else if ((msg != 0x21 && msg != 0x2b) || n != 7) return EINVAL;
 +		if (msg == 0x21) {
 +			h->fw_ready = true;
@@ -5836,7 +5908,7 @@ index 0000000..d32cdc4
 +		}
 +		if (daemon && msg == 0x2b) h->msa_ready = true;
 +		if (++h->notices <= 12)
-+			printf("D383 wifi wlfw ind id=%x n=%u count=%u local=%x\n", msg, n, h->notices, local);
++			printf("D384 wifi wlfw ind id=%x n=%u count=%u local=%x\n", msg, n, h->notices, local);
 +		return 0;
 +	}
 +	bool reg = h->phase == (daemon ? MSS_D_REGISTER : MSS_W_REGISTER);
@@ -5888,7 +5960,7 @@ index 0000000..d32cdc4
 +		at += len;
 +	}
 +	if (!(seen & 1)) return EINVAL;
-+	printf("D383 wifi wlfw rx port=%x id=%x txn=%u result=%u error=%u mask=%x\n",
++	printf("D384 wifi wlfw rx port=%x id=%x txn=%u result=%u error=%u mask=%x\n",
 +	    src, msg, txn, result, error, seen);
 +	/* The sagit MIUI daemon logs the final result, retries error 0x30
 +	 * and otherwise proceeds to CAL_REPORT on transport success. Only
@@ -5897,7 +5969,7 @@ index 0000000..d32cdc4
 +	    h->bdf_bytes == 18432 && FW_BDF == 19152 && !h->tail_error) {
 +		h->tail_error = true;
 +		h->phase = MSS_D_COMPLETE;
-+		printf("D383 wifi bdf tail txn=%u unconfirmed=720 result=1 error=1\n", txn);
++		printf("D384 wifi bdf tail txn=%u unconfirmed=720 result=1 error=1\n", txn);
 +		return 0;
 +	}
 +	if (result || error) {
@@ -5920,17 +5992,17 @@ index 0000000..d32cdc4
 +		if (count > MSS_BDF_CHUNK) count = MSS_BDF_CHUNK;
 +		h->bdf_bytes += count;
 +		h->segments++;
-+		printf("D383 wifi bdf ack segments=%u bytes=%u\n", h->segments, h->bdf_bytes);
++		printf("D384 wifi bdf ack segments=%u bytes=%u\n", h->segments, h->bdf_bytes);
 +		h->phase = h->bdf_bytes == FW_BDF ? MSS_D_COMPLETE : MSS_D_NEXT;
 +	} else if (reg && daemon) {
 +		if (lo & 4) h->msa_ready = true;
 +		if (lo & 2) h->fw_ready = true;
-+		printf("D383 wifi cnss registered status_valid=%u high=%x low=%x ready=%u\n",
++		printf("D384 wifi cnss registered status_valid=%u high=%x low=%x ready=%u\n",
 +		    (seen >> 1) & 1u, hi, lo, (unsigned)h->msa_ready);
 +		if ((lo & 3) || hi || (lo & ~15u)) return EBUSY;
 +		h->phase = MSS_D_WAIT;
 +	} else if (reg) {
-+		printf("D383 wifi wlfw registered status_valid=%u high=%x low=%x\n",
++		printf("D384 wifi wlfw registered status_valid=%u high=%x low=%x\n",
 +		    (seen >> 1) & 1u, hi, lo);
 +		h->phase = MSS_W_REGISTERED;
 +	} else if (info) {
@@ -5941,20 +6013,20 @@ index 0000000..d32cdc4
 +		for (unsigned i = 0; i < regions[0]; i++) {
 +			const uint8_t *e = regions + 1 + i * 13;
 +			uint32_t addr = fw32(e), high = fw32(e + 4), bytes = fw32(e + 8);
-+			printf("D383 wifi wlfw region i=%u hi=%x addr=%x bytes=%u secure=%u\n",
++			printf("D384 wifi wlfw region i=%u hi=%x addr=%x bytes=%u secure=%u\n",
 +			    i, high, addr, bytes, (unsigned)e[12]);
 +			if (high || addr != base + (i ? MSS_MSA_SECURE : 0u) ||
 +			    bytes != (i ? MSS_MSA_SIZE - MSS_MSA_SECURE : MSS_MSA_SECURE) ||
 +			    e[12] != 1u - i) match = false;
 +		}
 +		if (!match) return ERANGE;
-+		printf("D383 wifi wlfw msa base=%x bytes=%u count=%u\n",
++		printf("D384 wifi wlfw msa base=%x bytes=%u count=%u\n",
 +		    base, MSS_MSA_SIZE, (unsigned)regions[0]);
 +		h->phase = MSS_W_LAYOUT;
 +	} else if (ready) {
 +		h->phase = MSS_W_ACCEPTED;
 +	} else {
-+		printf("D383 wifi wlfw cap chip_valid=%u chip=%x family=%x board_valid=%u board=%x soc=%x version=%x\n",
++		printf("D384 wifi wlfw cap chip_valid=%u chip=%x family=%x board_valid=%u board=%x soc=%x version=%x\n",
 +		    (seen >> 1) & 1u, lo, hi, (seen >> 2) & 1u, board, soc, version);
 +		/* Restrict this trial to the measured sagit 1.x / MIUI pairing.
 +		 * An absent board TLV selects the stock default, never a numbered BDF. */
@@ -5962,7 +6034,7 @@ index 0000000..d32cdc4
 +		    soc == 0x40010002 && version == 0x100382c4;
 +		if (daemon) {
 +			h->confirmed = match;
-+			printf("D383 wifi cnss default first=%u second=%u stock=%u\n",
++			printf("D384 wifi cnss default first=%u second=%u stock=%u\n",
 +			    (unsigned)h->identity, (unsigned)match, (unsigned)r->v->bdf_ok);
 +			h->phase = MSS_D_NEXT;
 +		} else {
@@ -5988,7 +6060,7 @@ index 0000000..d32cdc4
 +	if (!r->done || h->busy) return 0;
 +	if (!h->active && !r->wport) {
 +		h->active = 1;
-+		printf("D383 wifi host ready pd=%u wlan=%u\n", (unsigned)r->v->pd_ok, (unsigned)r->v->wlan_ok);
++		printf("D384 wifi host ready pd=%u wlan=%u\n", (unsigned)r->v->pd_ok, (unsigned)r->v->wlan_ok);
 +		bool wlan = r->v->wlan_ok && r->v->wlan;
 +		for (unsigned i = 0; i < MSS_SERVICE_COUNT; i++) {
 +			if (i != 1 && !r->v->pd_ok) continue;
@@ -6017,7 +6089,7 @@ index 0000000..d32cdc4
 +	if (pick == MSS_OFFERS) {
 +		if (h->waiting) return 0;
 +		h->waiting = 1;
-+		printf("D383 wifi host intent need=%u\n", w[0]);
++		printf("D384 wifi host intent need=%u\n", w[0]);
 +		return mss_emit(r, MSS_REQ, w[0], NULL, 0);
 +	}
 +	struct mss_offer *o = &h->offers[pick];
@@ -6029,14 +6101,14 @@ index 0000000..d32cdc4
 +	if (w[3] == 1 && (w[5] == MSS_WLFW || w[5] == MSS_CNSS)) {
 +		const uint8_t *p = (const uint8_t *)(w + 10);
 +		h->on_wire = true;
-+		printf("D383 wifi wlfw tx node=%x port=%x local=%x id=%x txn=%u n=%u\n",
++		printf("D384 wifi wlfw tx node=%x port=%x local=%x id=%x txn=%u n=%u\n",
 +		    w[8], w[9], w[5], fw16(p + 3), fw16(p + 1), w[7]);
 +	}
 +	if (h->waiting == 2) h->waiting = 0;
 +	if (w[3] == 4) {
 +		for (unsigned i = 0; i < MSS_SERVICE_COUNT; i++)
 +			if (w[14] == mss_services[i].port) h->published |= 1u << i;
-+		printf("D383 wifi host announce svc=%x instance=%x port=%x iid=%x\n", w[11], w[12], w[14], o->iid);
++		printf("D384 wifi host announce svc=%x instance=%x port=%x iid=%x\n", w[11], w[12], w[14], o->iid);
 +	}
 +	h->head = (h->head + 1) % MSS_QUEUE;
 +	h->count--;
@@ -6148,7 +6220,7 @@ index 0000000..d32cdc4
 +	out[5] = (uint8_t)(end - 7);
 +	mss_length(w, end);
 +	if (++h->pd <= 32)
-+		printf("D383 wifi host pd src=%x id=%x name=%s count=%u err=%u len=%u offset=%u\n",
++		printf("D384 wifi host pd src=%x id=%x name=%s count=%u err=%u len=%u offset=%u\n",
 +		    src, id, err ? "hidden" : name, count, (unsigned)err, name_len, offset);
 +	return 0;
 +}
@@ -6271,7 +6343,7 @@ index 0000000..d32cdc4
 +		file[i] = (char)c;
 +	}
 +	file[len - cut] = 0;
-+	printf("D383 wifi host missing firmware=%s\n", file);
++	printf("D384 wifi host missing firmware=%s\n", file);
 +}
 +
 +/* No pathname is ever passed to a VFS or a block device. Files belong
@@ -6380,7 +6452,7 @@ index 0000000..d32cdc4
 +		h->saved++;
 +		h->received += f->sent;
 +		if (h->saved <= 12 || !(h->saved % 256))
-+			printf("D383 wifi tftp saved port=%x bytes=%u blocks=%u count=%u\n",
++			printf("D384 wifi tftp saved port=%x bytes=%u blocks=%u count=%u\n",
 +			    f->port, f->sent, block, h->saved);
 +	}
 +	mss_tftp_ack(w, block);
@@ -6388,7 +6460,7 @@ index 0000000..d32cdc4
 +bad:
 +	mss_file_error(w, err);
 +	if (h->aborted < 8)
-+		printf("D383 wifi tftp abort port=%x n=%u sent=%u err=%u\n", f->port, n, f->sent, err);
++		printf("D384 wifi tftp abort port=%x n=%u sent=%u err=%u\n", f->port, n, f->sent, err);
 +	mss_cancel(h, u);
 +	return 0;
 +}
@@ -6475,7 +6547,7 @@ index 0000000..d32cdc4
 +		    (op == 1 && h->requests - h->uploads <= 24) || (image && image < 3 && h->firmware <= 32)) {
 +			const char *kind = !temp ? "other" :
 +			    mss_name(p + 2, len, "/readwrite/server_check.txt") ? "check" : "temp";
-+			printf("D383 wifi host tftp src=%x port=%x op=%u image=%u seek=%u total=%u block=%u err=%d kind=%s len=%u n=%u opts=%x win=%u ms=%u\n",
++			printf("D384 wifi host tftp src=%x port=%x op=%u image=%u seek=%u total=%u block=%u err=%d kind=%s len=%u n=%u opts=%x win=%u ms=%u\n",
 +			    src, w[5], op, image, next.start, next.total, next.block, err, kind, len, n, next.options, next.window, next.timeout);
 +		}
 +		if (err) {
@@ -6498,7 +6570,7 @@ index 0000000..d32cdc4
 +		if (!f->port || f->src != src || port != f->port || n < 4 || p[0]) return EINVAL;
 +		uint32_t ack = ((uint32_t)p[2] << 8) | p[3];
 +		if (p[1] == 5) {
-+			printf("D383 wifi host tftp end code=%u sent=%u\n", ack, f->sent);
++			printf("D384 wifi host tftp end code=%u sent=%u\n", ack, f->sent);
 +			f->port = 0;
 +			return 0;
 +		}
@@ -6511,7 +6583,7 @@ index 0000000..d32cdc4
 +				if (!f->start && f->sent == FW_WLAN) h->full_ack = true;
 +			}
 +			if (h->completed <= 16 || (!f->temp && h->downloads <= 32))
-+				printf("D383 wifi host tftp ack bytes=%u blocks=%u\n", f->sent, ack);
++				printf("D384 wifi host tftp ack bytes=%u blocks=%u\n", f->sent, ack);
 +			f->port = 0;
 +			return 0;
 +		}
@@ -6607,10 +6679,10 @@ index 0000000..d32cdc4
 +	mss_length(w, err ? 14 : 25);
 +	uint32_t count = fs ? ++h->rmtfs : ++h->rfsa;
 +	if (count <= 16 && ram && !fs)
-+		printf("D383 wifi rfsa req src=%x id=%x client=%u size=%u grant=%u err=%u\n",
++		printf("D384 wifi rfsa req src=%x id=%x client=%u size=%u grant=%u err=%u\n",
 +		    src, id, client, size, (unsigned)!err, (unsigned)err);
 +	else if (count <= 16)
-+		printf("D383 wifi host probe svc=%x src=%x id=%x path=%s client=%u size=%u err=%u\n",
++		printf("D384 wifi host probe svc=%x src=%x id=%x path=%s client=%u size=%u err=%u\n",
 +		    fs ? 14u : 28u, src, id, path, client, size, (unsigned)err);
 +	return 0;
 +}
@@ -6663,7 +6735,7 @@ index 0000000..d32cdc4
 +}
 diff --git a/bsd/dev/sagit_rmtfs.h b/bsd/dev/sagit_rmtfs.h
 new file mode 100644
-index 0000000..0702210
+index 0000000..a833c08
 --- /dev/null
 +++ b/bsd/dev/sagit_rmtfs.h
 @@ -0,0 +1,238 @@
@@ -6719,7 +6791,7 @@ index 0000000..0702210
 +			return EINVAL;
 +		}
 +		fs->msa = msa;
-+		printf("D383 wifi msa window base=%x bytes=%u\n", msa, MSS_MSA_SIZE);
++		printf("D384 wifi msa window base=%x bytes=%u\n", msa, MSS_MSA_SIZE);
 +	}
 +	memset(mark, 0, 16);
 +	rfs_barrier();
@@ -6746,7 +6818,7 @@ index 0000000..0702210
 +	mss_flush((uintptr_t)mss_args, sizeof(mss_args));
 +	uint64_t result = 0;
 +	int rc = mss_call(MSS_ASSIGN, 0x1117, pa + 64, 16, pa, pa + 192, &result);
-+	printf("D383 wifi rfs share scm=%d status=%llx\n", rc, (unsigned long long)result);
++	printf("D384 wifi rfs share scm=%d status=%llx\n", rc, (unsigned long long)result);
 +	if (rc || result) return EACCES;
 +	fs->shared = true;
 +	return 0;
@@ -6826,7 +6898,7 @@ index 0000000..0702210
 +				else { name[0] = 0; break; }
 +			}
 +			if (name[0] && fs->opens < 8)
-+				printf("D383 wifi rfs open name=%s len=%u\n", name, len);
++				printf("D384 wifi rfs open name=%s len=%u\n", name, len);
 +		}
 +		if (len != sizeof("/boot/modem_fs1") - 1) return 1;
 +		for (unsigned i = 0; i < RFS_COUNT; i++) {
@@ -6901,7 +6973,7 @@ index 0000000..0702210
 +	if (err) fs->errors++;
 +	h->rmtfs++;
 +	if (h->rmtfs <= 32 || (err && fs->errors <= 8))
-+		printf("D383 wifi rfs req src=%x id=%x part=%u dir=%u size=%u rel=%u err=%u\n",
++		printf("D384 wifi rfs req src=%x id=%x part=%u dir=%u size=%u rel=%u err=%u\n",
 +		    src, m.id, m.part, m.dir, m.size, (unsigned)fs->relative, (unsigned)err);
 +	return 0;
 +}
