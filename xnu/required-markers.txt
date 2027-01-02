@@ -89,3 +89,8 @@ wifi wmi done step=
 wifi init post ce=3
 wifi init ready status=
 wifi init done step=
+wifi mac dms unavailable
+wifi station source=
+wifi verify peer_rc=
+wifi verify map=
+wifi peek slot=
