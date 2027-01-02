@@ -80,3 +80,6 @@ sagitfb_native
 sagit_wlfw
 wifi rx desc tick=
 wifi rx done step=
+wifi htc post svc=
+wifi htc reply n=
+wifi htc done step=

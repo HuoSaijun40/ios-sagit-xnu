@@ -2,11 +2,11 @@
 
 `ios-sagit-xnu` 将 Apple 开源的 XNU 内核移植到小米 6（`sagit`，骁龙 835 / MSM8998），搭配 iPhone X 的 iOS 16.5 用户空间运行。
 
-**alpha · 387r**　[构建记录](https://github.com/HuoSaijun40/ios-sagit-xnu/actions/workflows/xnu.yml?query=branch%3Aalpha) · [切换到 main](https://github.com/HuoSaijun40/ios-sagit-xnu/tree/main)
+**alpha · 388r**　[构建记录](https://github.com/HuoSaijun40/ios-sagit-xnu/actions/workflows/xnu.yml?query=branch%3Aalpha) · [切换到 main](https://github.com/HuoSaijun40/ios-sagit-xnu/tree/main)
 
 四颗小核已跑通。配合桌面测试镜像，SpringBoard 可以进入主屏，应用内上滑能回到桌面，电源键可以锁屏、关背光和唤醒。
 
-386r 已完成 WCN3990 的配置和模式切换，CE2 读写指针均前进一项，尚未确认收到 HTC READY。387r 将 Wi-Fi 独立为 [0012](xnu/patches/0012-sagit-12-wifi.patch)，进一步检查接收描述符。暂时不能扫描或联网。
+387r 在小米 6 上首次收到 WCN3990 的 HTC READY。388r 通过 [0012](xnu/patches/0012-sagit-12-wifi.patch) 增加 HTT 和 WMI 服务连接测试，暂时不能扫描或联网。
 
 > **先备份。** 写入系统镜像会覆盖 `userdata` 中的 Android 用户数据。临时启动也可能写入 `cache` 和系统数据卷。请使用备用机，避免登录个人账号或存放敏感数据。
 
@@ -18,7 +18,7 @@
 | 存储 | UFS 使用 4 KiB 逻辑块，APFS 根卷位于 userdata，启动日志写入 cache |
 | 显示 | 1080 × 1920，桌面接管后停止显示调试文字，日志继续写入 cache |
 | 输入与电源 | 触摸、应用内上滑返回桌面、电源键、息屏和背光控制已实测 |
-| Wi-Fi | 可传输固件并收到就绪通知，尚无可用网卡 |
+| Wi-Fi | 已通过 CE2 收到 HTC READY，尚无可用网卡 |
 
 桌面测试使用单独准备的用户数据，已将设置向导标记为完成。正常走向导时，选择「不传输 App 与数据」后仍可能持续转圈。
 
@@ -38,10 +38,10 @@
 
 ```sh
 fastboot devices
-fastboot boot shim-boot-4k-v387r-rmtfs.img
+fastboot boot shim-boot-4k-v388r-rmtfs.img
 ```
 
-本次 Wi-Fi 测试使用带 `-rmtfs` 后缀的镜像。进入桌面约 60 秒后再重启并提取本次日志。从 387r 开始，原生显示参数使用 `sagitfb_native=1`。普通 387r 只用于 MDT 认证与回收。
+本次 Wi-Fi 测试使用带 `-rmtfs` 后缀的镜像。进入桌面约 60 秒后再重启并提取本次日志。从 387r 开始，原生显示参数使用 `sagitfb_native=1`。普通 388r 只用于 MDT 认证与回收。
 
 ## 来源与许可
 

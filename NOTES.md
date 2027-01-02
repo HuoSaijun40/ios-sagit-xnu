@@ -2,6 +2,14 @@
 
 [项目首页](README.md) · [构建内核](xnu/README.md) · [存储与日志](docs/STORAGE.md)
 
+## 388r 请求 HTT 和 WMI 端点
+
+387r 第一次收到 HTC READY，帧长 20 字节，额度 2，单元 2184 字节。描述符的地址匹配，高字除地址外还有置位的字段（右移三位记录为 0x06000000）。BDF 末段 720 字节仍未确认。
+
+388r-rmtfs 使用 `sagit_wifi=5 sagit_wlfw=10`，保留模式 9 作为只收 READY 的对照。新模式在 READY 后通过 CE0 依次请求 HTT（0x300）和 WMI（0x100），从 CE2 检查应答。每次都用独立的缓冲区，出错即停，保留 DMA 所需的页到重启。参考 ios_sagit 的 QcomWLAN 实现中 WLANRadio.cpp 的 advanceBoot 和 WLANCopyEngineIO.h 的 post。
+
+检查两条 `D388 wifi htc reply` 的服务号、状态和端点，最后看 `htc done` 是否为 `step=connected posted=2 accepted=2` 且 `rc=0`。两个端点应非零且互不相同。本次到此为止，未发送 HTC SETUP COMPLETE 或初始化 WMI，也未开启扫描。
+
 ## 387r 接收描述符检查
 
 386r 的实机记录显示两条 WLAN 流已绑定，CE2 完成一次提交，随后出现 `wr=1 rd=1 err=1 fsr=400 global=0` 和 `posted=1 ready=0 rc=5`。没有打印帧头。CE 的 0x1 不在 0x3e0 错误掩码内，FSR 的 0x400 仅表示上下文格式。最终读数无法还原轮询时的瞬时状态。
