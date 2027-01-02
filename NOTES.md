@@ -2,6 +2,14 @@
 
 [项目首页](README.md) · [构建内核](xnu/README.md) · [存储与日志](docs/STORAGE.md)
 
+## 389r 读取 WMI 服务能力
+
+388r 在小米 6 上成功连接 HTT（端点 1，最大长度 2000）和 WMI（端点 2，最大长度 2040）。两次应答状态都为 0，CE0 与 CE2 的读写指针分别为 2/2、3/3。BDF 最后 720 字节仍未确认。
+
+389r-rmtfs 使用 `sagit_wifi=5 sagit_wlfw=11`。模式 9 只接收 HTC READY，模式 10 仍停在端点连接。模式 11 先给 CE2 准备 8 个独立的接收页，再通过 CE0 发送 HTC SETUP COMPLETE。WMI 端点以本次连接应答为准。报文和字段偏移参考 ios_sagit 的 WLANRadio.cpp 与 WLANRadioWire.h。
+
+检查 `D389 wifi wmi done`。仅当 `step=ready`、`rc=0` 且 `mask` 为 2 或 3 时，才确认收到并解析了 SERVICE_READY。SERVICE_AVAILABLE 可选。日志记录 ABI、频段、射频链数、监管范围与内存请求。`raw` 为固件原值，`units` 按参考驱动的 33 个对端和 4 个虚拟设备估算。本轮不分配请求的内存，不发 WMI INIT，不扫描。
+
 ## 388r 请求 HTT 和 WMI 端点
 
 387r 第一次收到 HTC READY，帧长 20 字节，额度 2，单元 2184 字节。描述符的地址匹配，高字除地址外还有置位的字段（右移三位记录为 0x06000000）。BDF 末段 720 字节仍未确认。

@@ -1,6 +1,6 @@
 # 编译小米 6 的 XNU 内核
 
-[项目首页](../README.md) · [工作流](../.github/workflows/xnu.yml) · [387r 构建记录](https://github.com/HuoSaijun40/ios-sagit-xnu/actions/runs/53256122019)
+[项目首页](../README.md) · [工作流](../.github/workflows/xnu.yml) · [388r 构建记录](https://github.com/HuoSaijun40/ios-sagit-xnu/actions/runs/53261697405)
 
 当前分支为 `alpha`。构建使用 `macos_version=13.5` 选取 `xnu-8796.141.3`（Darwin 22.6），目标为 ARM64、4 KiB 页、`SAGIT` 机型。这里的 13.5 用于选择内核源码，手机上测试的是 iOS 16.5 用户空间。
 
@@ -20,11 +20,11 @@ gh run list -R "$repo" --workflow xnu.yml --branch alpha --limit 5
 
 ## 下载与核对
 
-下面以 387r 的构建编号为例。在仓库根目录运行。复查新构建时，把 `run` 换成对应的编号。先核对分支、提交和结果，再下载。旧产物可能已经过期。
+下面以 388r 的构建编号为例。在仓库根目录运行。复查新构建时，把 `run` 换成对应的编号。先核对分支、提交和结果，再下载。旧产物可能已经过期。
 
 ```sh
 repo=HuoSaijun40/ios-sagit-xnu
-run=53256122019
+run=53261697405
 gh run view "$run" -R "$repo" --json headBranch,headSha,conclusion
 gh run download "$run" -R "$repo" -n xnu-kernel -D "xnu/out/$run"
 (cd "xnu/out/$run" && shasum -a 256 -c SHA256SUMS)
@@ -49,11 +49,11 @@ gh run download "$run" -R "$repo" -n xnu-kernel -D "xnu/out/$run"
 | [0009](patches/0009-sagit-09-vfs-and-mounts.patch) | VFS 和根卷挂载 |
 | [0010](patches/0010-sagit-10-process-and-diagnostics.patch) | 进程与诊断输出 |
 | [0011](patches/0011-sagit-11-pthread-and-network.patch) | libpthread 和网络基础代码 |
-| [0012](patches/0012-sagit-12-wifi.patch) | WCN3990、MPSS、RMTFS、WLFW、ANOC2 映射、CE0 发送与 CE2 接收 |
+| [0012](patches/0012-sagit-12-wifi.patch) | WCN3990、MPSS、RMTFS、WLFW、ANOC2 映射、CE0 发送、CE2 接收与 WMI 服务能力解析 |
 
 前 11 份以 363r 为基线，统一采用 Sagit 命名。0012 还包含 Wi-Fi 所需的构建入口、UFS 分区读取、GLINK 供电及 SMEM 映射改动。只需回退 Wi-Fi 时，撤销最后一份即可。完整构建会检查 Wi-Fi 标记。
 
-387r 使用 `sagitfb_native=1` 启用原生显示，`sagitfb_noconsole` 控制接管后的屏幕日志。引导载荷的八字节格式标识保持不变。上游移植来源见[项目首页](../README.md#来源与许可)。
+388r 使用 `sagitfb_native=1` 启用原生显示，`sagitfb_noconsole` 控制接管后的屏幕日志。引导载荷的八字节格式标识保持不变。上游移植来源见[项目首页](../README.md#来源与许可)。
 
 ## 本地检查
 
@@ -70,4 +70,4 @@ python3 tools/xnu-cc.py build.log ./buildtree bsd/kern/bsd_init.c
 
 ## 引导镜像还缺哪些文件
 
-[mkpayload.py](../tools/mkpayload.py) 将内核、ADT 和启动参数封装为 `SWEETXNU` 载荷。实测镜像使用带扩展的 kernelcache，另需与设备匹配的 DTB 和 shim。仓库中的 [shim/build.sh](../shim/build.sh) 使用旧的 v2 头部和本地 DTB 路径，不能直接复现实测的 4 KiB 页、v0 头部镜像。388r-rmtfs 还依赖专用 shim 在启动时预留 RMTFS 和 MSA 内存，单独追加参数无法替代这一步。
+[mkpayload.py](../tools/mkpayload.py) 将内核、ADT 和启动参数封装为 `SWEETXNU` 载荷。实测镜像使用带扩展的 kernelcache，另需与设备匹配的 DTB 和 shim。仓库中的 [shim/build.sh](../shim/build.sh) 使用旧的 v2 头部和本地 DTB 路径，不能直接复现实测的 4 KiB 页、v0 头部镜像。389r-rmtfs 还依赖专用 shim 在启动时预留 RMTFS 和 MSA 内存，单独追加参数无法替代这一步。

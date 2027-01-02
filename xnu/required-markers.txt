@@ -83,3 +83,6 @@ wifi rx done step=
 wifi htc post svc=
 wifi htc reply n=
 wifi htc done step=
+wifi wmi post id=5
+wifi wmi caps bands=
+wifi wmi done step=
