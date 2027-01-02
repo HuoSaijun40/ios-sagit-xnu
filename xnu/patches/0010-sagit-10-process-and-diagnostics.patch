@@ -165,7 +165,7 @@ index c64e636..ab41cca 100644
  			break;
  		case 3:
 diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
-index 4df41ba..1c14c36 100644
+index 4df41ba..e4317f0 100644
 --- a/bsd/kern/bsd_init.c
 +++ b/bsd/kern/bsd_init.c
 @@ -148,6 +148,24 @@
@@ -185,7 +185,7 @@ index 4df41ba..1c14c36 100644
 +TUNABLE(int, sagit_verbose, "sagit_verbose", 0);
 +
 +/*
-+ * 0292: per-call AppleKeyStore logging only (SweetKeyStore.cpp).  sagit_verbose
++ * 0292: per-call AppleKeyStore logging only (SagitKeyStore.cpp).  sagit_verbose
 + * also turns on the fork/wait/AST probes below and that flood stalled the box
 + * ~3 s into the boot (v339r), so this switch prints the AKS calls alone.
 + */
@@ -1504,7 +1504,7 @@ index 4df41ba..1c14c36 100644
 +}
 +
 +/*
-+ * 0289: data-migration probe.  ios-sweet found the same shape of quiet on
++ * 0289: data-migration probe.  The upstream port found the same shape of quiet on
 + * their port: after watchdogd was fixed the console went silent because
 + * backboardd holds SpringBoard in BKSSystemShellService _checkIn until the
 + * DataMigration run returns.  The decision is made from a handful of files
@@ -2223,7 +2223,7 @@ index 407a18b..72d6d01 100644
  			error = ENOENT;
  			goto out;
 diff --git a/bsd/kern/kern_shutdown.c b/bsd/kern/kern_shutdown.c
-index 20d9d47..71080c3 100644
+index 20d9d47..372685c 100644
 --- a/bsd/kern/kern_shutdown.c
 +++ b/bsd/kern/kern_shutdown.c
 @@ -179,6 +179,32 @@ reboot_kernel(int howto, char *message)
@@ -2244,7 +2244,7 @@ index 20d9d47..71080c3 100644
 +	 * this port never parses -- so a mismatch says nothing about whether the task
 +	 * can run.  Log it and let the caller continue.
 +	 *
-+	 * The reference port fixes this at the source instead: ios-sweet patch 0035
++	 * Upstream patch 0035
 +	 * attaches real code-signing blobs (CS_SIGNED + entitlements) from a built-in
 +	 * MAC policy, so csops answers with the true identifier.  Until that is
 +	 * ported, keeping the boot alive is worth more than the check.

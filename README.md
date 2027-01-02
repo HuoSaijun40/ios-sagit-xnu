@@ -2,11 +2,11 @@
 
 `ios-sagit-xnu` 将 Apple 开源的 XNU 内核移植到小米 6（`sagit`，骁龙 835 / MSM8998），搭配 iPhone X 的 iOS 16.5 用户空间运行。
 
-**alpha · 383r**　[内核提交](https://github.com/HuoSaijun40/ios-sagit-xnu/commit/6bff0fbe) · [构建记录](https://github.com/HuoSaijun40/ios-sagit-xnu/actions/runs/53159358424) · [切换到 main](https://github.com/HuoSaijun40/ios-sagit-xnu/tree/main)
+**alpha · 387r**　[构建记录](https://github.com/HuoSaijun40/ios-sagit-xnu/actions/workflows/xnu.yml?query=branch%3Aalpha) · [切换到 main](https://github.com/HuoSaijun40/ios-sagit-xnu/tree/main)
 
 四颗小核已跑通。配合桌面测试镜像，SpringBoard 可以进入主屏，应用内上滑能回到桌面，电源键可以锁屏、关背光和唤醒。
 
-Wi-Fi 还不能扫描或联网。382r 的两个客户端都收到了 `FW_READY`。383r 开始向 WCN3990 发送配置和工作模式请求，目前只通过编译和离线验证。
+386r 已完成 WCN3990 的配置和模式切换，CE2 读写指针均前进一项，尚未确认收到 HTC READY。387r 将 Wi-Fi 独立为 [0012](xnu/patches/0012-sagit-12-wifi.patch)，进一步检查接收描述符。暂时不能扫描或联网。
 
 > **先备份。** 写入系统镜像会覆盖 `userdata` 中的 Android 用户数据。临时启动也可能写入 `cache` 和系统数据卷。请使用备用机，避免登录个人账号或存放敏感数据。
 
@@ -26,7 +26,7 @@ Wi-Fi 还不能扫描或联网。382r 的两个客户端都收到了 `FW_READY`�
 
 ## 从哪里开始
 
-- **编译内核**　[XNU 构建说明](xnu/README.md) 列出构建参数、产物校验方法和 11 份补丁的分工。
+- **编译内核**　[XNU 构建说明](xnu/README.md) 列出构建参数、产物校验方法和 12 份补丁的分工。
 - **排查启动问题**　[移植记录](NOTES.md) 说明这个版本的测试条件和日志判据。[存储与日志](docs/STORAGE.md) 介绍 APFS 卷、分区识别和 `SAGITLOG` 格式。
 - **阅读源码**　[shim](shim/) 负责引导，[tools](tools/) 提供设备树和载荷工具，[xnu/patches](xnu/patches/) 保存内核改动。[中文站点](site/) 可以在本地浏览。
 
@@ -38,10 +38,10 @@ Wi-Fi 还不能扫描或联网。382r 的两个客户端都收到了 `FW_READY`�
 
 ```sh
 fastboot devices
-fastboot boot shim-boot-4k-v383r-rmtfs.img
+fastboot boot shim-boot-4k-v387r-rmtfs.img
 ```
 
-本次 Wi-Fi 测试使用带 `-rmtfs` 后缀的镜像。进入桌面约 60 秒后再重启并提取本次日志。普通 383r 只用于 MDT 认证与回收。
+本次 Wi-Fi 测试使用带 `-rmtfs` 后缀的镜像。进入桌面约 60 秒后再重启并提取本次日志。从 387r 开始，原生显示参数使用 `sagitfb_native=1`。普通 387r 只用于 MDT 认证与回收。
 
 ## 来源与许可
 

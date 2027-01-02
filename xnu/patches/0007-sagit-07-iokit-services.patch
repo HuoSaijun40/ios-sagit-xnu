@@ -10197,7 +10197,7 @@ index 0000000..e39c7fd
 +#endif /* !_IOBLOCKSTORAGEDEVICE_H */
 diff --git a/iokit/IOStorageFamily/IOBlockStorageDriver.cpp b/iokit/IOStorageFamily/IOBlockStorageDriver.cpp
 new file mode 100644
-index 0000000..f38a693
+index 0000000..ae05e40
 --- /dev/null
 +++ b/iokit/IOStorageFamily/IOBlockStorageDriver.cpp
 @@ -0,0 +1,3595 @@
@@ -10399,7 +10399,7 @@ index 0000000..f38a693
 +#if defined(ARM64_BOARD_CONFIG_SAGIT)
 +    /*
 +     * This driver is matched during platform start -- registerService() runs
-+     * startMatching() synchronously, from SweetPlatformExpert::start().  At
++     * startMatching() synchronously, from SagitPlatformExpert::start().  At
 +     * that point three of the four things the stock start() does are unsafe:
 +     *
 +     *   open(this)            walks gIOGeneralInterest, which IOKit has not
@@ -26762,7 +26762,7 @@ index 7a32a23..17a08ed 100644
  		}
  
 diff --git a/iokit/Kernel/IOService.cpp b/iokit/Kernel/IOService.cpp
-index 8559a66..26c1f9e 100644
+index 8559a66..b6eef3b 100644
 --- a/iokit/Kernel/IOService.cpp
 +++ b/iokit/Kernel/IOService.cpp
 @@ -5116,6 +5116,12 @@ IOService::publishHiddenMediaApplier(const OSObject * entry, void * context)
@@ -26801,7 +26801,7 @@ index 8559a66..26c1f9e 100644
 +	 *   panic(cpu 1 caller ...): IOService.cpp:5129 Assertion failed: iomediaClass
 +	 *
 +	 * Without the class there is no media to unhide, so treat it as "nothing
-+	 * was being hidden".  Same fix as ios-sweet patch 0022.
++	 * was being hidden".  Same fix as the upstream port patch 0022.
 +	 */
 +	if (!iomediaClass) {
 +		wasHiding = false;
@@ -27057,7 +27057,7 @@ index d74c063..84086c0 100644
  	}
 diff --git a/iokit/Kernel/arm/SagitUFSStorage.cpp b/iokit/Kernel/arm/SagitUFSStorage.cpp
 new file mode 100644
-index 0000000..8e56a9b
+index 0000000..828e4fd
 --- /dev/null
 +++ b/iokit/Kernel/arm/SagitUFSStorage.cpp
 @@ -0,0 +1,2219 @@
@@ -27905,7 +27905,7 @@ index 0000000..8e56a9b
 +/*
 + * Publishing.
 + *
-+ * Called once from SweetPlatformExpert::start(), early enough that the media
++ * Called once from SagitPlatformExpert::start(), early enough that the media
 + * tree exists before bsd_init's vfs_mountroot() runs.  registerService() ends
 + * with startMatching(), so IOBlockStorageDriver finds the device on its own.
 + */
@@ -29282,14 +29282,14 @@ index 0000000..8e56a9b
 +#endif /* SAGIT */
 diff --git a/iokit/Kernel/arm/SagitWatchdog.cpp b/iokit/Kernel/arm/SagitWatchdog.cpp
 new file mode 100644
-index 0000000..b68da36
+index 0000000..36cadbf
 --- /dev/null
 +++ b/iokit/Kernel/arm/SagitWatchdog.cpp
 @@ -0,0 +1,114 @@
 +/*
 + * Built-in IOWatchdog for sagit.
 + *
-+ * Ported from the reference port (ios-sweet patches 0040 + 0045).
++ * Adapted from upstream (patches 0040 + 0045).
 + *
 + * watchdogd -- a launchd job that panics the system (_PanicOnCrash) if it
 + * dies -- opens IOServiceMatching("IOWatchdog") with type 1 and calls
@@ -29401,18 +29401,18 @@ index 0000000..b68da36
 +}
 +#endif /* SAGIT */
 \ No newline at end of file
-diff --git a/iokit/Kernel/arm/SweetEntitlements.cpp b/iokit/Kernel/arm/SweetEntitlements.cpp
+diff --git a/iokit/Kernel/arm/SagitEntitlements.cpp b/iokit/Kernel/arm/SagitEntitlements.cpp
 new file mode 100644
-index 0000000..e1b85ed
+index 0000000..2a640e1
 --- /dev/null
-+++ b/iokit/Kernel/arm/SweetEntitlements.cpp
++++ b/iokit/Kernel/arm/SagitEntitlements.cpp
 @@ -0,0 +1,184 @@
 +/*
-+ * Entitlements for the SAGIT built-in AMFI interface (bsd/kern/sweet_amfi.c).
++ * Entitlements for the SAGIT built-in AMFI interface (bsd/kern/sagit_amfi.c).
 + *
 + * Apple's AMFI keeps a CoreEntitlements context per code signature; that
 + * library is closed. Here each signature with an XML entitlements blob gets
-+ * a SweetEntitlements object: the blob parsed into an OSDictionary (the
++ * a SagitEntitlements object: the blob parsed into an OSDictionary (the
 + * representation IOKit and the kernel KPIs hand out) plus the original XML,
 + * which csops(CS_OPS_ENTITLEMENTS_BLOB) returns. The blob was already
 + * checked against the code directory by csblob_get_entitlements().
@@ -29428,8 +29428,8 @@ index 0000000..e1b85ed
 +#include <libkern/c++/OSUnserialize.h>
 +#include <kern/cs_blobs.h>
 +
-+class SweetEntitlements : public OSObject {
-+	OSDeclareDefaultStructors(SweetEntitlements);
++class SagitEntitlements : public OSObject {
++	OSDeclareDefaultStructors(SagitEntitlements);
 +
 +public:
 +	OSDictionary *dict;
@@ -29440,16 +29440,16 @@ index 0000000..e1b85ed
 +	void free(void) APPLE_KEXT_OVERRIDE;
 +};
 +
-+OSDefineMetaClassAndStructors(SweetEntitlements, OSObject);
++OSDefineMetaClassAndStructors(SagitEntitlements, OSObject);
 +
 +bool
-+SweetEntitlements::init(void)
++SagitEntitlements::init(void)
 +{
 +	return OSObject::init();
 +}
 +
 +void
-+SweetEntitlements::free(void)
++SagitEntitlements::free(void)
 +{
 +	OSSafeReleaseNULL(dict);
 +	if (xml) {
@@ -29459,16 +29459,16 @@ index 0000000..e1b85ed
 +	OSObject::free();
 +}
 +
-+static SweetEntitlements *
-+sweet_ent(const void *obj)
++static SagitEntitlements *
++sagit_ent(const void *obj)
 +{
-+	return OSDynamicCast(SweetEntitlements, (OSObject *)(uintptr_t)obj);
++	return OSDynamicCast(SagitEntitlements, (OSObject *)(uintptr_t)obj);
 +}
 +
 +extern "C" {
 +/* Parsed entitlements for one XML blob (header included), or NULL. Retained. */
 +void *
-+sweet_entitlements_create(const CS_GenericBlob *blob, size_t blob_len)
++sagit_entitlements_create(const CS_GenericBlob *blob, size_t blob_len)
 +{
 +	if (blob == NULL || blob_len <= sizeof(CS_GenericBlob) ||
 +	    ntohl(blob->magic) != CSMAGIC_EMBEDDED_ENTITLEMENTS ||
@@ -29493,7 +29493,7 @@ index 0000000..e1b85ed
 +		return NULL;
 +	}
 +
-+	SweetEntitlements *ent = OSTypeAlloc(SweetEntitlements);
++	SagitEntitlements *ent = OSTypeAlloc(SagitEntitlements);
 +	CS_GenericBlob *xml = (CS_GenericBlob *)kalloc_data(blob_len, Z_WAITOK);
 +	if (ent == NULL || !ent->init() || xml == NULL) {
 +		OSSafeReleaseNULL(ent);
@@ -29512,9 +29512,9 @@ index 0000000..e1b85ed
 +
 +/* The entitlements as an OSDictionary. Retained. */
 +void *
-+sweet_entitlements_copy_dict(const void *obj)
++sagit_entitlements_copy_dict(const void *obj)
 +{
-+	SweetEntitlements *ent = sweet_ent(obj);
++	SagitEntitlements *ent = sagit_ent(obj);
 +	if (ent == NULL) {
 +		return NULL;
 +	}
@@ -29524,9 +29524,9 @@ index 0000000..e1b85ed
 +
 +/* A kalloc_data copy of the XML blob; the caller frees it (blob length). */
 +bool
-+sweet_entitlements_copy_xml(const void *obj, CS_GenericBlob **out)
++sagit_entitlements_copy_xml(const void *obj, CS_GenericBlob **out)
 +{
-+	SweetEntitlements *ent = sweet_ent(obj);
++	SagitEntitlements *ent = sagit_ent(obj);
 +	if (ent == NULL) {
 +		return false;
 +	}
@@ -29541,17 +29541,17 @@ index 0000000..e1b85ed
 +
 +/* name is true (a boolean entitlement). */
 +bool
-+sweet_entitlements_bool(const void *obj, const char *name)
++sagit_entitlements_bool(const void *obj, const char *name)
 +{
-+	SweetEntitlements *ent = sweet_ent(obj);
++	SagitEntitlements *ent = sagit_ent(obj);
 +	return ent != NULL && ent->dict->getObject(name) == kOSBooleanTrue;
 +}
 +
 +/* name is the string value, or an array containing it. */
 +bool
-+sweet_entitlements_string(const void *obj, const char *name, const char *value)
++sagit_entitlements_string(const void *obj, const char *name, const char *value)
 +{
-+	SweetEntitlements *ent = sweet_ent(obj);
++	SagitEntitlements *ent = sagit_ent(obj);
 +	if (ent == NULL || value == NULL) {
 +		return false;
 +	}
@@ -29572,17 +29572,17 @@ index 0000000..e1b85ed
 +
 +/* Number of entitlements. */
 +unsigned int
-+sweet_entitlements_count(const void *obj)
++sagit_entitlements_count(const void *obj)
 +{
-+	SweetEntitlements *ent = sweet_ent(obj);
++	SagitEntitlements *ent = sagit_ent(obj);
 +	return ent != NULL ? ent->dict->getCount() : 0;
 +}
 +
 +/* The value of name, or NULL. Retained. */
 +void *
-+sweet_entitlements_copy_object(const void *obj, const char *name)
++sagit_entitlements_copy_object(const void *obj, const char *name)
 +{
-+	SweetEntitlements *ent = sweet_ent(obj);
++	SagitEntitlements *ent = sagit_ent(obj);
 +	OSObject *v = ent != NULL ? ent->dict->getObject(name) : NULL;
 +	if (v != NULL) {
 +		v->retain();
@@ -29591,11 +29591,11 @@ index 0000000..e1b85ed
 +}
 +}
 +#endif /* SAGIT */
-diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+diff --git a/iokit/Kernel/arm/SagitFramebuffer.cpp b/iokit/Kernel/arm/SagitFramebuffer.cpp
 new file mode 100644
-index 0000000..5975ee7
+index 0000000..2ec4f76
 --- /dev/null
-+++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SagitFramebuffer.cpp
 @@ -0,0 +1,1087 @@
 +/*
 + * Built-in IOMobileFramebuffer for SAGIT: the ABL's continuous-splash
@@ -29626,9 +29626,9 @@ index 0000000..5975ee7
 + *
 + * The panel memory itself is published as an IOSurface and returned as the
 + * default framebuffer surface. The first usable presentation takes over
-+ * the console pixels by default. sweetfb_noconsole=0 keeps the overlay.
++ * the console pixels by default. sagitfb_noconsole=0 keeps the overlay.
 + */
-+#include "SweetSurface.h"
++#include "SagitSurface.h"
 +
 +#if defined(SAGIT)
 +#include <IOKit/IOService.h>
@@ -29662,7 +29662,7 @@ index 0000000..5975ee7
 +void sagit_frame_report(void);
 +int sagit_wled_power(int on);
 +
-+/* SweetPlatformExpert.cpp: create the display service on the nub it belongs to. */
++/* SagitPlatformExpert.cpp: create the display service on the nub it belongs to. */
 +void sagit_fb_attach_nub(IOService *nub);
 +}
 +
@@ -29685,33 +29685,33 @@ index 0000000..5975ee7
 +}
 +
 +enum {
-+	kSweetFBGetLayerDefaultSurface  = 3,
-+	kSweetFBSwapBegin               = 4,
-+	kSweetFBSwapEnd                 = 5,
-+	kSweetFBSwapWait                = 6,
-+	kSweetFBGetID                   = 7,
-+	kSweetFBGetDisplaySize          = 8,
-+	kSweetFBRequestPowerChange      = 12,
-+	kSweetFBIsMainDisplay           = 18,
-+	kSweetFBGetDotPitch             = 28,
-+	kSweetFBNotifications           = 72,
++	kSagitFBGetLayerDefaultSurface  = 3,
++	kSagitFBSwapBegin               = 4,
++	kSagitFBSwapEnd                 = 5,
++	kSagitFBSwapWait                = 6,
++	kSagitFBGetID                   = 7,
++	kSagitFBGetDisplaySize          = 8,
++	kSagitFBRequestPowerChange      = 12,
++	kSagitFBIsMainDisplay           = 18,
++	kSagitFBGetDotPitch             = 28,
++	kSagitFBNotifications           = 72,
 +};
 +
-+#define SWEET_FB_SWAP_REC_SIZE          0x46c
-+#define SWEET_FB_LAYERS                 4
-+#define SWEET_FB_NOTIFY_TYPES           8
-+#define SWEET_FB_NOTIFY_VSYNC           5
-+#define SWEET_FB_VSYNC_NS               (1000000000ULL / 60)
-+#define SWEET_FB_DOT_PITCH              458     /* ppi, as the iPhone X panel */
++#define SAGIT_FB_SWAP_REC_SIZE          0x46c
++#define SAGIT_FB_LAYERS                 4
++#define SAGIT_FB_NOTIFY_TYPES           8
++#define SAGIT_FB_NOTIFY_VSYNC           5
++#define SAGIT_FB_VSYNC_NS               (1000000000ULL / 60)
++#define SAGIT_FB_DOT_PITCH              458     /* ppi, as the iPhone X panel */
 +/*
 + * The userland only carries layout data for real iPhone screens, and this is
 + * an iPhone10,3 image: present the display as the iPhone X panel (1125x2436,
 + * 375x812 points at 3x) and show the centred part of it on the 1080x1920
-+ * panel.  Boot-arg sweetfb_native=1 reports the real panel size instead.
++ * panel.  Boot-arg sagitfb_native=1 reports the real panel size instead.
 + */
-+#define SWEET_FB_LOGICAL_W              1125
-+#define SWEET_FB_LOGICAL_H              2436
-+#define SWEET_FB_FORMAT_BGRA            0x42475241
++#define SAGIT_FB_LOGICAL_W              1125
++#define SAGIT_FB_LOGICAL_H              2436
++#define SAGIT_FB_FORMAT_BGRA            0x42475241
 +
 +/*
 + * mi 6 (sagit) fallback display.  The shim always fills PE_Video from FB_BASE
@@ -29736,7 +29736,7 @@ index 0000000..5975ee7
 + * anything.
 + */
 +static void
-+sweet_set_prop_number(OSDictionary *dict, const char *key, UInt64 value,
++sagit_set_prop_number(OSDictionary *dict, const char *key, UInt64 value,
 +    UInt32 bits)
 +{
 +	OSNumber *num = OSNumber::withNumber(value, bits);
@@ -29778,14 +29778,14 @@ index 0000000..5975ee7
 +	int32_t       fOffX, fOffY;             /* logical origin of the panel */
 +	uintptr_t     fPixels;          /* kernel mapping of the panel memory */
 +	IOMemoryMap  *fMap;
-+	SweetSurface *fSurface;         /* the panel memory as an IOSurface */
++	SagitSurface *fSurface;         /* the panel memory as an IOSurface */
 +	IOLock       *fLock;            /* swaps and client list */
 +	OSArray      *fClients;
 +	uint32_t      fSwapID;
 +	IOLock       *fPanelLock;
 +	bool          fPowerOff, fFading, fPending, fWLED, fWakeRetry;
 +	unsigned      fFadeStep;
-+	uint8_t       fDeferred[SWEET_FB_SWAP_REC_SIZE];
++	uint8_t       fDeferred[SAGIT_FB_SWAP_REC_SIZE];
 +	static void fadeThread(void *arg, wait_result_t result);
 +	void fadeStepLocked(unsigned step);
 +	void displayPower(bool on);
@@ -29812,8 +29812,8 @@ index 0000000..5975ee7
 +	AppleCLCD          *fFB;
 +	task_t              fTask;
 +	mach_port_t         fPort;
-+	io_user_reference_t fFunc[SWEET_FB_NOTIFY_TYPES];
-+	io_user_reference_t fRefcon[SWEET_FB_NOTIFY_TYPES];
++	io_user_reference_t fFunc[SAGIT_FB_NOTIFY_TYPES];
++	io_user_reference_t fRefcon[SAGIT_FB_NOTIFY_TYPES];
 +
 +	bool initWithTask(task_t owningTask, void *securityID, UInt32 type) APPLE_KEXT_OVERRIDE;
 +	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
@@ -29836,7 +29836,7 @@ index 0000000..5975ee7
 +IOService *
 +AppleCLCD::probe(IOService *provider, SInt32 *score)
 +{
-+	printf("SWEET FB: AppleCLCD matched provider %s\n",
++	printf("SAGIT FB: AppleCLCD matched provider %s\n",
 +	    provider && provider->getName() ? provider->getName() : "?");
 +	return IOService::probe(provider, score);
 +}
@@ -29846,7 +29846,7 @@ index 0000000..5975ee7
 +{
 +	PE_Video video;
 +
-+	printf("SWEET FB: AppleCLCD start\n");
++	printf("SAGIT FB: AppleCLCD start\n");
 +	/*
 +	 * Off by default while we bisect: this driver wires and maps the splash
 +	 * physical range, and launchd_cache_loader started dying right after the
@@ -29857,16 +29857,16 @@ index 0000000..5975ee7
 +
 +		PE_parse_boot_argn("sagitfb", &enable, sizeof(enable));
 +		if (!enable) {
-+			printf("SWEET FB: disabled (boot-arg sagitfb=0)\n");
++			printf("SAGIT FB: disabled (boot-arg sagitfb=0)\n");
 +			return false;
 +		}
 +	}
 +	if (!IOService::start(provider)) {
-+		printf("SWEET FB: super start failed\n");
++		printf("SAGIT FB: super start failed\n");
 +		return false;
 +	}
 +	int quiet = 1;
-+	PE_parse_boot_argn("sweetfb_noconsole", &quiet, sizeof(quiet));
++	PE_parse_boot_argn("sagitfb_noconsole", &quiet, sizeof(quiet));
 +	fTakeConsole = quiet != 0;
 +	PE_current_console(&video);
 +	fPhys = video.v_baseAddr;
@@ -29879,7 +29879,7 @@ index 0000000..5975ee7
 +		fWidth = SAGIT_FB_WIDTH;
 +		fHeight = SAGIT_FB_HEIGHT;
 +		fRowBytes = SAGIT_FB_ROWBYTES;
-+		printf("SWEET FB: no boot framebuffer, using cont_splash_mem 0x%llx\n",
++		printf("SAGIT FB: no boot framebuffer, using cont_splash_mem 0x%llx\n",
 +		    (long long)fPhys);
 +	}
 +	if (fRowBytes < fWidth * 4) {
@@ -29888,13 +29888,13 @@ index 0000000..5975ee7
 +	{
 +		int native = 0;
 +
-+		PE_parse_boot_argn("sweetfb_native", &native, sizeof(native));
++		PE_parse_boot_argn("sagitfb_native", &native, sizeof(native));
 +		fLogicalW = fWidth;
 +		fLogicalH = fHeight;
-+		if (!native && fWidth <= SWEET_FB_LOGICAL_W &&
-+		    fHeight <= SWEET_FB_LOGICAL_H) {
-+			fLogicalW = SWEET_FB_LOGICAL_W;
-+			fLogicalH = SWEET_FB_LOGICAL_H;
++		if (!native && fWidth <= SAGIT_FB_LOGICAL_W &&
++		    fHeight <= SAGIT_FB_LOGICAL_H) {
++			fLogicalW = SAGIT_FB_LOGICAL_W;
++			fLogicalH = SAGIT_FB_LOGICAL_H;
 +		}
 +		fOffX = (int32_t)(fLogicalW - fWidth) / 2;
 +		fOffY = (int32_t)(fLogicalH - fHeight) / 2;
@@ -29907,7 +29907,7 @@ index 0000000..5975ee7
 +	PE_parse_boot_argn("sagit_wled", &wled, sizeof(wled));
 +	fWLED = wled != 0 && fWidth == 1080 && fHeight == 1920;
 +	fClients = OSArray::withCapacity(4);
-+	fSurface = sweet_surface_create_physical(fPhys, fWidth, fHeight, fRowBytes, SWEET_FB_FORMAT_BGRA);
++	fSurface = sagit_surface_create_physical(fPhys, fWidth, fHeight, fRowBytes, SAGIT_FB_FORMAT_BGRA);
 +	fPixels = fSurface != NULL ? fSurface->kernelAddress() : 0;
 +	/* Only the diagnostic timers use the work loop. */
 +	IOWorkLoop *sharedLoop = getWorkLoop();
@@ -29917,11 +29917,11 @@ index 0000000..5975ee7
 +		fWorkLoop = IOWorkLoop::workLoop();
 +	}
 +	if (fLock == NULL || fPanelLock == NULL || fClients == NULL || fPixels == 0 || fWorkLoop == NULL) {
-+		printf("SWEET FB: setup failed\n");
++		printf("SAGIT FB: setup failed\n");
 +		OSSafeReleaseNULL(fSurface);    /* stays published: also held by the table */
 +		return false;
 +	}
-+	printf("SWEET FB: work loop %s\n", sharedLoop ? "platform" : "private");
++	printf("SAGIT FB: work loop %s\n", sharedLoop ? "platform" : "private");
 +	fVsyncRunning = false;
 +	fVsyncCount = 0;
 +	fReport = IOTimerEventSource::timerEventSource(this,
@@ -29944,7 +29944,7 @@ index 0000000..5975ee7
 +	setProperty("RowBytes", fRowBytes, 32);
 +	setProperty("BitsPerPixel", 32ULL, 32);
 +	setProperty("PixelFormat", "BGRA");
-+	setProperty("dot-pitch", SWEET_FB_DOT_PITCH, 32);
++	setProperty("dot-pitch", SAGIT_FB_DOT_PITCH, 32);
 +	setProperty("IOMFBSupportsXFlip", false);
 +	setProperty("IOMFBSupportsYFlip", false);
 +
@@ -29957,61 +29957,61 @@ index 0000000..5975ee7
 +		OSDictionary *refresh = OSDictionary::withCapacity(6);
 +
 +		if (alignment != NULL) {
-+			sweet_set_prop_number(alignment, "DefaultStride", fRowBytes, 32);
-+			sweet_set_prop_number(alignment, "TileX_Alignment", 1, 32);
-+			sweet_set_prop_number(alignment, "TileY_Alignment", 1, 32);
-+			sweet_set_prop_number(alignment, "LinearX_Alignment", 64, 32);
-+			sweet_set_prop_number(alignment, "LinearY_Alignment", 1, 32);
-+			sweet_set_prop_number(alignment, "PlaneBaseAlignmentLinear", 64, 32);
++			sagit_set_prop_number(alignment, "DefaultStride", fRowBytes, 32);
++			sagit_set_prop_number(alignment, "TileX_Alignment", 1, 32);
++			sagit_set_prop_number(alignment, "TileY_Alignment", 1, 32);
++			sagit_set_prop_number(alignment, "LinearX_Alignment", 64, 32);
++			sagit_set_prop_number(alignment, "LinearY_Alignment", 1, 32);
++			sagit_set_prop_number(alignment, "PlaneBaseAlignmentLinear", 64, 32);
 +			setProperty("DisplayPipePlaneBaseAlignment", alignment);
 +			alignment->release();
 +		}
 +		if (stride != NULL) {
-+			sweet_set_prop_number(stride, "StrideLinearHorizontal", 64, 32);
-+			sweet_set_prop_number(stride, "StrideLinearVertical", 1, 32);
++			sagit_set_prop_number(stride, "StrideLinearHorizontal", 64, 32);
++			sagit_set_prop_number(stride, "StrideLinearVertical", 1, 32);
 +			setProperty("DisplayPipeStrideRequirements", stride);
 +			stride->release();
 +		}
 +		if (limits != NULL) {
-+			sweet_set_prop_number(limits, "MaxSrcRectWidth", fWidth, 32);
-+			sweet_set_prop_number(limits, "MaxSrcRectTotal",
++			sagit_set_prop_number(limits, "MaxSrcRectWidth", fWidth, 32);
++			sagit_set_prop_number(limits, "MaxSrcRectTotal",
 +			    (UInt64)fWidth * fHeight, 32);
-+			sweet_set_prop_number(limits, "MaxSrcBufferWidth", fWidth, 32);
-+			sweet_set_prop_number(limits, "MaxSrcBufferHeight", fHeight, 32);
-+			sweet_set_prop_number(limits, "IOMFBCompressionSupport", 0, 32);
-+			sweet_set_prop_number(limits, "IOMFBMaxCompressedSizeInBytes", 0, 32);
++			sagit_set_prop_number(limits, "MaxSrcBufferWidth", fWidth, 32);
++			sagit_set_prop_number(limits, "MaxSrcBufferHeight", fHeight, 32);
++			sagit_set_prop_number(limits, "IOMFBCompressionSupport", 0, 32);
++			sagit_set_prop_number(limits, "IOMFBMaxCompressedSizeInBytes", 0, 32);
 +			setProperty("IOMFBMaxSrcPixels", limits);
 +			limits->release();
 +		}
 +		if (scaling != NULL) {
-+			sweet_set_prop_number(scaling, "RGBLayer_MinScaleFraction", 1, 32);
-+			sweet_set_prop_number(scaling, "RGBLayer_MaxScale", 1, 32);
-+			sweet_set_prop_number(scaling, "YUVLayer_MinScaleFraction", 1, 32);
-+			sweet_set_prop_number(scaling, "YUVLayer_MaxScale", 1, 32);
++			sagit_set_prop_number(scaling, "RGBLayer_MinScaleFraction", 1, 32);
++			sagit_set_prop_number(scaling, "RGBLayer_MaxScale", 1, 32);
++			sagit_set_prop_number(scaling, "YUVLayer_MinScaleFraction", 1, 32);
++			sagit_set_prop_number(scaling, "YUVLayer_MaxScale", 1, 32);
 +			setProperty("IOMFBScalingLimits", scaling);
 +			scaling->release();
 +		}
 +		if (refresh != NULL) {
 +			UInt64 ticks = 0;
 +
-+			nanoseconds_to_absolutetime(SWEET_FB_VSYNC_NS, &ticks);
-+			sweet_set_prop_number(refresh, "displayMinRefreshInterval",
++			nanoseconds_to_absolutetime(SAGIT_FB_VSYNC_NS, &ticks);
++			sagit_set_prop_number(refresh, "displayMinRefreshInterval",
 +			    (1ULL << 32) / 60, 32);
-+			sweet_set_prop_number(refresh, "displayMinRefreshIntervalMachTime",
++			sagit_set_prop_number(refresh, "displayMinRefreshIntervalMachTime",
 +			    ticks, 64);
-+			sweet_set_prop_number(refresh, "displayMaxRefreshInterval",
++			sagit_set_prop_number(refresh, "displayMaxRefreshInterval",
 +			    (1ULL << 32) / 60, 32);
-+			sweet_set_prop_number(refresh, "displayMaxRefreshIntervalMachTime",
++			sagit_set_prop_number(refresh, "displayMaxRefreshIntervalMachTime",
 +			    ticks, 64);
-+			sweet_set_prop_number(refresh, "displayRefreshStep", 0, 32);
-+			sweet_set_prop_number(refresh, "displayRefreshStepMachTime", 0, 64);
++			sagit_set_prop_number(refresh, "displayRefreshStep", 0, 32);
++			sagit_set_prop_number(refresh, "displayRefreshStepMachTime", 0, 64);
 +			setProperty("IOMFBDisplayRefresh", refresh);
 +			refresh->release();
 +		}
 +	}
 +
 +	/* sagit_fb_attach_nub publishes the fully started service synchronously. */
-+	printf("SWEET FB: AppleCLCD %ux%u stride %u at 0x%llx, default surface %u\n",
++	printf("SAGIT FB: AppleCLCD %ux%u stride %u at 0x%llx, default surface %u\n",
 +	    fWidth, fHeight, fRowBytes, fPhys, fSurface->id);
 +
 +	/*
@@ -30037,21 +30037,21 @@ index 0000000..5975ee7
 +		 * The framework builds its display list from exactly this
 +		 * count, so a zero here is the reason CDLDisplay stays NULL.
 +		 */
-+		printf("SWEET FB: dt displays=%d\n", sagit_fb_dt_displays);
++		printf("SAGIT FB: dt displays=%d\n", sagit_fb_dt_displays);
 +
 +		{
 +			char path[128];
 +			int len = sizeof(path);
 +
 +			if (fb->getPath(path, &len, gIOServicePlane)) {
-+				printf("SWEET FB: path %s\n", path);
++				printf("SAGIT FB: path %s\n", path);
 +			} else {
-+				printf("SWEET FB: no path in IOService plane\n");
++				printf("SAGIT FB: no path in IOService plane\n");
 +			}
 +		}
 +	}
 +
-+	printf("SWEET FB: summary %ux%u stride %u at 0x%llx surface %u, "
++	printf("SAGIT FB: summary %ux%u stride %u at 0x%llx surface %u, "
 +	    "presented as %ux%u, vsyncs %llu\n",
 +	    fb->fWidth, fb->fHeight, fb->fRowBytes, (long long)fb->fPhys,
 +	    fb->fSurface ? fb->fSurface->id : 0, fb->fLogicalW, fb->fLogicalH,
@@ -30096,7 +30096,7 @@ index 0000000..5975ee7
 +	for (unsigned int i = 0; i < fClients->getCount(); i++) {
 +		IOMobileFramebufferUserClient *client =
 +		    (IOMobileFramebufferUserClient *)fClients->getObject(i);
-+		if (client->fPort != MACH_PORT_NULL && client->fFunc[SWEET_FB_NOTIFY_VSYNC]) {
++		if (client->fPort != MACH_PORT_NULL && client->fFunc[SAGIT_FB_NOTIFY_VSYNC]) {
 +			return true;
 +		}
 +	}
@@ -30127,7 +30127,7 @@ index 0000000..5975ee7
 +{
 +	AppleCLCD *fb = (AppleCLCD *)arg;
 +	uint64_t interval;
-+	nanoseconds_to_absolutetime(SWEET_FB_VSYNC_NS, &interval);
++	nanoseconds_to_absolutetime(SAGIT_FB_VSYNC_NS, &interval);
 +	uint64_t deadline = mach_absolute_time() + interval;
 +
 +	IOLockLock(fb->fLock);
@@ -30147,11 +30147,11 @@ index 0000000..5975ee7
 +		for (unsigned int i = 0; i < fb->fClients->getCount(); i++) {
 +			IOMobileFramebufferUserClient *client =
 +			    (IOMobileFramebufferUserClient *)fb->fClients->getObject(i);
-+			client->notify(SWEET_FB_NOTIFY_VSYNC, values, 6);
++			client->notify(SAGIT_FB_NOTIFY_VSYNC, values, 6);
 +		}
 +		IOLockUnlock(fb->fLock);
 +		if (count == 1 || (count % 120) == 0) {
-+			printf("SWEET FB: vsync %llu\n", count);
++			printf("SAGIT FB: vsync %llu\n", count);
 +		}
 +		/* Skip missed periods after a stall instead of sending a burst. */
 +		deadline += interval;
@@ -30194,7 +30194,7 @@ index 0000000..5975ee7
 +	return v;
 +}
 +
-+static uint32_t sweet_fb_swaps_logged;
++static uint32_t sagit_fb_swaps_logged;
 +
 +/*
 + * Nobody has ever opened this service: not one "sel" line appears in any boot
@@ -30217,7 +30217,7 @@ index 0000000..5975ee7
 +	 * NULL handler still tells us the display stack found the service, but a
 +	 * failure here would explain why it then finds no main display.
 +	 */
-+	printf("SWEET FB: %s opens the display, type %u -> 0x%x\n", name, type,
++	printf("SAGIT FB: %s opens the display, type %u -> 0x%x\n", name, type,
 +	    result);
 +
 +	return result;
@@ -30235,7 +30235,7 @@ index 0000000..5975ee7
 +}
 +
 +/*
-+ * sweet 0079, adapted for synchronous swaps. The 60 Hz notifier often has
++ * sagit 0079, adapted for synchronous swaps. The 60 Hz notifier often has
 + * zero listeners on sagit. Run a bounded fade independently, only while
 + * powering off. Serialise pixel writes separately from client notifications.
 + */
@@ -30334,7 +30334,7 @@ index 0000000..5975ee7
 +{
 +	uint32_t mask = get32(rec, 0x104);
 +
-+	for (uint32_t layer = 0; layer < SWEET_FB_LAYERS; layer++) {
++	for (uint32_t layer = 0; layer < SAGIT_FB_LAYERS; layer++) {
 +		uint32_t id = get32(rec, 0x54 + 4 * layer);
 +		const uint8_t *a = rec + 0x64 + 16 * layer;
 +		const uint8_t *b = rec + 0xc4 + 16 * layer;
@@ -30345,10 +30345,10 @@ index 0000000..5975ee7
 +		if (!(mask & (1u << layer)) || id == 0) {
 +			continue;
 +		}
-+		SweetSurface *s = sweet_surface_copy(id);
-+		if (sweet_fb_swaps_logged < 16) {
-+			sweet_fb_swaps_logged++;
-+			printf("SWEET FB: swap %u layer %u surface %u %ux%u fmt 0x%x bpr %u a %d,%d %ux%u b %d,%d %dx%d\n",
++		SagitSurface *s = sagit_surface_copy(id);
++		if (sagit_fb_swaps_logged < 16) {
++			sagit_fb_swaps_logged++;
++			printf("SAGIT FB: swap %u layer %u surface %u %ux%u fmt 0x%x bpr %u a %d,%d %ux%u b %d,%d %dx%d\n",
 +			    get32(rec, 0x50), layer, id, s ? s->width : 0, s ? s->height : 0,
 +			    s ? s->pixelFormat : 0, s ? s->bytesPerRow : 0, sx, sy, get32(a, 8),
 +			    get32(a, 12), dx, dy, w, h);
@@ -30455,7 +30455,7 @@ index 0000000..5975ee7
 +	char name[32];
 +
 +	proc_selfname(name, sizeof(name));
-+	printf("SWEET FB: %s closes the display\n", name);
++	printf("SAGIT FB: %s closes the display\n", name);
 +	if (fFB != NULL) {
 +		fFB->removeClient(this);
 +		IOLockLock(fFB->fLock);
@@ -30497,7 +30497,7 @@ index 0000000..5975ee7
 +{
 +	OSAsyncReference64 ref;
 +
-+	if (type >= SWEET_FB_NOTIFY_TYPES || fFunc[type] == 0 || fPort == MACH_PORT_NULL) {
++	if (type >= SAGIT_FB_NOTIFY_TYPES || fFunc[type] == 0 || fPort == MACH_PORT_NULL) {
 +		return;
 +	}
 +	bzero(ref, sizeof(ref));
@@ -30506,7 +30506,7 @@ index 0000000..5975ee7
 +	    kIOUserNotifyOptionCanDrop);
 +}
 +
-+static uint64_t sweet_fb_logged;        /* selectors already logged (< 64) */
++static uint64_t sagit_fb_logged;        /* selectors already logged (< 64) */
 +
 +IOReturn
 +IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args,
@@ -30519,22 +30519,22 @@ index 0000000..5975ee7
 +
 +	sagit_fb_sels++;
 +	switch (selector) {
-+	case kSweetFBGetLayerDefaultSurface:
-+		out[0] = sweet_surface_port_in_task(fFB->fSurface, fTask);
++	case kSagitFBGetLayerDefaultSurface:
++		out[0] = sagit_surface_port_in_task(fFB->fSurface, fTask);
 +		outCount = 1;
 +		break;
-+	case kSweetFBSwapBegin:
++	case kSagitFBSwapBegin:
 +		__atomic_fetch_add(&sagit_begins, 1u, __ATOMIC_RELAXED);
 +		IOLockLock(fFB->fLock);
 +		out[0] = ++fFB->fSwapID;
 +		IOLockUnlock(fFB->fLock);
 +		outCount = 1;
 +		break;
-+	case kSweetFBSwapEnd: {
++	case kSagitFBSwapEnd: {
 +		__atomic_fetch_add(&sagit_ends, 1u, __ATOMIC_RELAXED);
-+		uint8_t rec[SWEET_FB_SWAP_REC_SIZE];
++		uint8_t rec[SAGIT_FB_SWAP_REC_SIZE];
 +		if (args->structureInputDescriptor != NULL ||
-+		    args->structureInputSize < SWEET_FB_SWAP_REC_SIZE) {
++		    args->structureInputSize < SAGIT_FB_SWAP_REC_SIZE) {
 +			ret = kIOReturnBadArgument;
 +			break;
 +		}
@@ -30543,32 +30543,32 @@ index 0000000..5975ee7
 +		fFB->present(rec);
 +		break;
 +	}
-+	case kSweetFBGetID:
++	case kSagitFBGetID:
 +		out[0] = 0;
 +		outCount = 1;
 +		break;
-+	case kSweetFBGetDisplaySize:
++	case kSagitFBGetDisplaySize:
 +		out[0] = fFB->fLogicalW;
 +		out[1] = fFB->fLogicalH;
 +		outCount = 2;
 +		break;
-+	case kSweetFBIsMainDisplay:
++	case kSagitFBIsMainDisplay:
 +		out[0] = 1;
 +		outCount = 1;
 +		break;
-+	case kSweetFBGetDotPitch:
-+		out[0] = SWEET_FB_DOT_PITCH;
++	case kSagitFBGetDotPitch:
++		out[0] = SAGIT_FB_DOT_PITCH;
 +		outCount = 1;
 +		break;
-+	case kSweetFBNotifications:
++	case kSagitFBNotifications:
 +		__atomic_fetch_add(&sagit_notifies, 1u, __ATOMIC_RELAXED);
-+		if (args->scalarInputCount >= 3 && args->scalarInput[2] < SWEET_FB_NOTIFY_TYPES) {
++		if (args->scalarInputCount >= 3 && args->scalarInput[2] < SAGIT_FB_NOTIFY_TYPES) {
 +			uint32_t type = (uint32_t)args->scalarInput[2];
 +			IOLockLock(fFB->fLock);
 +			io_user_reference_t oldFunc = fFunc[type], oldRefcon = fRefcon[type];
 +			fFunc[type] = args->scalarInput[0];
 +			fRefcon[type] = args->scalarInput[1];
-+			if (type == SWEET_FB_NOTIFY_VSYNC) {
++			if (type == SAGIT_FB_NOTIFY_VSYNC) {
 +				ret = fFB->startVsyncLocked();
 +				if (ret != kIOReturnSuccess) {
 +					fFunc[type] = oldFunc;
@@ -30578,11 +30578,11 @@ index 0000000..5975ee7
 +			IOLockUnlock(fFB->fLock);
 +			char name[32];
 +			proc_selfname(name, sizeof(name));
-+			printf("SWEET FB: %s notifications type %u %s\n", name, type,
++			printf("SAGIT FB: %s notifications type %u %s\n", name, type,
 +			    args->scalarInput[0] ? "on" : "off");
 +		}
 +		break;
-+	case kSweetFBRequestPowerChange: {
++	case kSagitFBRequestPowerChange: {
 +		if (args->scalarInputCount >= 1 && args->scalarInput) {
 +			fFB->displayPower(args->scalarInput[0] != 0);
 +		}
@@ -30598,7 +30598,7 @@ index 0000000..5975ee7
 +		}
 +		break;
 +	}
-+	case kSweetFBSwapWait:
++	case kSagitFBSwapWait:
 +	default:
 +		break;
 +	}
@@ -30609,13 +30609,13 @@ index 0000000..5975ee7
 +	if (args->structureOutputDescriptor == NULL && args->structureOutput != NULL) {
 +		bzero(args->structureOutput, args->structureOutputSize);
 +	}
-+	if (selector >= 64 || !(sweet_fb_logged & (1ULL << selector))) {
++	if (selector >= 64 || !(sagit_fb_logged & (1ULL << selector))) {
 +		if (selector < 64) {
-+			sweet_fb_logged |= 1ULL << selector;
++			sagit_fb_logged |= 1ULL << selector;
 +		}
 +		char name[32];
 +		proc_selfname(name, sizeof(name));
-+		printf("SWEET FB: %s sel %u in %u/%u out %u/%u -> 0x%x\n", name, selector,
++		printf("SAGIT FB: %s sel %u in %u/%u out %u/%u -> 0x%x\n", name, selector,
 +		    args->scalarInputCount, args->structureInputSize,
 +		    args->scalarOutputCount, args->structureOutputSize, ret);
 +	}
@@ -30656,24 +30656,24 @@ index 0000000..5975ee7
 +	}
 +	fb = OSTypeAlloc(AppleCLCD);
 +	if (fb == NULL) {
-+		printf("SWEET FB: no memory for AppleCLCD\n");
++		printf("SAGIT FB: no memory for AppleCLCD\n");
 +		sagit_fb_state = 3;
 +		return;
 +	}
 +	if (!fb->init()) {
-+		printf("SWEET FB: AppleCLCD init failed\n");
++		printf("SAGIT FB: AppleCLCD init failed\n");
 +		sagit_fb_state = 3;
 +		fb->release();
 +		return;
 +	}
 +	if (!fb->attach(nub)) {
-+		printf("SWEET FB: AppleCLCD attach to %s failed\n", nub->getName());
++		printf("SAGIT FB: AppleCLCD attach to %s failed\n", nub->getName());
 +		sagit_fb_state = 3;
 +		fb->release();
 +		return;
 +	}
 +	if (!fb->start(nub)) {
-+		printf("SWEET FB: AppleCLCD start on %s failed\n", nub->getName());
++		printf("SAGIT FB: AppleCLCD start on %s failed\n", nub->getName());
 +		sagit_fb_state = 3;
 +		fb->detach(nub);
 +		fb->release();
@@ -30681,20 +30681,20 @@ index 0000000..5975ee7
 +	}
 +	fb->registerService(kIOServiceSynchronous);
 +	sagit_fb_state = 4;
-+	printf("SWEET FB: AppleCLCD attached to %s\n", nub->getName());
++	printf("SAGIT FB: AppleCLCD attached to %s\n", nub->getName());
 +}
 +#endif /* SAGIT */
-diff --git a/iokit/Kernel/arm/SweetKeyStore.cpp b/iokit/Kernel/arm/SweetKeyStore.cpp
+diff --git a/iokit/Kernel/arm/SagitKeyStore.cpp b/iokit/Kernel/arm/SagitKeyStore.cpp
 new file mode 100644
-index 0000000..203bb1c
+index 0000000..f545f8a
 --- /dev/null
-+++ b/iokit/Kernel/arm/SweetKeyStore.cpp
++++ b/iokit/Kernel/arm/SagitKeyStore.cpp
 @@ -0,0 +1,257 @@
 +/*
 + * Built-in AppleKeyStore for sagit: a device without a passcode whose system
 + * keybag is always loaded and unlocked.
 + *
-+ * Ported from the reference port (ios-sweet patch 0038).  Apple's
++ * Adapted from upstream (patch 0038).  Apple's
 + * AppleKeyStore kext is closed and SEP-backed; libaks (AppleKeyStore.framework,
 + * statically linked into keybagd) opens IOServiceMatching("AppleKeyStore"),
 + * calls selector 0, then one selector per aks_* function (iOS 16.7 numbering
@@ -30947,11 +30947,11 @@ index 0000000..203bb1c
 +	return ret;
 +}
 +#endif /* SAGIT */
-diff --git a/iokit/Kernel/arm/SweetPlatformExpert.cpp b/iokit/Kernel/arm/SweetPlatformExpert.cpp
+diff --git a/iokit/Kernel/arm/SagitPlatformExpert.cpp b/iokit/Kernel/arm/SagitPlatformExpert.cpp
 new file mode 100644
-index 0000000..db2232a
+index 0000000..a377a06
 --- /dev/null
-+++ b/iokit/Kernel/arm/SweetPlatformExpert.cpp
++++ b/iokit/Kernel/arm/SagitPlatformExpert.cpp
 @@ -0,0 +1,193 @@
 +/*
 + * Minimal device-tree platform expert for Xiaomi Mi 6 (sagit).
@@ -30968,7 +30968,7 @@ index 0000000..db2232a
 +#include <pexpert/pexpert.h>
 +#include <libkern/c++/OSData.h>
 +
-+/* SweetFramebuffer.cpp: create the display service on the nub it belongs to. */
++/* SagitFramebuffer.cpp: create the display service on the nub it belongs to. */
 +extern "C" int sagit_storage_start(IOService *platform);
 +extern "C" void sagit_storage_note_platform(IOService *platform);
 +extern "C" void sagit_fb_attach_nub(IOService *nub);
@@ -30979,8 +30979,8 @@ index 0000000..db2232a
 +extern "C" int sagit_fb_sels;
 +extern "C" int sagit_fb_dtstr;
 +
-+class SweetPlatformExpert : public IODTPlatformExpert {
-+	OSDeclareDefaultStructors(SweetPlatformExpert);
++class SagitPlatformExpert : public IODTPlatformExpert {
++	OSDeclareDefaultStructors(SagitPlatformExpert);
 +
 +public:
 +	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
@@ -30991,10 +30991,10 @@ index 0000000..db2232a
 +	bool getProductName(char *name, int maxLength) APPLE_KEXT_OVERRIDE;
 +};
 +
-+OSDefineMetaClassAndStructors(SweetPlatformExpert, IODTPlatformExpert);
++OSDefineMetaClassAndStructors(SagitPlatformExpert, IODTPlatformExpert);
 +
 +bool
-+SweetPlatformExpert::start(IOService *provider)
++SagitPlatformExpert::start(IOService *provider)
 +{
 +	IOLog("SAGIT: starting device-tree platform expert\n");
 +	if (!IODTPlatformExpert::start(provider)) {
@@ -31018,13 +31018,13 @@ index 0000000..db2232a
 +}
 +
 +const char *
-+SweetPlatformExpert::deleteList(void)
++SagitPlatformExpert::deleteList(void)
 +{
 +	return "()";
 +}
 +
 +const char *
-+SweetPlatformExpert::excludeList(void)
++SagitPlatformExpert::excludeList(void)
 +{
 +	return "('chosen', 'defaults', 'cpus', 'options')";
 +}
@@ -31054,7 +31054,7 @@ index 0000000..db2232a
 +}
 +
 +void
-+SweetPlatformExpert::processTopLevel(IORegistryEntry *root)
++SagitPlatformExpert::processTopLevel(IORegistryEntry *root)
 +{
 +	/*
 +	 * The stock implementation requires an Apple NVRAM /options node.
@@ -31127,7 +31127,7 @@ index 0000000..db2232a
 +}
 +
 +bool
-+SweetPlatformExpert::getTargetName(char *name, int maxLength)
++SagitPlatformExpert::getTargetName(char *name, int maxLength)
 +{
 +	if (name == NULL || maxLength <= 0) {
 +		return false;
@@ -31137,7 +31137,7 @@ index 0000000..db2232a
 +}
 +
 +bool
-+SweetPlatformExpert::getProductName(char *name, int maxLength)
++SagitPlatformExpert::getProductName(char *name, int maxLength)
 +{
 +	if (name == NULL || maxLength <= 0) {
 +		return false;
@@ -31146,14 +31146,14 @@ index 0000000..db2232a
 +	return true;
 +}
 +#endif /* SAGIT */
-diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+diff --git a/iokit/Kernel/arm/SagitSurface.cpp b/iokit/Kernel/arm/SagitSurface.cpp
 new file mode 100644
-index 0000000..4388669
+index 0000000..203b5b4
 --- /dev/null
-+++ b/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SagitSurface.cpp
 @@ -0,0 +1,896 @@
 +/*
-+ * Built-in IOSurface for SWEET.
++ * Built-in IOSurface for SAGIT.
 + *
 + * Apple's IOSurface kext is closed. IOSurface.framework (iOS 16.7) finds
 + * IOServiceNameMatching("IOCoreSurfaceRoot"), opens it with type 0 and
@@ -31172,14 +31172,14 @@ index 0000000..4388669
 + * The lock result tells the library where the surface lives in the
 + * caller's address space: +0 pixels, +8 shared state page (registry id,
 + * seed at +0xc), +0x10 timestamps, then id, sizes and geometry (layout in
-+ * sweet_surface_fill_result). Every surface is wired kernel memory mapped
++ * sagit_surface_fill_result). Every surface is wired kernel memory mapped
 + * into each task that creates or looks it up; mappings are counted per
 + * client and dropped on release or close.
 + *
 + * Values, notifications, accelerators and shared events are accepted and
 + * ignored (logged once per selector).
 + */
-+#include "SweetSurface.h"
++#include "SagitSurface.h"
 +
 +#if defined(SAGIT)
 +#include <IOKit/IOService.h>
@@ -31196,47 +31196,47 @@ index 0000000..4388669
 +#include <sys/systm.h>
 +
 +enum {
-+	kSweetSurfaceCreate             = 0,
-+	kSweetSurfaceLookup             = 4,
-+	kSweetSurfaceLimits             = 13,
-+	kSweetSurfaceLookupFromPort     = 34,
-+	kSweetSurfaceCreatePort         = 35,
++	kSagitSurfaceCreate             = 0,
++	kSagitSurfaceLookup             = 4,
++	kSagitSurfaceLimits             = 13,
++	kSagitSurfaceLookupFromPort     = 34,
++	kSagitSurfaceCreatePort         = 35,
 +};
 +
 +enum {
-+	kSweetSurfaceTrapIncrementUse   = 0,
-+	kSweetSurfaceTrapDecrementUse   = 1,
-+	kSweetSurfaceTrapLock           = 2,
-+	kSweetSurfaceTrapUnlock         = 3,
-+	kSweetSurfaceTrapRelease        = 4,
-+	kSweetSurfaceTrapReleaseFailed  = 5,
++	kSagitSurfaceTrapIncrementUse   = 0,
++	kSagitSurfaceTrapDecrementUse   = 1,
++	kSagitSurfaceTrapLock           = 2,
++	kSagitSurfaceTrapUnlock         = 3,
++	kSagitSurfaceTrapRelease        = 4,
++	kSagitSurfaceTrapReleaseFailed  = 5,
 +};
 +
-+#define SWEET_SURFACE_RESULT_SIZE       0xa68
-+#define SWEET_SURFACE_MAX_ID            4096
-+#define SWEET_SURFACE_MAX_DIM           16384
-+#define SWEET_SURFACE_MAX_ALLOC         (256u << 20)
-+#define SWEET_SURFACE_MAX_PROPS         (64u << 10)
-+#define SWEET_SURFACE_ROW_ALIGN         64
-+#define SWEET_SURFACE_TIMESTAMPS        0x800   /* offset in the state page */
-+#define SWEET_SURFACE_STATE_SEED        0xc     /* u32 in the state page */
++#define SAGIT_SURFACE_RESULT_SIZE       0xa68
++#define SAGIT_SURFACE_MAX_ID            4096
++#define SAGIT_SURFACE_MAX_DIM           16384
++#define SAGIT_SURFACE_MAX_ALLOC         (256u << 20)
++#define SAGIT_SURFACE_MAX_PROPS         (64u << 10)
++#define SAGIT_SURFACE_ROW_ALIGN         64
++#define SAGIT_SURFACE_TIMESTAMPS        0x800   /* offset in the state page */
++#define SAGIT_SURFACE_STATE_SEED        0xc     /* u32 in the state page */
 +#define kIOSurfaceLockReadOnly          0x1
 +
-+static IOLock       *sweet_surface_lock;
-+static SweetSurface *sweet_surface_table[SWEET_SURFACE_MAX_ID];
-+static uint32_t      sweet_surface_users[SWEET_SURFACE_MAX_ID];
-+static uint32_t      sweet_surface_next_id = 1;
-+static uint32_t      sweet_surface_creates_logged;
-+static uint64_t      sweet_surface_wired;       /* bytes of buffer surfaces */
-+#define SWEET_SURFACE_WIRED_MAX         (1536ull << 20)
++static IOLock       *sagit_surface_lock;
++static SagitSurface *sagit_surface_table[SAGIT_SURFACE_MAX_ID];
++static uint32_t      sagit_surface_users[SAGIT_SURFACE_MAX_ID];
++static uint32_t      sagit_surface_next_id = 1;
++static uint32_t      sagit_surface_creates_logged;
++static uint64_t      sagit_surface_wired;       /* bytes of buffer surfaces */
++#define SAGIT_SURFACE_WIRED_MAX         (1536ull << 20)
 +
-+OSDefineMetaClassAndStructors(SweetSurface, OSObject);
++OSDefineMetaClassAndStructors(SagitSurface, OSObject);
 +
 +void
-+SweetSurface::free()
++SagitSurface::free()
 +{
 +	if (OSDynamicCast(IOBufferMemoryDescriptor, memory) != NULL) {
-+		OSAddAtomic64(-(SInt64)allocSize, (volatile SInt64 *)&sweet_surface_wired);
++		OSAddAtomic64(-(SInt64)allocSize, (volatile SInt64 *)&sagit_surface_wired);
 +	}
 +	OSSafeReleaseNULL(kernelMap);
 +	OSSafeReleaseNULL(memory);
@@ -31245,24 +31245,24 @@ index 0000000..4388669
 +}
 +
 +uintptr_t
-+SweetSurface::kernelAddress()
++SagitSurface::kernelAddress()
 +{
 +	IOBufferMemoryDescriptor *buffer = OSDynamicCast(IOBufferMemoryDescriptor, memory);
 +	if (buffer != NULL) {
 +		return (uintptr_t)buffer->getBytesNoCopy();
 +	}
-+	IOLockLock(sweet_surface_lock);
++	IOLockLock(sagit_surface_lock);
 +	if (kernelMap == NULL && memory != NULL) {
 +		kernelMap = memory->map(kIOMapWriteCombineCache);
 +	}
-+	IOLockUnlock(sweet_surface_lock);
++	IOLockUnlock(sagit_surface_lock);
 +	return kernelMap != NULL ? (uintptr_t)kernelMap->getVirtualAddress() : 0;
 +}
 +
 +static uint32_t *
-+sweet_surface_seed(SweetSurface *s)
++sagit_surface_seed(SagitSurface *s)
 +{
-+	return (uint32_t *)((uint8_t *)s->state->getBytesNoCopy() + SWEET_SURFACE_STATE_SEED);
++	return (uint32_t *)((uint8_t *)s->state->getBytesNoCopy() + SAGIT_SURFACE_STATE_SEED);
 +}
 +
 +/*
@@ -31270,16 +31270,16 @@ index 0000000..4388669
 + * user count (creators, client mappings, kernel holders). Lock held.
 + */
 +static bool
-+sweet_surface_insert_locked(SweetSurface *s)
++sagit_surface_insert_locked(SagitSurface *s)
 +{
-+	for (uint32_t n = 0; n < SWEET_SURFACE_MAX_ID - 1; n++) {
-+		uint32_t id = sweet_surface_next_id;
-+		sweet_surface_next_id = id + 1 < SWEET_SURFACE_MAX_ID ? id + 1 : 1;
-+		if (sweet_surface_table[id] == NULL) {
++	for (uint32_t n = 0; n < SAGIT_SURFACE_MAX_ID - 1; n++) {
++		uint32_t id = sagit_surface_next_id;
++		sagit_surface_next_id = id + 1 < SAGIT_SURFACE_MAX_ID ? id + 1 : 1;
++		if (sagit_surface_table[id] == NULL) {
 +			s->id = id;
 +			s->retain();
-+			sweet_surface_table[id] = s;
-+			sweet_surface_users[id] = 1;
++			sagit_surface_table[id] = s;
++			sagit_surface_users[id] = 1;
 +			*(uint64_t *)s->state->getBytesNoCopy() = id;   /* registry id */
 +			return true;
 +		}
@@ -31289,72 +31289,72 @@ index 0000000..4388669
 +
 +/* Add a user to a surface that may have left the table (port lookups). */
 +static bool
-+sweet_surface_get(SweetSurface *s)
++sagit_surface_get(SagitSurface *s)
 +{
 +	bool ok = true;
-+	IOLockLock(sweet_surface_lock);
-+	if (sweet_surface_table[s->id] == s) {
-+		sweet_surface_users[s->id]++;
-+	} else if (sweet_surface_table[s->id] == NULL) {
++	IOLockLock(sagit_surface_lock);
++	if (sagit_surface_table[s->id] == s) {
++		sagit_surface_users[s->id]++;
++	} else if (sagit_surface_table[s->id] == NULL) {
 +		s->retain();
-+		sweet_surface_table[s->id] = s;
-+		sweet_surface_users[s->id] = 1;
++		sagit_surface_table[s->id] = s;
++		sagit_surface_users[s->id] = 1;
 +	} else {
 +		ok = false;
 +	}
-+	IOLockUnlock(sweet_surface_lock);
++	IOLockUnlock(sagit_surface_lock);
 +	return ok;
 +}
 +
 +/* Drop a user; the last one removes the surface from the table. */
 +static void
-+sweet_surface_put(SweetSurface *s)
++sagit_surface_put(SagitSurface *s)
 +{
 +	bool drop = false;
-+	IOLockLock(sweet_surface_lock);
-+	if (sweet_surface_table[s->id] == s && --sweet_surface_users[s->id] == 0) {
-+		sweet_surface_table[s->id] = NULL;
++	IOLockLock(sagit_surface_lock);
++	if (sagit_surface_table[s->id] == s && --sagit_surface_users[s->id] == 0) {
++		sagit_surface_table[s->id] = NULL;
 +		drop = true;
 +	}
-+	IOLockUnlock(sweet_surface_lock);
++	IOLockUnlock(sagit_surface_lock);
 +	if (drop) {
 +		s->release();
 +	}
 +}
 +
-+SweetSurface *
-+sweet_surface_copy(uint32_t id)
++SagitSurface *
++sagit_surface_copy(uint32_t id)
 +{
-+	SweetSurface *s = NULL;
-+	if (id == 0 || id >= SWEET_SURFACE_MAX_ID || sweet_surface_lock == NULL) {
++	SagitSurface *s = NULL;
++	if (id == 0 || id >= SAGIT_SURFACE_MAX_ID || sagit_surface_lock == NULL) {
 +		return NULL;
 +	}
-+	IOLockLock(sweet_surface_lock);
-+	s = sweet_surface_table[id];
++	IOLockLock(sagit_surface_lock);
++	s = sagit_surface_table[id];
 +	if (s != NULL) {
 +		s->retain();
 +	}
-+	IOLockUnlock(sweet_surface_lock);
++	IOLockUnlock(sagit_surface_lock);
 +	return s;
 +}
 +
 +/* The table lock; the framebuffer may publish a surface before the root starts. */
 +static void
-+sweet_surface_init_lock(void)
++sagit_surface_init_lock(void)
 +{
-+	if (sweet_surface_lock == NULL) {
++	if (sagit_surface_lock == NULL) {
 +		IOLock *lock = IOLockAlloc();
-+		if (!OSCompareAndSwapPtr(NULL, lock, &sweet_surface_lock)) {
++		if (!OSCompareAndSwapPtr(NULL, lock, &sagit_surface_lock)) {
 +			IOLockFree(lock);
 +		}
 +	}
 +}
 +
-+static SweetSurface *
-+sweet_surface_alloc(void)
++static SagitSurface *
++sagit_surface_alloc(void)
 +{
-+	sweet_surface_init_lock();
-+	SweetSurface *s = OSTypeAlloc(SweetSurface);
++	sagit_surface_init_lock();
++	SagitSurface *s = OSTypeAlloc(SagitSurface);
 +	if (s == NULL || !s->init()) {
 +		OSSafeReleaseNULL(s);
 +		return NULL;
@@ -31370,20 +31370,20 @@ index 0000000..4388669
 +}
 +
 +static bool
-+sweet_surface_publish(SweetSurface *s)
++sagit_surface_publish(SagitSurface *s)
 +{
 +	bool ok;
-+	IOLockLock(sweet_surface_lock);
-+	ok = sweet_surface_insert_locked(s);
-+	IOLockUnlock(sweet_surface_lock);
++	IOLockLock(sagit_surface_lock);
++	ok = sagit_surface_insert_locked(s);
++	IOLockUnlock(sagit_surface_lock);
 +	return ok;
 +}
 +
-+SweetSurface *
-+sweet_surface_create_physical(uint64_t phys, uint32_t width, uint32_t height,
++SagitSurface *
++sagit_surface_create_physical(uint64_t phys, uint32_t width, uint32_t height,
 +    uint32_t bytesPerRow, uint32_t pixelFormat)
 +{
-+	SweetSurface *s = sweet_surface_alloc();
++	SagitSurface *s = sagit_surface_alloc();
 +	if (s == NULL) {
 +		return NULL;
 +	}
@@ -31396,7 +31396,7 @@ index 0000000..4388669
 +	s->allocSize = (uint32_t)round_page(bytesPerRow * height);
 +	s->memory = IOMemoryDescriptor::withPhysicalAddress(phys, s->allocSize, kIODirectionInOut);
 +	s->mapCache = kIOMapWriteCombineCache;
-+	if (s->memory == NULL || !sweet_surface_publish(s)) {
++	if (s->memory == NULL || !sagit_surface_publish(s)) {
 +		s->release();
 +		return NULL;
 +	}
@@ -31404,7 +31404,7 @@ index 0000000..4388669
 +}
 +
 +mach_port_name_t
-+sweet_surface_port_in_task(SweetSurface *s, task_t task)
++sagit_surface_port_in_task(SagitSurface *s, task_t task)
 +{
 +	mach_port_name_t name = 0;
 +	IOUserClient::copyPortNameForObjectInTask(task, s, &name);
@@ -31412,77 +31412,77 @@ index 0000000..4388669
 +}
 +
 +static uint32_t
-+sweet_dict_u32(OSDictionary *dict, const char *key, uint32_t def)
++sagit_dict_u32(OSDictionary *dict, const char *key, uint32_t def)
 +{
 +	OSNumber *n = OSDynamicCast(OSNumber, dict->getObject(key));
 +	return n != NULL ? n->unsigned32BitValue() : def;
 +}
 +
 +static uint32_t
-+sweet_div_up(uint32_t a, uint32_t b)
++sagit_div_up(uint32_t a, uint32_t b)
 +{
 +	return b > 1 ? (a + b - 1) / b : a;
 +}
 +
 +static uint32_t
-+sweet_row_bytes(uint32_t width, uint32_t ew, uint32_t bpe)
++sagit_row_bytes(uint32_t width, uint32_t ew, uint32_t bpe)
 +{
-+	uint64_t row = (uint64_t)sweet_div_up(width, ew) * bpe;
-+	return (uint32_t)((row + SWEET_SURFACE_ROW_ALIGN - 1) & ~(uint64_t)(SWEET_SURFACE_ROW_ALIGN - 1));
++	uint64_t row = (uint64_t)sagit_div_up(width, ew) * bpe;
++	return (uint32_t)((row + SAGIT_SURFACE_ROW_ALIGN - 1) & ~(uint64_t)(SAGIT_SURFACE_ROW_ALIGN - 1));
 +}
 +
 +/* Geometry from the creation properties (IOSurface.h keys). */
 +static IOReturn
-+sweet_surface_layout(SweetSurface *s, OSDictionary *props)
++sagit_surface_layout(SagitSurface *s, OSDictionary *props)
 +{
 +	uint64_t end;
 +
-+	s->width = sweet_dict_u32(props, "IOSurfaceWidth", 0);
-+	s->height = sweet_dict_u32(props, "IOSurfaceHeight", 0);
-+	s->bytesPerElement = (uint16_t)sweet_dict_u32(props, "IOSurfaceBytesPerElement", 4);
-+	s->elementWidth = (uint8_t)sweet_dict_u32(props, "IOSurfaceElementWidth", 1);
-+	s->elementHeight = (uint8_t)sweet_dict_u32(props, "IOSurfaceElementHeight", 1);
-+	s->pixelFormat = sweet_dict_u32(props, "IOSurfacePixelFormat", 0);
-+	s->cacheMode = sweet_dict_u32(props, "IOSurfaceCacheMode", 0);
-+	s->offset = sweet_dict_u32(props, "IOSurfaceOffset", 0);
-+	if (s->width > SWEET_SURFACE_MAX_DIM || s->height > SWEET_SURFACE_MAX_DIM ||
++	s->width = sagit_dict_u32(props, "IOSurfaceWidth", 0);
++	s->height = sagit_dict_u32(props, "IOSurfaceHeight", 0);
++	s->bytesPerElement = (uint16_t)sagit_dict_u32(props, "IOSurfaceBytesPerElement", 4);
++	s->elementWidth = (uint8_t)sagit_dict_u32(props, "IOSurfaceElementWidth", 1);
++	s->elementHeight = (uint8_t)sagit_dict_u32(props, "IOSurfaceElementHeight", 1);
++	s->pixelFormat = sagit_dict_u32(props, "IOSurfacePixelFormat", 0);
++	s->cacheMode = sagit_dict_u32(props, "IOSurfaceCacheMode", 0);
++	s->offset = sagit_dict_u32(props, "IOSurfaceOffset", 0);
++	if (s->width > SAGIT_SURFACE_MAX_DIM || s->height > SAGIT_SURFACE_MAX_DIM ||
 +	    s->bytesPerElement > 64 || s->elementWidth == 0 || s->elementHeight == 0) {
 +		return kIOReturnBadArgument;
 +	}
-+	s->bytesPerRow = sweet_dict_u32(props, "IOSurfaceBytesPerRow",
-+	    sweet_row_bytes(s->width, s->elementWidth, s->bytesPerElement));
-+	if (s->bytesPerRow < (uint64_t)sweet_div_up(s->width, s->elementWidth) * s->bytesPerElement) {
++	s->bytesPerRow = sagit_dict_u32(props, "IOSurfaceBytesPerRow",
++	    sagit_row_bytes(s->width, s->elementWidth, s->bytesPerElement));
++	if (s->bytesPerRow < (uint64_t)sagit_div_up(s->width, s->elementWidth) * s->bytesPerElement) {
 +		return kIOReturnBadArgument;
 +	}
-+	end = (uint64_t)s->offset + (uint64_t)s->bytesPerRow * sweet_div_up(s->height, s->elementHeight);
++	end = (uint64_t)s->offset + (uint64_t)s->bytesPerRow * sagit_div_up(s->height, s->elementHeight);
 +
 +	OSArray *planes = OSDynamicCast(OSArray, props->getObject("IOSurfacePlaneInfo"));
 +	s->planeCount = 0;
 +	if (planes != NULL) {
 +		uint64_t next = s->offset;
-+		if (planes->getCount() > SWEET_SURFACE_MAX_PLANES) {
++		if (planes->getCount() > SAGIT_SURFACE_MAX_PLANES) {
 +			return kIOReturnBadArgument;
 +		}
 +		for (unsigned int i = 0; i < planes->getCount(); i++) {
 +			OSDictionary *pd = OSDynamicCast(OSDictionary, planes->getObject(i));
-+			struct sweet_surface_plane *p = &s->planes[i];
++			struct sagit_surface_plane *p = &s->planes[i];
 +			if (pd == NULL) {
 +				return kIOReturnBadArgument;
 +			}
-+			p->width = sweet_dict_u32(pd, "IOSurfacePlaneWidth", s->width);
-+			p->height = sweet_dict_u32(pd, "IOSurfacePlaneHeight", s->height);
-+			p->bytesPerElement = (uint16_t)sweet_dict_u32(pd, "IOSurfacePlaneBytesPerElement", 1);
-+			p->elementWidth = (uint8_t)sweet_dict_u32(pd, "IOSurfacePlaneElementWidth", 1);
-+			p->elementHeight = (uint8_t)sweet_dict_u32(pd, "IOSurfacePlaneElementHeight", 1);
-+			if (p->width > SWEET_SURFACE_MAX_DIM || p->height > SWEET_SURFACE_MAX_DIM ||
++			p->width = sagit_dict_u32(pd, "IOSurfacePlaneWidth", s->width);
++			p->height = sagit_dict_u32(pd, "IOSurfacePlaneHeight", s->height);
++			p->bytesPerElement = (uint16_t)sagit_dict_u32(pd, "IOSurfacePlaneBytesPerElement", 1);
++			p->elementWidth = (uint8_t)sagit_dict_u32(pd, "IOSurfacePlaneElementWidth", 1);
++			p->elementHeight = (uint8_t)sagit_dict_u32(pd, "IOSurfacePlaneElementHeight", 1);
++			if (p->width > SAGIT_SURFACE_MAX_DIM || p->height > SAGIT_SURFACE_MAX_DIM ||
 +			    p->bytesPerElement > 64 || p->elementWidth == 0 || p->elementHeight == 0) {
 +				return kIOReturnBadArgument;
 +			}
-+			p->bytesPerRow = sweet_dict_u32(pd, "IOSurfacePlaneBytesPerRow",
-+			    sweet_row_bytes(p->width, p->elementWidth, p->bytesPerElement));
-+			p->offset = sweet_dict_u32(pd, "IOSurfacePlaneOffset", (uint32_t)next);
-+			p->size = sweet_dict_u32(pd, "IOSurfacePlaneSize",
-+			    p->bytesPerRow * sweet_div_up(p->height, p->elementHeight));
++			p->bytesPerRow = sagit_dict_u32(pd, "IOSurfacePlaneBytesPerRow",
++			    sagit_row_bytes(p->width, p->elementWidth, p->bytesPerElement));
++			p->offset = sagit_dict_u32(pd, "IOSurfacePlaneOffset", (uint32_t)next);
++			p->size = sagit_dict_u32(pd, "IOSurfacePlaneSize",
++			    p->bytesPerRow * sagit_div_up(p->height, p->elementHeight));
 +			next = round_page((uint64_t)p->offset + p->size);
 +			if ((uint64_t)p->offset + p->size > end) {
 +				end = (uint64_t)p->offset + p->size;
@@ -31491,12 +31491,12 @@ index 0000000..4388669
 +		s->planeCount = planes->getCount();
 +	}
 +
-+	uint64_t alloc = sweet_dict_u32(props, "IOSurfaceAllocSize", 0);
++	uint64_t alloc = sagit_dict_u32(props, "IOSurfaceAllocSize", 0);
 +	if (alloc < end) {
 +		alloc = end;
 +	}
 +	alloc = round_page(alloc);
-+	if (alloc == 0 || alloc > SWEET_SURFACE_MAX_ALLOC) {
++	if (alloc == 0 || alloc > SAGIT_SURFACE_MAX_ALLOC) {
 +		return kIOReturnNoMemory;
 +	}
 +	s->allocSize = (uint32_t)alloc;
@@ -31504,11 +31504,11 @@ index 0000000..4388669
 +}
 +
 +/* Per-client mapping of one surface. */
-+class SweetSurfaceRef : public OSObject {
-+	OSDeclareDefaultStructors(SweetSurfaceRef);
++class SagitSurfaceRef : public OSObject {
++	OSDeclareDefaultStructors(SagitSurfaceRef);
 +
 +public:
-+	SweetSurface *surface;
++	SagitSurface *surface;
 +	IOMemoryMap  *data;
 +	IOMemoryMap  *state;
 +	uint32_t      count;
@@ -31517,15 +31517,15 @@ index 0000000..4388669
 +	void free() APPLE_KEXT_OVERRIDE;
 +};
 +
-+OSDefineMetaClassAndStructors(SweetSurfaceRef, OSObject);
++OSDefineMetaClassAndStructors(SagitSurfaceRef, OSObject);
 +
 +void
-+SweetSurfaceRef::free()
++SagitSurfaceRef::free()
 +{
 +	OSSafeReleaseNULL(data);
 +	OSSafeReleaseNULL(state);
 +	if (surface != NULL) {
-+		sweet_surface_put(surface);
++		sagit_surface_put(surface);
 +		surface->release();
 +		surface = NULL;
 +	}
@@ -31547,10 +31547,10 @@ index 0000000..4388669
 +	if (!IOService::start(provider)) {
 +		return false;
 +	}
-+	sweet_surface_init_lock();
++	sagit_surface_init_lock();
 +	setProperty(kIOUserClientClassKey, "IOSurfaceRootUserClient");
 +	registerService();
-+	printf("SWEET SURF: IOCoreSurfaceRoot registered\n");
++	printf("SAGIT SURF: IOCoreSurfaceRoot registered\n");
 +	return true;
 +}
 +
@@ -31561,9 +31561,9 @@ index 0000000..4388669
 +	IOLock  *fLock;
 +	OSArray *fRefs;
 +
-+	SweetSurfaceRef *findRef(uint32_t id, unsigned int *index);
-+	IOReturn addRef(SweetSurface *s, SweetSurfaceRef **refOut, bool &reuse);
-+	IOReturn returnSurface(SweetSurface *s, IOExternalMethodArguments *args, bool fromPort = false);
++	SagitSurfaceRef *findRef(uint32_t id, unsigned int *index);
++	IOReturn addRef(SagitSurface *s, SagitSurfaceRef **refOut, bool &reuse);
++	IOReturn returnSurface(SagitSurface *s, IOExternalMethodArguments *args, bool fromPort = false);
 +	IOReturn create(IOExternalMethodArguments *args);
 +
 +public:
@@ -31583,19 +31583,19 @@ index 0000000..4388669
 +
 +OSDefineMetaClassAndStructors(IOSurfaceRootUserClient, IOUserClient);
 +
-+static uint64_t sweet_surf_logged;      /* selectors / traps already logged (< 64) */
++static uint64_t sagit_surf_logged;      /* selectors / traps already logged (< 64) */
 +
 +static void
-+sweet_surf_log_once(const char *what, uint32_t n)
++sagit_surf_log_once(const char *what, uint32_t n)
 +{
 +	uint32_t bit = (what[0] == 't' ? 48 : 0) + n;
-+	if (bit >= 64 || (sweet_surf_logged & (1ULL << bit))) {
++	if (bit >= 64 || (sagit_surf_logged & (1ULL << bit))) {
 +		return;
 +	}
-+	sweet_surf_logged |= 1ULL << bit;
++	sagit_surf_logged |= 1ULL << bit;
 +	char name[32];
 +	proc_selfname(name, sizeof(name));
-+	printf("SWEET SURF: %s %s %u\n", name, what, n);
++	printf("SAGIT SURF: %s %s %u\n", name, what, n);
 +}
 +
 +bool
@@ -31632,11 +31632,11 @@ index 0000000..4388669
 +}
 +
 +/* Lock held. */
-+SweetSurfaceRef *
++SagitSurfaceRef *
 +IOSurfaceRootUserClient::findRef(uint32_t id, unsigned int *index)
 +{
 +	for (unsigned int i = 0; i < fRefs->getCount(); i++) {
-+		SweetSurfaceRef *ref = (SweetSurfaceRef *)fRefs->getObject(i);
++		SagitSurfaceRef *ref = (SagitSurfaceRef *)fRefs->getObject(i);
 +		if (ref->surface->id == id) {
 +			if (index != NULL) {
 +				*index = i;
@@ -31652,28 +31652,28 @@ index 0000000..4388669
 + * task the first time. Takes over the caller's user count on s.
 + */
 +IOReturn
-+IOSurfaceRootUserClient::addRef(SweetSurface *s, SweetSurfaceRef **refOut, bool &reuse)
++IOSurfaceRootUserClient::addRef(SagitSurface *s, SagitSurfaceRef **refOut, bool &reuse)
 +{
 +	/* Only LookupFromMachPort understands the cached-client sentinel.
 +	 * Hold a transient retain across result construction in all paths. */
 +	IOLockLock(fLock);
-+	SweetSurfaceRef *ref = findRef(s->id, NULL);
++	SagitSurfaceRef *ref = findRef(s->id, NULL);
 +	if (ref != NULL && ref->surface == s) {
 +		ref->retain();
 +		if (!reuse) {
 +			ref->count++;
 +		}
 +		IOLockUnlock(fLock);
-+		sweet_surface_put(s);
++		sagit_surface_put(s);
 +		*refOut = ref;
 +		return kIOReturnSuccess;
 +	}
 +	IOLockUnlock(fLock);
 +
-+	ref = OSTypeAlloc(SweetSurfaceRef);
++	ref = OSTypeAlloc(SagitSurfaceRef);
 +	if (ref == NULL || !ref->init()) {
 +		OSSafeReleaseNULL(ref);
-+		sweet_surface_put(s);
++		sagit_surface_put(s);
 +		return kIOReturnNoMemory;
 +	}
 +	s->retain();
@@ -31686,7 +31686,7 @@ index 0000000..4388669
 +		return kIOReturnVMError;
 +	}
 +	IOLockLock(fLock);
-+	SweetSurfaceRef *raced = findRef(s->id, NULL);
++	SagitSurfaceRef *raced = findRef(s->id, NULL);
 +	if (raced != NULL && raced->surface == s) {
 +		/* The same rules apply when another thread won the insert. */
 +		raced->retain();
@@ -31724,12 +31724,12 @@ index 0000000..4388669
 +
 +/* IOSurface.framework's lock result (copied to IOSurfaceClient + 0x68). */
 +static void
-+sweet_surface_fill_result(SweetSurface *s, SweetSurfaceRef *ref, uint8_t *out)
++sagit_surface_fill_result(SagitSurface *s, SagitSurfaceRef *ref, uint8_t *out)
 +{
-+	bzero(out, SWEET_SURFACE_RESULT_SIZE);
++	bzero(out, SAGIT_SURFACE_RESULT_SIZE);
 +	put64(out, 0x00, ref->data->getAddress());
 +	put64(out, 0x08, ref->state->getAddress());
-+	put64(out, 0x10, ref->state->getAddress() + SWEET_SURFACE_TIMESTAMPS);
++	put64(out, 0x10, ref->state->getAddress() + SAGIT_SURFACE_TIMESTAMPS);
 +	put32(out, 0x18, s->id);
 +	put32(out, 0x1c, s->allocSize);
 +	put32(out, 0x20, s->width);
@@ -31747,7 +31747,7 @@ index 0000000..4388669
 +	put32(out, 0x54, 1);
 +	for (uint32_t i = 0; i < s->planeCount; i++) {
 +		uint8_t *p = out + 0x68 + i * 0x80;
-+		const struct sweet_surface_plane *pl = &s->planes[i];
++		const struct sagit_surface_plane *pl = &s->planes[i];
 +		put32(p, 0x00, pl->width);
 +		put32(p, 0x04, pl->height);
 +		put32(p, 0x08, pl->bytesPerRow);
@@ -31760,7 +31760,7 @@ index 0000000..4388669
 +}
 +
 +static IOReturn
-+sweet_struct_out(IOExternalMethodArguments *args, const void *buf, uint32_t len)
++sagit_struct_out(IOExternalMethodArguments *args, const void *buf, uint32_t len)
 +{
 +	if (args->structureOutputDescriptor != NULL) {
 +		if (len > args->structureOutputDescriptor->getLength()) {
@@ -31780,25 +31780,25 @@ index 0000000..4388669
 +
 +/* Map s for this client and answer with its lock result. Takes s's user count. */
 +IOReturn
-+IOSurfaceRootUserClient::returnSurface(SweetSurface *s, IOExternalMethodArguments *args, bool fromPort)
++IOSurfaceRootUserClient::returnSurface(SagitSurface *s, IOExternalMethodArguments *args, bool fromPort)
 +{
-+	SweetSurfaceRef *ref = NULL;
++	SagitSurfaceRef *ref = NULL;
 +	bool reuse = fromPort;
 +	IOReturn ret = addRef(s, &ref, reuse);
 +	if (ret != kIOReturnSuccess) {
 +		return ret;
 +	}
-+	uint8_t *out = (uint8_t *)IOMallocZeroData(SWEET_SURFACE_RESULT_SIZE);
++	uint8_t *out = (uint8_t *)IOMallocZeroData(SAGIT_SURFACE_RESULT_SIZE);
 +	if (out == NULL) {
 +		ret = kIOReturnNoMemory;
 +	} else {
-+		sweet_surface_fill_result(s, ref, out);
++		sagit_surface_fill_result(s, ref, out);
 +		if (reuse) {
 +			/* iOS 16.5 selector 34 reuses the client by id at +0x18. */
 +			put64(out, 0, ~0ULL);
 +		}
-+		ret = sweet_struct_out(args, out, SWEET_SURFACE_RESULT_SIZE);
-+		IOFreeData(out, SWEET_SURFACE_RESULT_SIZE);
++		ret = sagit_struct_out(args, out, SAGIT_SURFACE_RESULT_SIZE);
++		IOFreeData(out, SAGIT_SURFACE_RESULT_SIZE);
 +	}
 +	if (ret != kIOReturnSuccess && !reuse) {
 +		IOLockLock(fLock);
@@ -31822,7 +31822,7 @@ index 0000000..4388669
 +
 +	if (args->structureInputDescriptor != NULL) {
 +		len = (uint32_t)args->structureInputDescriptor->getLength();
-+		if (len == 0 || len > SWEET_SURFACE_MAX_PROPS) {
++		if (len == 0 || len > SAGIT_SURFACE_MAX_PROPS) {
 +			return kIOReturnBadArgument;
 +		}
 +		copy = (char *)IOMallocData(len);
@@ -31839,41 +31839,41 @@ index 0000000..4388669
 +	OSDictionary *props = OSDynamicCast(OSDictionary, obj);
 +	if (props == NULL) {
 +		OSSafeReleaseNULL(obj);
-+		printf("SWEET SURF: create: bad property dictionary (%u bytes)\n", len);
++		printf("SAGIT SURF: create: bad property dictionary (%u bytes)\n", len);
 +		return kIOReturnBadArgument;
 +	}
 +
-+	SweetSurface *s = sweet_surface_alloc();
++	SagitSurface *s = sagit_surface_alloc();
 +	if (s == NULL) {
 +		props->release();
 +		return kIOReturnNoMemory;
 +	}
 +	s->parentID = args->scalarInputCount > 0 ? (uint32_t)args->scalarInput[0] : 0;
-+	ret = sweet_surface_layout(s, props);
++	ret = sagit_surface_layout(s, props);
 +	if (ret == kIOReturnSuccess) {
 +		IOBufferMemoryDescriptor *mem = NULL;
-+		if ((uint64_t)OSAddAtomic64(s->allocSize, (volatile SInt64 *)&sweet_surface_wired) +
-+		    s->allocSize <= SWEET_SURFACE_WIRED_MAX) {
++		if ((uint64_t)OSAddAtomic64(s->allocSize, (volatile SInt64 *)&sagit_surface_wired) +
++		    s->allocSize <= SAGIT_SURFACE_WIRED_MAX) {
 +			mem = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
 +			    kIODirectionInOut | kIOMemoryKernelUserShared, s->allocSize, page_size);
 +		}
 +		if (mem == NULL) {
-+			OSAddAtomic64(-(SInt64)s->allocSize, (volatile SInt64 *)&sweet_surface_wired);
++			OSAddAtomic64(-(SInt64)s->allocSize, (volatile SInt64 *)&sagit_surface_wired);
 +			ret = kIOReturnNoMemory;
 +		} else {
 +			bzero(mem->getBytesNoCopy(), s->allocSize);
 +			s->memory = mem;
 +			s->mapCache = kIOMapDefaultCache;
-+			if (!sweet_surface_publish(s)) {
++			if (!sagit_surface_publish(s)) {
 +				ret = kIOReturnNoResources;
 +			}
 +		}
 +	}
-+	if (ret != kIOReturnSuccess || sweet_surface_creates_logged < 64) {
++	if (ret != kIOReturnSuccess || sagit_surface_creates_logged < 64) {
 +		char name[32];
 +		proc_selfname(name, sizeof(name));
-+		sweet_surface_creates_logged++;
-+		printf("SWEET SURF: %s create id %u %ux%u fmt 0x%x bpe %u bpr %u planes %u size %u keys %u -> 0x%x\n",
++		sagit_surface_creates_logged++;
++		printf("SAGIT SURF: %s create id %u %ux%u fmt 0x%x bpe %u bpr %u planes %u size %u keys %u -> 0x%x\n",
 +		    name, s->id, s->width, s->height, s->pixelFormat, s->bytesPerElement,
 +		    s->bytesPerRow, s->planeCount, s->allocSize, props->getCount(), ret);
 +	}
@@ -31895,47 +31895,47 @@ index 0000000..4388669
 +	uint64_t arg0 = args->scalarInputCount > 0 ? args->scalarInput[0] : 0;
 +
 +	switch (selector) {
-+	case kSweetSurfaceLimits: {
++	case kSagitSurfaceLimits: {
 +		uint8_t limits[0x18] = { 0 };
-+		put32(limits, 0x0, SWEET_SURFACE_ROW_ALIGN - 1);
-+		put32(limits, 0x4, SWEET_SURFACE_ROW_ALIGN - 1);
++		put32(limits, 0x0, SAGIT_SURFACE_ROW_ALIGN - 1);
++		put32(limits, 0x4, SAGIT_SURFACE_ROW_ALIGN - 1);
 +		limits[0x16] = 1;
-+		sweet_surf_log_once("sel", selector);
-+		return sweet_struct_out(args, limits, sizeof(limits));
++		sagit_surf_log_once("sel", selector);
++		return sagit_struct_out(args, limits, sizeof(limits));
 +	}
-+	case kSweetSurfaceCreate:
++	case kSagitSurfaceCreate:
 +		return create(args);
-+	case kSweetSurfaceLookup: {
-+		SweetSurface *s = sweet_surface_copy((uint32_t)arg0);
++	case kSagitSurfaceLookup: {
++		SagitSurface *s = sagit_surface_copy((uint32_t)arg0);
 +		IOReturn ret = kIOReturnNotFound;
 +		if (s != NULL) {
-+			ret = sweet_surface_get(s) ? returnSurface(s, args) : kIOReturnNotFound;
++			ret = sagit_surface_get(s) ? returnSurface(s, args) : kIOReturnNotFound;
 +			s->release();
 +		}
-+		sweet_surf_log_once("sel", selector);
++		sagit_surf_log_once("sel", selector);
 +		return ret;
 +	}
-+	case kSweetSurfaceLookupFromPort: {
++	case kSagitSurfaceLookupFromPort: {
 +		OSObject *obj = NULL;
 +		IOReturn ret = IOUserClient::copyObjectForPortNameInTask(fTask, (mach_port_name_t)arg0, &obj);
-+		SweetSurface *s = OSDynamicCast(SweetSurface, obj);
++		SagitSurface *s = OSDynamicCast(SagitSurface, obj);
 +		if (ret == kIOReturnSuccess) {
-+			ret = (s != NULL && sweet_surface_get(s)) ? returnSurface(s, args, true) : kIOReturnBadArgument;
++			ret = (s != NULL && sagit_surface_get(s)) ? returnSurface(s, args, true) : kIOReturnBadArgument;
 +		}
 +		OSSafeReleaseNULL(obj);
-+		sweet_surf_log_once("sel", selector);
++		sagit_surf_log_once("sel", selector);
 +		return ret;
 +	}
-+	case kSweetSurfaceCreatePort: {
-+		SweetSurface *s = sweet_surface_copy((uint32_t)arg0);
++	case kSagitSurfaceCreatePort: {
++		SagitSurface *s = sagit_surface_copy((uint32_t)arg0);
 +		if (s == NULL || args->scalarOutputCount < 1) {
 +			OSSafeReleaseNULL(s);
 +			return kIOReturnNotFound;
 +		}
-+		args->scalarOutput[0] = sweet_surface_port_in_task(s, fTask);
++		args->scalarOutput[0] = sagit_surface_port_in_task(s, fTask);
 +		args->scalarOutputCount = 1;
 +		s->release();
-+		sweet_surf_log_once("sel", selector);
++		sagit_surf_log_once("sel", selector);
 +		return kIOReturnSuccess;
 +	}
 +	default:
@@ -31946,7 +31946,7 @@ index 0000000..4388669
 +		if (args->structureOutput != NULL) {
 +			bzero(args->structureOutput, args->structureOutputSize);
 +		}
-+		sweet_surf_log_once("sel", selector);
++		sagit_surf_log_once("sel", selector);
 +		return kIOReturnSuccess;
 +	}
 +}
@@ -31959,10 +31959,10 @@ index 0000000..4388669
 +}
 +
 +static IOReturn
-+sweet_surface_seed_out(SweetSurface *s, void *seedOut, bool bump)
++sagit_surface_seed_out(SagitSurface *s, void *seedOut, bool bump)
 +{
-+	uint32_t seed = bump ? OSIncrementAtomic((volatile SInt32 *)sweet_surface_seed(s)) + 1 :
-+	    *sweet_surface_seed(s);
++	uint32_t seed = bump ? OSIncrementAtomic((volatile SInt32 *)sagit_surface_seed(s)) + 1 :
++	    *sagit_surface_seed(s);
 +	if (seedOut != NULL && copyout(&seed, (user_addr_t)seedOut, sizeof(seed)) != 0) {
 +		return kIOReturnBadArgument;
 +	}
@@ -31970,13 +31970,13 @@ index 0000000..4388669
 +}
 +
 +/* Retained surface this client created or looked up, or NULL. */
-+static SweetSurface *
-+sweet_surface_held(IOLock *lock, OSArray *refs, uint32_t id)
++static SagitSurface *
++sagit_surface_held(IOLock *lock, OSArray *refs, uint32_t id)
 +{
-+	SweetSurface *s = NULL;
++	SagitSurface *s = NULL;
 +	IOLockLock(lock);
 +	for (unsigned int i = 0; i < refs->getCount(); i++) {
-+		SweetSurfaceRef *ref = (SweetSurfaceRef *)refs->getObject(i);
++		SagitSurfaceRef *ref = (SagitSurfaceRef *)refs->getObject(i);
 +		if (ref->surface->id == id) {
 +			s = ref->surface;
 +			s->retain();
@@ -31991,11 +31991,11 @@ index 0000000..4388669
 +IOSurfaceRootUserClient::trapLock(void *id, __unused void *options, void *seedOut,
 +    void *, void *, void *)
 +{
-+	SweetSurface *s = sweet_surface_held(fLock, fRefs, (uint32_t)(uintptr_t)id);
++	SagitSurface *s = sagit_surface_held(fLock, fRefs, (uint32_t)(uintptr_t)id);
 +	if (s == NULL) {
 +		return kIOReturnNotFound;
 +	}
-+	IOReturn ret = sweet_surface_seed_out(s, seedOut, false);
++	IOReturn ret = sagit_surface_seed_out(s, seedOut, false);
 +	s->release();
 +	return ret;
 +}
@@ -32004,11 +32004,11 @@ index 0000000..4388669
 +IOSurfaceRootUserClient::trapUnlock(void *id, void *options, void *seedOut,
 +    void *, void *, void *)
 +{
-+	SweetSurface *s = sweet_surface_held(fLock, fRefs, (uint32_t)(uintptr_t)id);
++	SagitSurface *s = sagit_surface_held(fLock, fRefs, (uint32_t)(uintptr_t)id);
 +	if (s == NULL) {
 +		return kIOReturnNotFound;
 +	}
-+	IOReturn ret = sweet_surface_seed_out(s, seedOut,
++	IOReturn ret = sagit_surface_seed_out(s, seedOut,
 +	    !((uintptr_t)options & kIOSurfaceLockReadOnly));
 +	s->release();
 +	return ret;
@@ -32019,7 +32019,7 @@ index 0000000..4388669
 +{
 +	unsigned int index;
 +	IOLockLock(fLock);
-+	SweetSurfaceRef *ref = findRef((uint32_t)(uintptr_t)id, &index);
++	SagitSurfaceRef *ref = findRef((uint32_t)(uintptr_t)id, &index);
 +	if (ref != NULL && --ref->count == 0) {
 +		fRefs->removeObject(index);     /* unmaps and drops the user count */
 +	}
@@ -32027,42 +32027,42 @@ index 0000000..4388669
 +	return ref != NULL ? kIOReturnSuccess : kIOReturnNotFound;
 +}
 +
-+static IOExternalTrap sweet_surface_traps[] = {
-+	[kSweetSurfaceTrapIncrementUse]  = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapUseCount },
-+	[kSweetSurfaceTrapDecrementUse]  = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapUseCount },
-+	[kSweetSurfaceTrapLock]          = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapLock },
-+	[kSweetSurfaceTrapUnlock]        = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapUnlock },
-+	[kSweetSurfaceTrapRelease]       = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapRelease },
-+	[kSweetSurfaceTrapReleaseFailed] = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapRelease },
++static IOExternalTrap sagit_surface_traps[] = {
++	[kSagitSurfaceTrapIncrementUse]  = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapUseCount },
++	[kSagitSurfaceTrapDecrementUse]  = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapUseCount },
++	[kSagitSurfaceTrapLock]          = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapLock },
++	[kSagitSurfaceTrapUnlock]        = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapUnlock },
++	[kSagitSurfaceTrapRelease]       = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapRelease },
++	[kSagitSurfaceTrapReleaseFailed] = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapRelease },
 +};
 +
 +IOExternalTrap *
 +IOSurfaceRootUserClient::getTargetAndTrapForIndex(IOService **targetP, UInt32 index)
 +{
-+	if (index >= sizeof(sweet_surface_traps) / sizeof(sweet_surface_traps[0])) {
-+		sweet_surf_log_once("trap", index);
++	if (index >= sizeof(sagit_surface_traps) / sizeof(sagit_surface_traps[0])) {
++		sagit_surf_log_once("trap", index);
 +		return NULL;
 +	}
-+	sweet_surf_log_once("trap", index);
++	sagit_surf_log_once("trap", index);
 +	*targetP = this;
-+	return &sweet_surface_traps[index];
++	return &sagit_surface_traps[index];
 +}
 +#endif /* SAGIT */
-diff --git a/iokit/Kernel/arm/SweetSurface.h b/iokit/Kernel/arm/SweetSurface.h
+diff --git a/iokit/Kernel/arm/SagitSurface.h b/iokit/Kernel/arm/SagitSurface.h
 new file mode 100644
-index 0000000..83ddb66
+index 0000000..bc2444e
 --- /dev/null
-+++ b/iokit/Kernel/arm/SweetSurface.h
++++ b/iokit/Kernel/arm/SagitSurface.h
 @@ -0,0 +1,65 @@
 +/*
-+ * Built-in IOSurface for SWEET (see SweetSurface.cpp).
++ * Built-in IOSurface for SAGIT (see SagitSurface.cpp).
 + *
-+ * Shared with SweetFramebuffer.cpp: the framebuffer looks surfaces up by
++ * Shared with SagitFramebuffer.cpp: the framebuffer looks surfaces up by
 + * id when a swap names them and publishes the panel memory itself as the
 + * default framebuffer surface.
 + */
-+#ifndef _SWEET_SURFACE_H
-+#define _SWEET_SURFACE_H
++#ifndef _SAGIT_SURFACE_H
++#define _SAGIT_SURFACE_H
 +
 +#include <pexpert/arm64/board_config.h>
 +
@@ -32072,16 +32072,16 @@ index 0000000..83ddb66
 +#include <libkern/c++/OSObject.h>
 +#include <mach/mach_types.h>
 +
-+#define SWEET_SURFACE_MAX_PLANES        20
++#define SAGIT_SURFACE_MAX_PLANES        20
 +
-+struct sweet_surface_plane {
++struct sagit_surface_plane {
 +	uint32_t width, height, bytesPerRow, offset, size;
 +	uint16_t bytesPerElement;
 +	uint8_t  elementWidth, elementHeight;
 +};
 +
-+class SweetSurface : public OSObject {
-+	OSDeclareDefaultStructors(SweetSurface);
++class SagitSurface : public OSObject {
++	OSDeclareDefaultStructors(SagitSurface);
 +
 +public:
 +	uint32_t id;
@@ -32089,7 +32089,7 @@ index 0000000..83ddb66
 +	uint16_t bytesPerElement;
 +	uint8_t  elementWidth, elementHeight;
 +	uint32_t cacheMode, planeCount, parentID;
-+	struct sweet_surface_plane planes[SWEET_SURFACE_MAX_PLANES];
++	struct sagit_surface_plane planes[SAGIT_SURFACE_MAX_PLANES];
 +
 +	IOMemoryDescriptor       *memory;       /* pixels (buffer or physical) */
 +	IOOptionBits              mapCache;     /* cache mode for user mappings */
@@ -32104,23 +32104,23 @@ index 0000000..83ddb66
 +};
 +
 +/* Retained surface for an id, or NULL. */
-+SweetSurface *sweet_surface_copy(uint32_t id);
++SagitSurface *sagit_surface_copy(uint32_t id);
 +
 +/*
 + * Publish physical memory (the panel framebuffer) as a surface. Returns a
 + * retained surface that stays in the id table until released by the caller
 + * and every user.
 + */
-+SweetSurface *sweet_surface_create_physical(uint64_t phys, uint32_t width,
++SagitSurface *sagit_surface_create_physical(uint64_t phys, uint32_t width,
 +    uint32_t height, uint32_t bytesPerRow, uint32_t pixelFormat);
 +
 +/* Send right for the surface in task (IOSurfaceLookupFromMachPort). */
-+mach_port_name_t sweet_surface_port_in_task(SweetSurface *surface, task_t task);
++mach_port_name_t sagit_surface_port_in_task(SagitSurface *surface, task_t task);
 +
 +#endif /* SAGIT */
-+#endif /* _SWEET_SURFACE_H */
++#endif /* _SAGIT_SURFACE_H */
 diff --git a/iokit/KernelConfigTables.cpp b/iokit/KernelConfigTables.cpp
-index 2b14eda..21d9f49 100644
+index 2b14eda..99020d6 100644
 --- a/iokit/KernelConfigTables.cpp
 +++ b/iokit/KernelConfigTables.cpp
 @@ -34,6 +34,95 @@
@@ -32129,26 +32129,26 @@ index 2b14eda..21d9f49 100644
      "("
 +#if defined(ARM64_BOARD_CONFIG_SAGIT)
 +    "   {"
-+    "     'IOClass'         = SweetPlatformExpert;"
++    "     'IOClass'         = SagitPlatformExpert;"
 +    "     'IOProviderClass' = IOPlatformExpertDevice;"
 +    "     'IONameMatch'     = 'xiaomi,sagit';"
 +    "     'IOProbeScore'    = 10000:32;"
 +    "   },"
 +    "   {"
-+    "     'IOClass'         = SweetCPU;"
++    "     'IOClass'         = SagitCPU;"
 +    "     'IOProviderClass' = IOPlatformDevice;"
 +    "     'IONameMatch'     = 'qcom,kryo280';"
 +    "     'IOProbeScore'    = 10000:32;"
 +    "   },"
 +    "   {"
-+    "     'IOClass'         = SweetHIDButtons;"
++    "     'IOClass'         = SagitHIDButtons;"
 +    "     'IOProviderClass' = IOResources;"
-+    "     'IOMatchCategory' = SweetHIDButtons;"
++    "     'IOMatchCategory' = SagitHIDButtons;"
 +    "   },"
 +    "   {"
-+    "     'IOClass'         = SweetHIDTouch;"
++    "     'IOClass'         = SagitHIDTouch;"
 +    "     'IOProviderClass' = IOResources;"
-+    "     'IOMatchCategory' = SweetHIDTouch;"
++    "     'IOMatchCategory' = SagitHIDTouch;"
 +    "   },"
 +    "   {"
 +    "     'IOClass'         = AppleKeyStore;"
@@ -32163,7 +32163,7 @@ index 2b14eda..21d9f49 100644
 +    /*
 +     * 0288: watchdogd opens IOServiceMatching("IOWatchdog") and crashes (and
 +     * launchd's _PanicOnCrash then panics) when the service is missing.
-+     * Built-in stand-in: accepts every call, never fires (ios-sweet 0040/0045).
++     * Built-in stand-in: accepts every call, never fires (the upstream port 0040/0045).
 +     */
 +    "   {"
 +    "     'IOClass'         = IOWatchdog;"

@@ -2,9 +2,15 @@
 
 [项目首页](README.md) · [构建内核](xnu/README.md) · [存储与日志](docs/STORAGE.md)
 
-## 383r 等待实机验证的两条请求
+## 387r 接收描述符检查
 
-只有 `383r-rmtfs` 包含这轮试验所需的引导配置。镜像使用 `sagit_wifi=5` 和 `sagit_wlfw=6`，专用 shim 还会预留 2 MiB RMTFS 共享区和独立的 1 MiB MSA。原厂 NV 只读入内存，试验期间的文件写入留在 RAM，重启后丢弃。
+386r 的实机记录显示两条 WLAN 流已绑定，CE2 完成一次提交，随后出现 `wr=1 rd=1 err=1 fsr=400 global=0` 和 `posted=1 ready=0 rc=5`。没有打印帧头。CE 的 0x1 不在 0x3e0 错误掩码内，FSR 的 0x400 仅表示上下文格式。最终读数无法还原轮询时的瞬时状态。
+
+387r 保留单个缓冲区，提交前核对完整描述符。完成后按 35 位地址检查，单独记录高位和长度，使用固定缓冲区解析。查看 `D387 wifi rx desc`、`rx stop` 和 `rx done`。只有帧头、额度和最终状态均通过检查才确认 HTC READY。启动参数为 `sagit_wifi=5 sagit_wlfw=9`，仍需专用 shim 预留共享区域。
+
+## 383r 至 386r 的实机结果
+
+383r-rmtfs 使用 `sagit_wifi=5` 和 `sagit_wlfw=6`，专用 shim 还会预留 2 MiB RMTFS 共享区和独立的 1 MiB MSA。原厂 NV 只读入内存，试验期间的文件写入留在 RAM，重启后丢弃。
 
 | 顺序 | 客户端与报文 | 判据 |
 |---|---|---|
@@ -19,7 +25,7 @@
 
 `wlan done` 中 `clients` 的低两位分别对应 ICNSS 和 CNSS。`pins mask` 的低三位表示 pwr、phy、rf 哪些字段存在。缺失字段显示为零，不能据此判断引脚状态。
 
-本轮已离线比对请求编码和最终镜像中的三张表，实机尚未验证。即使收到 Mission 应答，还需要配置主机端 CE、DMA 环和上层通信，才能继续做扫描。
+383r 已收到配置及 Mission 成功应答。384r 读回九个 CE，385r 确认七个主机环未绑定，ANOC2 有 14 个空槽和 10 个候选上下文。BDF 末尾 720 字节到 386r 仍返回 1/1。
 
 ## 382r 已确认的结果
 

@@ -1,8 +1,8 @@
-diff --git a/iokit/Kernel/arm/SweetCPU.cpp b/iokit/Kernel/arm/SweetCPU.cpp
+diff --git a/iokit/Kernel/arm/SagitCPU.cpp b/iokit/Kernel/arm/SagitCPU.cpp
 new file mode 100644
-index 0000000..280c2a6
+index 0000000..379e3ee
 --- /dev/null
-+++ b/iokit/Kernel/arm/SweetCPU.cpp
++++ b/iokit/Kernel/arm/SagitCPU.cpp
 @@ -0,0 +1,507 @@
 +/*
 + * Little-cluster bring-up for sagit using XNU's legacy IOCPU interface.
@@ -149,8 +149,8 @@ index 0000000..280c2a6
 +}
 +#endif
 +
-+class SweetCPU : public IOCPU {
-+	OSDeclareDefaultStructors(SweetCPU);
++class SagitCPU : public IOCPU {
++	OSDeclareDefaultStructors(SagitCPU);
 +	const OSSymbol *cpuName = NULL;
 +	uint64_t physId = 0;            /* MPIDR of this CPU, from the adt */
 +
@@ -165,10 +165,10 @@ index 0000000..280c2a6
 +	const OSSymbol *getCPUName(void) APPLE_KEXT_OVERRIDE;
 +};
 +
-+OSDefineMetaClassAndStructors(SweetCPU, IOCPU);
++OSDefineMetaClassAndStructors(SagitCPU, IOCPU);
 +
 +bool
-+SweetCPU::start(IOService *provider)
++SagitCPU::start(IOService *provider)
 +{
 +	const ml_topology_info_t *topology = ml_get_topology_info();
 +	OSNumber *logical = OSDynamicCast(OSNumber, provider->getProperty("logical-cpu-id"));
@@ -309,14 +309,14 @@ index 0000000..280c2a6
 +}
 +
 +void
-+SweetCPU::free(void)
++SagitCPU::free(void)
 +{
 +	OSSafeReleaseNULL(cpuName);
 +	IOCPU::free();
 +}
 +
 +void
-+SweetCPU::initCPU(bool boot)
++SagitCPU::initCPU(bool boot)
 +{
 +	const ml_topology_info_t *topology = ml_get_topology_info();
 +	struct sagit_cpu_status *st = sagit_cpu_slot(getCPUNumber());
@@ -374,7 +374,7 @@ index 0000000..280c2a6
 +			IOLog("SAGIT CPU: SGI1 self-test timed out, continuing without IPIs\n");
 +			break;
 +#else
-+			panic("SWEET CPU: SGI1 self-test timed out");
++			panic("SAGIT CPU: SGI1 self-test timed out");
 +#endif /* SAGIT */
 +		}
 +		__asm__ volatile("yield");
@@ -386,7 +386,7 @@ index 0000000..280c2a6
 +}
 +
 +void
-+SweetCPU::signalCPU(IOCPU *target)
++SagitCPU::signalCPU(IOCPU *target)
 +{
 +	uint64_t mpidr;
 +
@@ -458,7 +458,7 @@ index 0000000..280c2a6
 +}
 +
 +kern_return_t
-+SweetCPU::startCPU(vm_offset_t start_paddr __unused, vm_offset_t arg_paddr)
++SagitCPU::startCPU(vm_offset_t start_paddr __unused, vm_offset_t arg_paddr)
 +{
 +	/* Enter at the reset vector, not at start_cpu: it builds x20/x21 itself. */
 +	uint64_t entry = (uint64_t)ml_static_vtop((vm_offset_t)&LowResetVectorBase);
@@ -494,19 +494,19 @@ index 0000000..280c2a6
 +}
 +
 +void
-+SweetCPU::quiesceCPU(void)
++SagitCPU::quiesceCPU(void)
 +{
 +	panic("SAGIT CPU: CPU quiesce is not implemented");
 +}
 +
 +void
-+SweetCPU::haltCPU(void)
++SagitCPU::haltCPU(void)
 +{
 +	panic("SAGIT CPU: CPU halt/suspend is not implemented");
 +}
 +
 +const OSSymbol *
-+SweetCPU::getCPUName(void)
++SagitCPU::getCPUName(void)
 +{
 +	return cpuName;
 +}
@@ -847,7 +847,7 @@ index 416c84f..dcd5cc2 100644
  
  	assertf(lock->lck_rw_owner == 0, "state=0x%x, owner=%p",
 diff --git a/osfmk/kern/processor.c b/osfmk/kern/processor.c
-index aad9f3b..272653d 100644
+index aad9f3b..4b885d9 100644
 --- a/osfmk/kern/processor.c
 +++ b/osfmk/kern/processor.c
 @@ -772,6 +772,32 @@ processor_wait_for_start(processor_t processor)
@@ -858,7 +858,7 @@ index aad9f3b..272653d 100644
 +/*
 + * SAGIT: last waypoint reached inside processor_startup(), per CPU.  Plain
 + * stores only -- several of these points run with interrupts masked, where
-+ * console output panics.  Read back by sagit_cpu_dump() in SweetCPU.cpp.
++ * console output panics.  Read back by sagit_cpu_dump() in SagitCPU.cpp.
 + */
 +#define SAGIT_PS_MAX_CPU 8
 +uint32_t sagit_pstart_step[SAGIT_PS_MAX_CPU];

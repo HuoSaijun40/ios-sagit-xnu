@@ -50,10 +50,17 @@ def validate_patches(verbose=False):
             continue
 
         with open(path, 'r', errors='ignore') as f:
-            head = f.read(2048)
+            body = f.read()
+            head = body[:2048]
+            if 'sweet' in body.lower():
+                errors.append(f"旧平台名仍在补丁中 {fname}")
+            if num != 12 and re.search(r'sagit_(wifi|wlfw|mpss|mba|rmtfs|glink_mss)|WCN3990', body, re.I):
+                errors.append(f"Wi-Fi 改动应归入 0012，发现于 {fname}")
             if not ('--- ' in head or 'diff ' in head or 'Index:' in head):
                 errors.append(f"Patch missing standard diff header: {fname}")
 
+    if seen_numbers.get(12) != '0012-sagit-12-wifi.patch':
+        errors.append("缺少 Wi-Fi 补丁 0012-sagit-12-wifi.patch")
     # Check contiguous sequence
     if seen_numbers:
         sorted_nums = sorted(seen_numbers.keys())
@@ -130,7 +137,7 @@ def main():
     ap.add_argument('-v', '--verbose', action='store_true', help='Show detailed per-file output')
     a = ap.parse_args()
 
-    print(bold("=== Running ios-sweet Repository Validation ==="))
+    print(bold("=== Running ios-sagit Repository Validation ==="))
     ok_patches = validate_patches(a.verbose)
     ok_python = validate_python_scripts(a.verbose)
     ok_shell = validate_shell_scripts(a.verbose)

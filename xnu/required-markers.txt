@@ -38,22 +38,22 @@ lastmap %u ff %lld
 SAGIT HFS: %s is marked inconsistent
 SAGIT IOKit: waitForService(%s) found nothing
 repeat x%d
-SWEET FB: AppleCLCD
-SWEET SURF: IOCoreSurfaceRoot registered
-SWEET FB: summary
-SWEET FB: disabled (boot-arg sagitfb=0)
+SAGIT FB: AppleCLCD
+SAGIT SURF: IOCoreSurfaceRoot registered
+SAGIT FB: summary
+SAGIT FB: disabled (boot-arg sagitfb=0)
 SAGIT DT: arm-io child
 SAGIT VFS: RENAME_SWAP via exchangedata
-SWEET FB: AppleCLCD attached to
+SAGIT FB: AppleCLCD attached to
 SAGIT DT: display nub
 SAGIT FBSTATE: %d
-SWEET FB: dt displays=
-SWEET FB: path 
+SAGIT FB: dt displays=
+SAGIT FB: path 
 SAGIT DT: %s device_type is now a string
 SAGIT FBSTATE: %d dt=%d str=%d nub=%d open=%d sel=%d vsync=%llu
-SWEET FB: work loop %s
-SWEET FB: vsync %llu
-SWEET FB: %s closes the display
+SAGIT FB: work loop %s
+SAGIT FB: vsync %llu
+SAGIT FB: %s closes the display
 DisplayWidth
 IOFBDependentIndex
 IOMFBMaxSrcPixels
@@ -76,3 +76,7 @@ SAGIT FS[5]
 SAGIT FS[6]
 SAGIT BLK0:
 SAGIT ST:
+sagitfb_native
+sagit_wlfw
+wifi rx desc tick=
+wifi rx done step=

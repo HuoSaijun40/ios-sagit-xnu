@@ -1,6 +1,6 @@
 diff --git a/bsd/dev/sagit_i2c.c b/bsd/dev/sagit_i2c.c
 new file mode 100644
-index 0000000..e9cbbe1
+index 0000000..014b46d
 --- /dev/null
 +++ b/bsd/dev/sagit_i2c.c
 @@ -0,0 +1,3163 @@
@@ -2019,17 +2019,17 @@ index 0000000..e9cbbe1
 +static thread_t sagit_touch_thread_ref;
 +
 +/*
-+ * v151: the HID sink, implemented in iokit/Kernel/arm/hid/SweetHID.cpp
++ * v151: the HID sink, implemented in iokit/Kernel/arm/hid/SagitHID.cpp
 + * (extern "C"). It builds an IOHIDEvent digitizer collection and dispatches it
 + * to the event service that backboardd opened with IOServiceOpen('esuc').
 + * Safe to call before that service exists: the C entry point no-ops when its
 + * service pointer is NULL.
 + */
-+extern void sweet_hid_touch(int finger, int down, int x, int y);
++extern void sagit_hid_touch(int finger, int down, int x, int y);
 +
 +/*
 + * BSD's exported kern/thread.h does not declare this one, so carry the
-+ * prototype here -- same workaround the ios-sweet tree uses in its
++ * prototype here -- same workaround the upstream tree uses in its
 + * persistent-console and sampler patches. (v151 shipped thread_deinit(),
 + * which does not exist in XNU at all and failed the CI compile.)
 + */
@@ -2074,12 +2074,12 @@ index 0000000..e9cbbe1
 +				sagit_tp.down = 1;
 +				sagit_tp.events++;
 +				/* finger 0 down / move */
-+				sweet_hid_touch(0, 1, (int)fx, (int)fy);
++				sagit_hid_touch(0, 1, (int)fx, (int)fy);
 +			}
 +		} else {
 +			if (sagit_tp.down) {
 +				/* release at the last known point */
-+				sweet_hid_touch(0, 0,
++				sagit_hid_touch(0, 0,
 +				    (int)sagit_tp.x, (int)sagit_tp.y);
 +			}
 +			sagit_tp.down = 0;
@@ -3169,7 +3169,7 @@ index 0000000..e9cbbe1
 +#endif /* SAGIT */
 diff --git a/bsd/dev/sagit_pmic.c b/bsd/dev/sagit_pmic.c
 new file mode 100644
-index 0000000..aed78a7
+index 0000000..d96d034
 --- /dev/null
 +++ b/bsd/dev/sagit_pmic.c
 @@ -0,0 +1,885 @@
@@ -3667,7 +3667,7 @@ index 0000000..aed78a7
 +
 +extern int hz;
 +extern void thread_deallocate(thread_t);
-+extern void sweet_hid_key(int key, int down);
++extern void sagit_hid_key(int key, int down);
 +
 +struct sagit_power_state {
 +	unsigned int stable;
@@ -3758,7 +3758,7 @@ index 0000000..aed78a7
 +		if (change >= 0) {
 +			printf("D359 key n=%u down=%d sample=%u fault=%d\n",
 +			    ++events, change, count, raw < 0);
-+			sweet_hid_key(0, change);
++			sagit_hid_key(0, change);
 +		}
 +		if (count == 0 || (!armed && state.armed && faults < 8) ||
 +		    (count != 0 && count % 3000 == 0)) {
@@ -4126,10 +4126,10 @@ index 0000000..9360502
 +#endif /* _BSD_DEV_SAGIT_PMIC_H_ */
 diff --git a/bsd/dev/sagit_smem.c b/bsd/dev/sagit_smem.c
 new file mode 100644
-index 0000000..6bbf312
+index 0000000..b16dd23
 --- /dev/null
 +++ b/bsd/dev/sagit_smem.c
-@@ -0,0 +1,243 @@
+@@ -0,0 +1,266 @@
 +/*
 + * SAGIT: probe whether SMEM is usable from this kernel.
 + *
@@ -4181,10 +4181,11 @@ index 0000000..6bbf312
 +extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 +extern vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size,
 +    uint32_t flags);
-+/* osfmk/arm/memory_types.h and arm64/proc_reg.h. */
-+#define SAGIT_WIMG_DEFAULT 0x2u
-+#define SAGIT_WIMG_WCOMB   0x6u     /* MAIR 0x44, Normal non-cacheable */
-+#define SAGIT_SMEM_BASE    0x86000000ULL
++/* osfmk/arm/memory_types.h: coherent/normal cache attributes. Using the
++ * default (cacheable) attribute is what lets us read DRAM that the bootloader
++ * wrote: ml_io_map()'s VM_WIMG_IO maps DRAM as Device (pmap.c:5649) and reads
++ * come back as zero. */
++#define SAGIT_WIMG_DEFAULT 0x2u     /* VM_WIMG_DEFAULT = VM_MEM_COHERENT */
 +/* osfmk/arm64/arm_vm_init.c: the physmap window phystokv() accepts. */
 +extern vm_offset_t gPhysBase;
 +extern vm_size_t real_phys_size;
@@ -4203,9 +4204,11 @@ index 0000000..6bbf312
 + *  - ml_io_map() on DRAM is mapped as Device memory by pmap.c, so reads of
 + *    shared memory come back as 0 (v90).
 + *
-+ * Use one memory type for every mapping of SMEM. AP and MPSS update
-+ * adjacent words of item 478. Cleaning a cached AP copy of that line
-+ * could overwrite a peer index. Keep RPM message RAM cacheable.
++ * So translate only inside the window. Outside it, map with the DEFAULT
++ * (coherent, cacheable) attribute rather than VM_WIMG_IO: pmap.c:5649
++ * downgrades VM_WIMG_IO on DRAM to a Device mapping, which is why v90/v94
++ * read zeros from an initialised SMEM. VM_MEM_COHERENT gives a normal
++ * cached alias and lets the bootloader's writes become visible.
 + */
 +#define SMEM_PROBE_WINDOW       0x200000u
 +
@@ -4217,7 +4220,7 @@ index 0000000..6bbf312
 +		return phystokv(pa);
 +	}
 +	return (void *)ml_io_map_unmappable(pa, SMEM_PROBE_WINDOW,
-+	    pa == SAGIT_SMEM_BASE ? SAGIT_WIMG_WCOMB : SAGIT_WIMG_DEFAULT);
++	    SAGIT_WIMG_DEFAULT);
 +}
 +
 +/*
@@ -4240,6 +4243,7 @@ index 0000000..6bbf312
 +}
 +
 +/* /soc/qcom,smem@86000000 in live.dtb */
++#define SAGIT_SMEM_BASE         0x86000000ULL
 +#define SAGIT_SMEM_SIZE         0x200000ULL
 +/* /soc/rpm-memory@0x778000, compatible qcom,rpm-code-ram */
 +#define SAGIT_RPM_MSG_BASE      0x778000ULL
@@ -4281,7 +4285,26 @@ index 0000000..6bbf312
 +	}
 +	memset(rep, 0, sizeof(*rep));
 +
-+	/* Same Normal mapping as the later MPSS transport. */
++	/*
++	 * SMEM lives in ordinary DRAM, so it must be read through the physmap --
++	 * NOT through ml_io_map().
++	 *
++	 * v90 mapped it with ml_io_map and read magic = 0x0 from a region that is
++	 * definitely initialised. osfmk/arm/pmap/pmap.c explains why:
++	 *
++	 *     case VM_WIMG_IO:
++	 *         // Map DRAM addresses with VM_WIMG_IO as Device-GRE instead of
++	 *         // Device-nGnRnE. ...
++	 *         if (is_dram_addr(pa)) {
++	 *             pte = ARM_PTE_ATTRINDX(CACHE_ATTRINDX_POSTED_COMBINED_REORDERED);
++	 *
++	 * i.e. asking for IO attributes on DRAM gives posted/combined Device
++	 * memory, whose reads are not coherent with normal cached memory -- the
++	 * shared-memory table another core wrote is invisible that way.
++	 *
++	 * phystokv() returns the cached physmap alias, which is what normal RAM
++	 * (and everything the bootloader wrote there) needs.
++	 */
 +	smem = (volatile uint32_t *)sagit_smem_ram_ptr(SAGIT_SMEM_BASE);
 +	if (smem == NULL) {
 +		rep->map_rc = ENOMEM;
@@ -4456,12 +4479,12 @@ index 0000000..c00cbd4
 + */
 diff --git a/iokit/Kernel/arm/hid/IOGraphicsTypes.h b/iokit/Kernel/arm/hid/IOGraphicsTypes.h
 new file mode 100644
-index 0000000..0505bdf
+index 0000000..24ae1da
 --- /dev/null
 +++ b/iokit/Kernel/arm/hid/IOGraphicsTypes.h
 @@ -0,0 +1,22 @@
 +/*
-+ * SWEET: the two IOGraphics types the HID headers use (IOGraphicsFamily
++ * SAGIT: the two IOGraphics types the HID headers use (IOGraphicsFamily
 + * is not part of xnu). Layouts as in IOKit/graphics/IOGraphicsTypes.h.
 + */
 +#ifndef _IOKIT_IOGRAPHICSTYPES_H
@@ -4484,7 +4507,7 @@ index 0000000..0505bdf
 +#endif /* _IOKIT_IOGRAPHICSTYPES_H */
 diff --git a/iokit/Kernel/arm/hid/IOHIDDebug.h b/iokit/Kernel/arm/hid/IOHIDDebug.h
 new file mode 100644
-index 0000000..6833c4d
+index 0000000..e313348
 --- /dev/null
 +++ b/iokit/Kernel/arm/hid/IOHIDDebug.h
 @@ -0,0 +1,31 @@
@@ -4502,7 +4525,7 @@ index 0000000..6833c4d
 +#include <IOKit/IOLib.h>
 +
 +/*
-+ * SWEET: HID logging goes to the kernel console (and so the persistent
++ * SAGIT: HID logging goes to the kernel console (and so the persistent
 + * log) instead of os_log, so the HID path is visible in boot logs.
 + */
 +#define HIDLog(fmt, ...)        IOLog("HID: " fmt "\n", ##__VA_ARGS__)
@@ -4755,7 +4778,7 @@ index 0000000..77030c4
 +#endif /* IOHIDDeviceKeys_h */
 diff --git a/iokit/Kernel/arm/hid/IOHIDDeviceTypes.h b/iokit/Kernel/arm/hid/IOHIDDeviceTypes.h
 new file mode 100644
-index 0000000..e1b9a75
+index 0000000..940f702
 --- /dev/null
 +++ b/iokit/Kernel/arm/hid/IOHIDDeviceTypes.h
 @@ -0,0 +1,311 @@
@@ -4786,7 +4809,7 @@ index 0000000..e1b9a75
 +#ifndef IOHIDDeviceTypes_h
 +#define IOHIDDeviceTypes_h
 +
-+/* SWEET: kernel build, no SDK TargetConditionals.h */
++/* SAGIT: kernel build, no SDK TargetConditionals.h */
 +#ifndef TARGET_OS_DRIVERKIT
 +#define TARGET_OS_DRIVERKIT 0
 +#endif
@@ -5072,7 +5095,7 @@ index 0000000..e1b9a75
 +#endif /* IOHIDDeviceTypes_h */
 diff --git a/iokit/Kernel/arm/hid/IOHIDEvent.cpp b/iokit/Kernel/arm/hid/IOHIDEvent.cpp
 new file mode 100644
-index 0000000..27175f9
+index 0000000..8d5a121
 --- /dev/null
 +++ b/iokit/Kernel/arm/hid/IOHIDEvent.cpp
 @@ -0,0 +1,1814 @@
@@ -5111,7 +5134,7 @@ index 0000000..27175f9
 +#include "IOHIDEventData.h"
 +#include "IOHIDUsageTables.h"
 +#include "IOHIDPrivateKeys.h"
-+/* SWEET: no <math.h> in the kernel; only NAN is used */
++/* SAGIT: no <math.h> in the kernel; only NAN is used */
 +#ifndef NAN
 +#define NAN __builtin_nanf("")
 +#endif
@@ -6892,7 +6915,7 @@ index 0000000..27175f9
 +}
 diff --git a/iokit/Kernel/arm/hid/IOHIDEvent.h b/iokit/Kernel/arm/hid/IOHIDEvent.h
 new file mode 100644
-index 0000000..d518265
+index 0000000..61f5d5a
 --- /dev/null
 +++ b/iokit/Kernel/arm/hid/IOHIDEvent.h
 @@ -0,0 +1,483 @@
@@ -6922,7 +6945,7 @@ index 0000000..d518265
 +#ifndef _IOKIT_IOHIDEVENT_H
 +#define _IOKIT_IOHIDEVENT_H
 +
-+/* SWEET: kernel build, no SDK TargetConditionals.h */
++/* SAGIT: kernel build, no SDK TargetConditionals.h */
 +#ifndef TARGET_OS_DRIVERKIT
 +#define TARGET_OS_DRIVERKIT 0
 +#endif
@@ -16548,12 +16571,12 @@ index 0000000..8db8f73
 +#endif
 diff --git a/iokit/Kernel/arm/hid/IOHIDEventService.h b/iokit/Kernel/arm/hid/IOHIDEventService.h
 new file mode 100644
-index 0000000..4e79ad5
+index 0000000..28c104c
 --- /dev/null
 +++ b/iokit/Kernel/arm/hid/IOHIDEventService.h
 @@ -0,0 +1,75 @@
 +/*
-+ * SWEET: minimal IOHIDEventService.
++ * SAGIT: minimal IOHIDEventService.
 + *
 + * Apple's IOHIDFamily kext is not part of xnu. The iOS 16.7 userland
 + * (IOKit.framework's HID event system, IOHIDFamily-1915.140.3) talks to
@@ -19262,7 +19285,7 @@ index 0000000..d500c1b
 +#endif
 diff --git a/iokit/Kernel/arm/hid/IOHIDEventTypes.h b/iokit/Kernel/arm/hid/IOHIDEventTypes.h
 new file mode 100644
-index 0000000..af34563
+index 0000000..c64ae43
 --- /dev/null
 +++ b/iokit/Kernel/arm/hid/IOHIDEventTypes.h
 @@ -0,0 +1,799 @@
@@ -19293,7 +19316,7 @@ index 0000000..af34563
 +#ifndef _IOKIT_IOHIDEVENTTYPES_H
 +#define _IOKIT_IOHIDEVENTTYPES_H /* { */
 +
-+/* SWEET: kernel build, no SDK TargetConditionals.h */
++/* SAGIT: kernel build, no SDK TargetConditionals.h */
 +#ifndef TARGET_OS_DRIVERKIT
 +#define TARGET_OS_DRIVERKIT 0
 +#endif
@@ -25077,14 +25100,14 @@ index 0000000..56a9af7
 +
 +#endif /* !_DEV_EVENT_H */
 +
-diff --git a/iokit/Kernel/arm/hid/SweetHID.cpp b/iokit/Kernel/arm/hid/SweetHID.cpp
+diff --git a/iokit/Kernel/arm/hid/SagitHID.cpp b/iokit/Kernel/arm/hid/SagitHID.cpp
 new file mode 100644
-index 0000000..f4c9d43
+index 0000000..e963978
 --- /dev/null
-+++ b/iokit/Kernel/arm/hid/SweetHID.cpp
++++ b/iokit/Kernel/arm/hid/SagitHID.cpp
 @@ -0,0 +1,579 @@
 +/*
-+ * SWEET: HID event services for the iOS userland (backboardd's HID event
++ * SAGIT: HID event services for the iOS userland (backboardd's HID event
 + * system).
 + *
 + * backboardd watches for IOService objects with HIDServiceSupport = true,
@@ -25094,11 +25117,11 @@ index 0000000..f4c9d43
 + * shared queue. This file has the minimal IOHIDEventService base class and
 + * two services:
 + *
-+ *   SweetHIDButtons  consumer-control keys (power, volume, home)
-+ *   SweetHIDTouch    the built-in touch screen (digitizer collections)
++ *   SagitHIDButtons  consumer-control keys (power, volume, home)
++ *   SagitHIDTouch    the built-in touch screen (digitizer collections)
 + *
-+ * Hardware drivers feed them through the C entry points sweet_hid_key()
-+ * and sweet_hid_touch(). Boot-arg sweethidtest=N (seconds) presses Home
++ * Hardware drivers feed them through the C entry points sagit_hid_key()
++ * and sagit_hid_touch(). Boot-arg sagithidtest=N (seconds) presses Home
 + * every N seconds, to test the event path without input hardware.
 + */
 +#include <IOKit/IOLib.h>
@@ -25152,7 +25175,7 @@ index 0000000..f4c9d43
 +	OSString *product = getProduct();
 +	setProperty(kIOHIDTransportKey, transport);
 +	setProperty(kIOHIDProductKey, product);
-+	setProperty(kIOHIDManufacturerKey, "Sweet");
++	setProperty(kIOHIDManufacturerKey, "Sagit");
 +	setProperty(kIOHIDVendorIDKey, getVendorID(), 32);
 +	setProperty(kIOHIDProductIDKey, getProductID(), 32);
 +	setProperty(kIOHIDLocationIDKey, (unsigned long long)getProductID(), 32);
@@ -25218,11 +25241,11 @@ index 0000000..f4c9d43
 +	 * opens this again, and the console does not need to say so each time.
 +	 */
 +	{
-+		static int sweet_open_logged;
++		static int sagit_open_logged;
 +
-+		if (sweet_open_logged < 4) {
-+			sweet_open_logged++;
-+			IOLog("SWEET HID: %s open by %s -> %d\n", getName(),
++		if (sagit_open_logged < 4) {
++			sagit_open_logged++;
++			IOLog("SAGIT HID: %s open by %s -> %d\n", getName(),
 +			    client ? client->getName() : "?", ok);
 +		}
 +	}
@@ -25393,7 +25416,7 @@ index 0000000..f4c9d43
 +	IOUserClient *client;
 +
 +	if (type != kIOHIDEventServiceUserClientType) {
-+		IOLog("SWEET HID: %s user client type 0x%x unsupported\n", getName(), (unsigned)type);
++		IOLog("SAGIT HID: %s user client type 0x%x unsupported\n", getName(), (unsigned)type);
 +		return super::newUserClient(owningTask, securityID, type, properties, handler);
 +	}
 +	client = OSTypeAlloc(IOHIDEventServiceUserClient);
@@ -25402,7 +25425,7 @@ index 0000000..f4c9d43
 +	}
 +	if (!client->initWithTask(owningTask, securityID, type)) {
 +		client->release();
-+		IOLog("SWEET HID: %s user client init refused\n", getName());
++		IOLog("SAGIT HID: %s user client init refused\n", getName());
 +		return kIOReturnBadArgument;
 +	}
 +	if (!client->attach(this)) {
@@ -25422,8 +25445,8 @@ index 0000000..f4c9d43
 + * Buttons. iOS takes the side/volume/home buttons as consumer-control
 + * keyboard events (AppleM68Buttons publishes the same usage pair).
 + */
-+class SweetHIDButtons : public IOHIDEventService {
-+	OSDeclareDefaultStructors(SweetHIDButtons);
++class SagitHIDButtons : public IOHIDEventService {
++	OSDeclareDefaultStructors(SagitHIDButtons);
 +public:
 +	virtual bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
 +	void key(UInt32 usage, bool down);
@@ -25437,17 +25460,17 @@ index 0000000..f4c9d43
 +	UInt32 fTestSecs;
 +	UInt32 fTestCount;
 +};
-+OSDefineMetaClassAndStructors(SweetHIDButtons, IOHIDEventService);
++OSDefineMetaClassAndStructors(SagitHIDButtons, IOHIDEventService);
 +
 +/*
 + * Touch screen: digitizer collection events with finger children,
 + * coordinates normalized to 0..1 like IOHIDEventDriver produces for
 + * absolute digitizers.
 + */
-+#define SWEET_TOUCH_FINGERS 10
++#define SAGIT_TOUCH_FINGERS 10
 +#define SAGIT_TOUCH_EDGE_PX 48
-+class SweetHIDTouch : public IOHIDEventService {
-+	OSDeclareDefaultStructors(SweetHIDTouch);
++class SagitHIDTouch : public IOHIDEventService {
++	OSDeclareDefaultStructors(SagitHIDTouch);
 +public:
 +	virtual bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
 +	void touch(int finger, bool down, int x, int y);
@@ -25458,41 +25481,41 @@ index 0000000..f4c9d43
 +private:
 +	IOLock *fLock;
 +	int fLogicalW, fLogicalH, fOffX, fOffY;
-+	bool fDown[SWEET_TOUCH_FINGERS];
-+	bool fEdge[SWEET_TOUCH_FINGERS];
-+	IOFixed fX[SWEET_TOUCH_FINGERS];
-+	IOFixed fY[SWEET_TOUCH_FINGERS];
++	bool fDown[SAGIT_TOUCH_FINGERS];
++	bool fEdge[SAGIT_TOUCH_FINGERS];
++	IOFixed fX[SAGIT_TOUCH_FINGERS];
++	IOFixed fY[SAGIT_TOUCH_FINGERS];
 +};
-+OSDefineMetaClassAndStructors(SweetHIDTouch, IOHIDEventService);
++OSDefineMetaClassAndStructors(SagitHIDTouch, IOHIDEventService);
 +
-+static SweetHIDButtons *gSweetButtons;
-+static SweetHIDTouch *gSweetTouch;
++static SagitHIDButtons *gSagitButtons;
++static SagitHIDTouch *gSagitTouch;
 +
 +bool
-+SweetHIDButtons::start(IOService *provider)
++SagitHIDButtons::start(IOService *provider)
 +{
 +	if (!IOHIDEventService::start(provider)) {
 +		return false;
 +	}
-+	if (PE_parse_boot_argn("sweethidtest", &fTestSecs, sizeof(fTestSecs)) && fTestSecs) {
-+		fTest = IOTimerEventSource::timerEventSource(this, &SweetHIDButtons::testFired);
++	if (PE_parse_boot_argn("sagithidtest", &fTestSecs, sizeof(fTestSecs)) && fTestSecs) {
++		fTest = IOTimerEventSource::timerEventSource(this, &SagitHIDButtons::testFired);
 +		if (fTest && _hidWorkLoop->addEventSource(fTest) == kIOReturnSuccess) {
 +			fTest->setTimeoutMS(fTestSecs * 1000);
 +		}
 +	}
-+	gSweetButtons = this;
++	gSagitButtons = this;
 +	registerService();
-+	IOLog("SWEET HID: buttons registered (test every %u s)\n", fTestSecs);
++	IOLog("SAGIT HID: buttons registered (test every %u s)\n", fTestSecs);
 +	return true;
 +}
 +
 +void
-+SweetHIDButtons::key(UInt32 usage, bool down)
++SagitHIDButtons::key(UInt32 usage, bool down)
 +{
 +	IOHIDEvent *event = IOHIDEvent::keyboardEvent(mach_absolute_time(), kHIDPage_Consumer, usage, down);
 +
 +	if (event) {
-+		IOLog("SWEET HID: key 0x%x %s (%u clients)\n", (unsigned)usage, down ? "down" : "up",
++		IOLog("SAGIT HID: key 0x%x %s (%u clients)\n", (unsigned)usage, down ? "down" : "up",
 +		    _clients ? _clients->getCount() : 0);
 +		dispatchEvent(event);
 +		event->release();
@@ -25500,9 +25523,9 @@ index 0000000..f4c9d43
 +}
 +
 +void
-+SweetHIDButtons::testFired(OSObject *owner, IOTimerEventSource *sender)
++SagitHIDButtons::testFired(OSObject *owner, IOTimerEventSource *sender)
 +{
-+	SweetHIDButtons *self = (SweetHIDButtons *)owner;
++	SagitHIDButtons *self = (SagitHIDButtons *)owner;
 +
 +	/*
 +	 * Home (Menu) press, then the release 100 ms later; Setup's "Hello"
@@ -25516,7 +25539,7 @@ index 0000000..f4c9d43
 +}
 +
 +bool
-+SweetHIDTouch::start(IOService *provider)
++SagitHIDTouch::start(IOService *provider)
 +{
 +	fLock = IOLockAlloc();
 +	if (!fLock || !IOHIDEventService::start(provider)) {
@@ -25525,12 +25548,12 @@ index 0000000..f4c9d43
 +	{
 +		/*
 +		 * The digitizer covers the panel, but userland works in the logical
-+		 * (presented) display size; SweetFramebuffer.cpp explains why that is
++		 * (presented) display size; SagitFramebuffer.cpp explains why that is
 +		 * the iPhone X panel.  Keep the two in step.
 +		 */
 +		int native = 0;
 +
-+		PE_parse_boot_argn("sweetfb_native", &native, sizeof(native));
++		PE_parse_boot_argn("sagitfb_native", &native, sizeof(native));
 +		fLogicalW = native ? 1080 : 1125;
 +		fLogicalH = native ? 1920 : 2436;
 +		fOffX = (fLogicalW - 1080) / 2;
@@ -25540,20 +25563,20 @@ index 0000000..f4c9d43
 +	setProperty("DisplayIntegrated", kOSBooleanTrue);
 +	setProperty("SurfaceWidth", (unsigned long long)(64 << 16), 32);	/* mm, 16.16 */
 +	setProperty("SurfaceHeight", (unsigned long long)(114 << 16), 32);
-+	gSweetTouch = this;
++	gSagitTouch = this;
 +	registerService();
-+	IOLog("SWEET HID: touch registered\n");
++	IOLog("SAGIT HID: touch registered\n");
 +	return true;
 +}
 +
 +void
-+SweetHIDTouch::touch(int finger, bool down, int x, int y)
++SagitHIDTouch::touch(int finger, bool down, int x, int y)
 +{
 +	uint64_t now = mach_absolute_time();
 +	IOHIDEvent *collection;
 +	bool any = false;
 +
-+	if (finger < 0 || finger >= SWEET_TOUCH_FINGERS) {
++	if (finger < 0 || finger >= SAGIT_TOUCH_FINGERS) {
 +		return;
 +	}
 +	x = x < 0 ? 0 : (x > 1079 ? 1079 : x);
@@ -25561,7 +25584,7 @@ index 0000000..f4c9d43
 +
 +	IOLockLock(fLock);
 +	bool was = fDown[finger];
-+	/* Panel pixels -> the presented display (see SweetFramebuffer.cpp). */
++	/* Panel pixels -> the presented display (see SagitFramebuffer.cpp). */
 +	IOFixed nx = (IOFixed)(((int64_t)(x + fOffX) << 16) / fLogicalW);
 +	IOFixed ny = (IOFixed)(((int64_t)(y + fOffY) << 16) / fLogicalH);
 +	bool moved = down && (nx != fX[finger] || ny != fY[finger]);
@@ -25577,7 +25600,7 @@ index 0000000..f4c9d43
 +	}
 +	collection->setIntegerValue(kIOHIDEventFieldDigitizerCollection, TRUE);
 +
-+	/* sweet 0071: latch physical origin per contact, including its lift. */
++	/* sagit 0071: latch physical origin per contact, including its lift. */
 +	if (!was && down) {
 +		fEdge[finger] = x < SAGIT_TOUCH_EDGE_PX || x >= 1080 - SAGIT_TOUCH_EDGE_PX ||
 +		    y < SAGIT_TOUCH_EDGE_PX || y >= 1920 - SAGIT_TOUCH_EDGE_PX;
@@ -25585,7 +25608,7 @@ index 0000000..f4c9d43
 +	bool edge = fEdge[finger];
 +
 +	UInt32 cmask = 0;
-+	for (int i = 0; i < SWEET_TOUCH_FINGERS; i++) {
++	for (int i = 0; i < SAGIT_TOUCH_FINGERS; i++) {
 +		bool d = (i == finger) ? down : fDown[i];
 +		if (i != finger && !d) {
 +			continue;
@@ -25635,7 +25658,7 @@ index 0000000..f4c9d43
 +	IOLockUnlock(fLock);
 +
 +	if (was != down) {
-+		IOLog("SWEET HID: touch %d %s at %d,%d%s\n", finger, down ? "down" : "up", x, y, edge ? " edge" : "");
++		IOLog("SAGIT HID: touch %d %s at %d,%d%s\n", finger, down ? "down" : "up", x, y, edge ? " edge" : "");
 +	}
 +	dispatchEvent(collection);
 +	collection->release();
@@ -25643,23 +25666,23 @@ index 0000000..f4c9d43
 +
 +/* key: 0 power (side button), 1 volume up, 2 volume down, 3 home */
 +extern "C" void
-+sweet_hid_key(int key, int down)
++sagit_hid_key(int key, int down)
 +{
 +	static const UInt32 usages[] = {
 +		kHIDUsage_Csmr_Power, kHIDUsage_Csmr_VolumeIncrement,
 +		kHIDUsage_Csmr_VolumeDecrement, kHIDUsage_Csmr_Menu,
 +	};
 +
-+	if (gSweetButtons && key >= 0 && key < (int)(sizeof(usages) / sizeof(usages[0]))) {
-+		gSweetButtons->key(usages[key], down != 0);
++	if (gSagitButtons && key >= 0 && key < (int)(sizeof(usages) / sizeof(usages[0]))) {
++		gSagitButtons->key(usages[key], down != 0);
 +	}
 +}
 +
 +extern "C" void
-+sweet_hid_touch(int finger, int down, int x, int y)
++sagit_hid_touch(int finger, int down, int x, int y)
 +{
-+	if (gSweetTouch) {
-+		gSweetTouch->touch(finger, down != 0, x, y);
++	if (gSagitTouch) {
++		gSagitTouch->touch(finger, down != 0, x, y);
 +	}
 +}
 diff --git a/iokit/Kernel/arm/hid/ev_keymap.h b/iokit/Kernel/arm/hid/ev_keymap.h
