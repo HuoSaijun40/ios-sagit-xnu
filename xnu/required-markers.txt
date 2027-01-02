@@ -86,3 +86,6 @@ wifi htc done step=
 wifi wmi post id=5
 wifi wmi caps bands=
 wifi wmi done step=
+wifi init post ce=3
+wifi init ready status=
+wifi init done step=
